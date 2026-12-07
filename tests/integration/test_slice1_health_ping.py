@@ -9,6 +9,7 @@ We must patch at src.routes.system.count_users (usage location), not src.Util.db
 """
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -50,8 +51,9 @@ async def test_system_details_require_a_session(client, path):
 async def test_system_health_returns_200(client, fake_redis, patched_cache_manager, patched_activity_logger, patched_audit_logger, patched_audit_ids, patched_db_connection, patched_db_error_logger):
     """An authenticated GET /system/health returns component statuses."""
     # Patch at USAGE location in system.py (where names are bound at import time)
-    with patch("src.routes.system.validate_session", return_value=object()), \
-         patch("src.routes.system.count_users", return_value=42), \
+    with patch("src.routes.system.validate_session", return_value=SimpleNamespace(user_id="root-id")), \
+         patch("src.routes.system.is_root_user", return_value=True), \
+         patch("src.routes.system.check_database_health", return_value={"status": "healthy"}), \
          patch("src.routes.system.count_user_groups", return_value=5), \
          patch("src.routes.system.count_project_groups", return_value=3):
         response = await client.get("/system/health", headers=AUTH_HEADERS)
@@ -68,7 +70,8 @@ async def test_system_health_returns_200(client, fake_redis, patched_cache_manag
 @pytest.mark.asyncio
 async def test_system_info_returns_200(client, fake_redis, patched_cache_manager, patched_activity_logger, patched_audit_logger, patched_audit_ids, patched_db_connection, patched_db_error_logger):
     """An authenticated GET /system/info returns aggregate statistics."""
-    with patch("src.routes.system.validate_session", return_value=object()), \
+    with patch("src.routes.system.validate_session", return_value=SimpleNamespace(user_id="root-id")), \
+         patch("src.routes.system.is_root_user", return_value=True), \
          patch("src.routes.system.count_users", return_value=100), \
          patch("src.routes.system.count_projects", return_value=25), \
          patch("src.routes.system.count_user_groups", return_value=10), \
@@ -86,8 +89,9 @@ async def test_system_info_returns_200(client, fake_redis, patched_cache_manager
 @pytest.mark.asyncio
 async def test_health_degraded_when_db_fails(client, fake_redis, patched_cache_manager, patched_activity_logger, patched_audit_logger, patched_audit_ids, patched_db_connection, patched_db_error_logger):
     """Authenticated health reports degraded when the DB is unreachable."""
-    with patch("src.routes.system.validate_session", return_value=object()), \
-         patch("src.routes.system.count_users", return_value=None), \
+    with patch("src.routes.system.validate_session", return_value=SimpleNamespace(user_id="root-id")), \
+         patch("src.routes.system.is_root_user", return_value=True), \
+         patch("src.routes.system.check_database_health", return_value={"status": "unhealthy"}), \
          patch("src.routes.system.count_user_groups", return_value=5), \
          patch("src.routes.system.count_project_groups", return_value=3):
         response = await client.get("/system/health", headers=AUTH_HEADERS)
@@ -109,8 +113,9 @@ async def test_health_degraded_when_email_delivery_enabled_but_worker_missing(cl
         "sync": {"status": "disabled"},
     }
 
-    with patch("src.routes.system.validate_session", return_value=object()), \
-         patch("src.routes.system.count_users", return_value=42), \
+    with patch("src.routes.system.validate_session", return_value=SimpleNamespace(user_id="root-id")), \
+         patch("src.routes.system.is_root_user", return_value=True), \
+         patch("src.routes.system.check_database_health", return_value={"status": "healthy"}), \
          patch("src.routes.system.count_user_groups", return_value=5), \
          patch("src.routes.system.count_project_groups", return_value=3), \
          patch("src.routes.system.SystemMetrics.get_email_provider_health", return_value={"status": "ready", "ready": True, "delivery_enabled": True}), \

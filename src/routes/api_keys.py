@@ -17,7 +17,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Form, Path, Query
+from fastapi import APIRouter, Request, Depends, Form, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
@@ -145,6 +145,14 @@ def _scoped_user_keys(owner_user_id: str, scope: AdminScope, *, project_id=None,
     return keys[offset:offset + limit], len(keys)
 
 
+def _require_key_owner_authority(is_root: bool, owner_type: Optional[str]) -> None:
+    if not is_root and owner_type not in ("admin", "consumer"):
+        raise AuthorizationError(
+            message="Root authority is required to administer a root account's credentials",
+            error_code=ErrorCode.INSUFFICIENT_PERMISSIONS,
+        )
+
+
 def _assert_manage_users_or_self(
     current_user_id: str,
     target_user_id: str,
@@ -266,6 +274,7 @@ def _format_key_response(key_data: dict, include_token: bool = False, token: Opt
     log_success=True,
 )
 async def admin_create_api_key(
+        request: Request,
     user_hash: str = Form(..., description="Hash of the user who will own the key."),
     project_hash: str = Form(..., description="Hash of the project the key is scoped to."),
     name: Optional[str] = Form(
@@ -290,7 +299,7 @@ async def admin_create_api_key(
     (a sign-in, or an OAuth reauth of this session, within the
     recent-auth window, 5 minutes by default; refreshing the session does not renew it).
     Root: any user and project. Admin: only projects they administer, and a key
-    for another user also needs the `manage_users` permission in that project.
+    for another user also needs the `manage_users` permission. Only root can issue a root-owned key.
 
     **Request:** form fields (`application/x-www-form-urlencoded` or
     `multipart/form-data`).
@@ -321,6 +330,7 @@ async def admin_create_api_key(
     _assert_admin_scope_for_project(current_user_id, project.id, is_root)
 
     # Assert manage_users or self-service
+    _require_key_owner_authority(is_root, target_user.user_type)
     _assert_manage_users_or_self(current_user_id, target_user.id, project.id, is_root)
 
     # Parse expiration
@@ -356,6 +366,7 @@ async def admin_create_api_key(
             error_code=ErrorCode.INTERNAL_ERROR,
         )
 
+    request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "message": "API key created successfully",
@@ -374,6 +385,7 @@ async def admin_create_api_key(
     log_success=False,
 )
 async def admin_list_api_keys(
+        request: Request,
     user_hash: Optional[str] = Query(
         None,
         description="List this user's keys. Admins only see the keys in projects they administer.",
@@ -425,11 +437,13 @@ async def admin_list_api_keys(
         project = _resolve_project_by_hash(project_hash)
         _assert_admin_scope_for_project(current_user_id, project.id, is_root)
         target_project_id = project.id
+        request.state.audit_affected_project_id = project.id
 
     # A user filter lists that user's keys, narrowed to the project filter and,
     # for admins, to the projects they administer.
     if user_hash:
         target_user = _resolve_user_by_hash(user_hash)
+        _require_key_owner_authority(is_root, target_user.user_type)
         if target_project_id is None and not user_in_scope(scope, target_user.id):
             raise AuthorizationError(
                 message="Access denied: user not in your administrative scope",
@@ -473,6 +487,7 @@ async def admin_list_api_keys(
                 limit=limit,
                 offset=offset,
                 active_only=active_only,
+                include_root=is_root,
             )
             all_keys.extend(keys)
             total += count
@@ -494,6 +509,7 @@ async def admin_list_api_keys(
             limit=limit,
             offset=offset,
             active_only=active_only,
+            include_root=is_root,
         )
     else:
         # There is no "list all keys" procedure: root must name a user or project.
@@ -526,6 +542,7 @@ async def admin_list_api_keys(
     log_success=False,
 )
 async def admin_get_api_key(
+        request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     current_user: dict = Depends(verify_admin_access),
     log_context: LogContext = None,
@@ -534,7 +551,7 @@ async def admin_get_api_key(
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie) of a root or admin user. Admins must administer the
-    key's project.
+    key's project. Root-owned keys require a root caller.
 
     **Responses:** `200` with key metadata in `data`, including project and
     owner details; `403` when the key's project is outside the admin's scope;
@@ -553,7 +570,9 @@ async def admin_get_api_key(
 
     # Assert admin scope for the key's project
     _assert_admin_scope_for_project(current_user_id, key_data["project_id"], is_root)
+    _require_key_owner_authority(is_root, key_data.get("owner_user_type"))
 
+    request.state.audit_affected_project_id = key_data["project_id"]
     return {
         "success": True,
         "message": "API key retrieved successfully",
@@ -575,6 +594,7 @@ async def admin_get_api_key(
     log_success=True,
 )
 async def admin_update_api_key(
+        request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     name: Optional[str] = Form(None, description="New label for the key."),
     description: Optional[str] = Form(None, description="New description."),
@@ -621,6 +641,7 @@ async def admin_update_api_key(
 
     # Assert admin scope
     _assert_admin_scope_for_project(current_user_id, key_data["project_id"], is_root)
+    _require_key_owner_authority(is_root, key_data.get("owner_user_type"))
     # Revocation is permanent: a revoked key is never edited, so a future
     # expires_at cannot bring it back (sp_update_api_key refuses it too).
     if key_data.get("revoked_at"):
@@ -655,6 +676,7 @@ async def admin_update_api_key(
             error_code=ErrorCode.API_KEY_NOT_FOUND,
         )
 
+    request.state.audit_affected_project_id = key_data["project_id"]
     return {
         "success": True,
         "message": "API key updated successfully",
@@ -676,6 +698,7 @@ async def admin_update_api_key(
     log_success=True,
 )
 async def admin_revoke_api_key(
+        request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     revoke_reason: Optional[str] = Form(
         None,
@@ -690,7 +713,7 @@ async def admin_revoke_api_key(
     `access_token` cookie) of a root or admin user, plus recent authentication
     (a sign-in, or an OAuth reauth of this session, within the
     recent-auth window, 5 minutes by default; refreshing the session does not renew it).
-    Admins must administer the key's project.
+    Admins must administer the key's project. Root-owned keys require a root caller.
 
     **Request:** optional form body with `revoke_reason`; the request may also
     be sent without a body.
@@ -719,6 +742,7 @@ async def admin_revoke_api_key(
 
     # Assert admin scope
     _assert_admin_scope_for_project(current_user_id, key_data["project_id"], is_root)
+    _require_key_owner_authority(is_root, key_data.get("owner_user_type"))
 
     # Revoke with cache invalidation
     result = revoke_api_key_with_cache_invalidation(
@@ -734,6 +758,7 @@ async def admin_revoke_api_key(
             error_code=ErrorCode.API_KEY_REVOKED,
         )
 
+    request.state.audit_affected_project_id = key_data["project_id"]
     return {
         "success": True,
         "message": "API key revoked successfully",
@@ -814,6 +839,7 @@ async def admin_list_user_api_keys(
     log_success=False,
 )
 async def admin_list_project_api_keys(
+        request: Request,
     project_hash: Annotated[str, Path(description="Hash of the project whose keys to list.")],
     active_only: bool = Query(False, description="Only return active keys."),
     limit: int = Query(50, ge=1, le=200, description="Page size (1-200)."),
@@ -844,8 +870,10 @@ async def admin_list_project_api_keys(
         limit=limit,
         offset=offset,
         active_only=active_only,
+        include_root=is_root,
     )
 
+    request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "message": "API keys retrieved successfully",

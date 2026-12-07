@@ -128,7 +128,7 @@ async def test_reset_password_no_plaintext_password(client, fake_redis, patched_
         patch("src.Util.db.db_enhanced.validate_session", return_value=admin_session),
         patch("src.Util.db.validate_session", return_value=admin_session),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-hash" else target_user),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="admin"),
         patch("src.routes.users.is_root_user", return_value=False),
         patch("src.routes.users.update_user", return_value={"success": True, "expires_at": "2026-04-16T00:00:00Z"}),
     ):

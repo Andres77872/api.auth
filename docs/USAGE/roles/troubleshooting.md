@@ -24,12 +24,10 @@ in bulk), or assigning or removing a permission group that contains one through 
 
 **Fix.** Have a `root` user make the change.
 
-### `403` `AUTHZ_2009` "You cannot change your own role"
+### A global role assignment returns 403
 
-**Cause.** Non-root callers cannot `PUT` or `DELETE` their own role, or list themselves in a bulk
-assignment.
-
-**Fix.** Ask another administrator or a root user.
+Individual and bulk account-role changes require a live root account. A project assignment
+or catalog-management permission grants no authority to change an account’s global role.
 
 ### `403` `AUTHZ_2009` "Cannot delete system roles"
 

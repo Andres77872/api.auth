@@ -220,6 +220,8 @@ async def validate_api_key_context(api_key: Optional[str]) -> Dict[str, Any]:
     groups: list = []
 
     if user_type == "root":
+        if key_data.get("root_owner_authorized") != 1:
+            _raise_api_key_error("no_project_access")
         permissions = ["admin", "global_admin"]
         groups = ["root_users"]
     elif user_type == "admin":
@@ -262,6 +264,7 @@ async def validate_api_key_context(api_key: Optional[str]) -> Dict[str, Any]:
         "groups": groups,
         "key_id": key_data["id"],
         "public_id": public_id,
+        "root_owner_authorized": key_data.get("root_owner_authorized") == 1,
         "secret_hash": encode_secret_hash_for_cache(stored_hash),
         "cached_at": datetime.now(timezone.utc).isoformat(),
     }

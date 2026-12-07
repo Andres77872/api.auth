@@ -9,6 +9,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
+from src.Util.admin_scope import call_audit_reader
 from src.Util.audit_session_id import audit_session_id
 from src.Util.db_config import get_connection
 from src.Util.db_error_wrapper import handle_db_operation
@@ -30,6 +31,7 @@ def get_audit_logs(
     is_success: Optional[bool] = None,
     security_event: Optional[bool] = None,
     days: int = 30,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Get paginated, filtered API audit logs.
@@ -52,7 +54,7 @@ def get_audit_logs(
     def _get():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_audit_logs', [
+            call_audit_reader(cur, 'sp_get_audit_logs', [
                 limit,
                 offset,
                 user_id,
@@ -63,7 +65,7 @@ def get_audit_logs(
                 is_success,
                 security_event,
                 days,
-            ])
+            ], allowed_projects)
 
             columns = [
                 'id', 'request_id', 'http_method', 'endpoint_path', 'route_pattern',
@@ -95,7 +97,6 @@ def get_audit_logs(
     return handle_db_operation(
         _get,
         error_context=f"get_audit_logs(limit={limit}, offset={offset}, days={days})",
-        default_return=[],
     )
 
 
@@ -108,6 +109,7 @@ def count_audit_logs(
     is_success: Optional[bool] = None,
     security_event: Optional[bool] = None,
     days: int = 30,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> int:
     """
     Count API audit logs matching filters.
@@ -118,7 +120,7 @@ def count_audit_logs(
     def _count():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_count_audit_logs', [
+            call_audit_reader(cur, 'sp_count_audit_logs', [
                 user_id,
                 project_id,
                 endpoint_path,
@@ -127,7 +129,7 @@ def count_audit_logs(
                 is_success,
                 security_event,
                 days,
-            ])
+            ], allowed_projects)
 
             row = cur.fetchone()
             return row[0] if row else 0
@@ -135,13 +137,12 @@ def count_audit_logs(
     return handle_db_operation(
         _count,
         error_context=f"count_audit_logs(days={days})",
-        default_return=0,
     )
 
 
 # =================== AUDIT STATISTICS ===================
 
-def get_audit_statistics(days: int = 7) -> Dict[str, Any]:
+def get_audit_statistics(days: int = 7, *, allowed_projects: Optional[frozenset[str]] = None) -> Dict[str, Any]:
     """
     Get comprehensive audit statistics.
 
@@ -157,7 +158,7 @@ def get_audit_statistics(days: int = 7) -> Dict[str, Any]:
     def _get():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_audit_statistics', [days])
+            call_audit_reader(cur, 'sp_get_audit_statistics', [days], allowed_projects)
 
             # Result set 1: Overview
             overview_row = cur.fetchone()
@@ -221,16 +222,6 @@ def get_audit_statistics(days: int = 7) -> Dict[str, Any]:
     return handle_db_operation(
         _get,
         error_context=f"get_audit_statistics(days={days})",
-        default_return={
-            'overview': {
-                'total_requests': 0, 'successful_requests': 0, 'failed_requests': 0,
-                'success_rate': 0.0, 'avg_duration_ms': 0.0, 'max_duration_ms': 0,
-                'avg_request_size': 0.0, 'avg_response_size': 0.0,
-            },
-            'by_method': [],
-            'top_endpoints': [],
-            'status_distribution': [],
-        },
     )
 
 
@@ -240,6 +231,7 @@ def get_security_events(
     limit: int = 100,
     offset: int = 0,
     days: int = 30,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Get security events from api_audit_log (security_event=TRUE).
@@ -250,7 +242,7 @@ def get_security_events(
     def _get():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_security_events', [limit, offset, days])
+            call_audit_reader(cur, 'sp_get_security_events', [limit, offset, days], allowed_projects)
 
             columns = [
                 'id', 'request_id', 'http_method', 'endpoint_path',
@@ -274,7 +266,6 @@ def get_security_events(
     return handle_db_operation(
         _get,
         error_context=f"get_security_events(limit={limit}, offset={offset}, days={days})",
-        default_return=[],
     )
 
 
@@ -317,7 +308,6 @@ def get_failed_requests(
     return handle_db_operation(
         _get,
         error_context=f"get_failed_requests(limit={limit}, offset={offset}, days={days})",
-        default_return=[],
     )
 
 
@@ -326,6 +316,7 @@ def get_failed_requests(
 def get_user_api_activity_summary(
     user_id: str,
     days: int = 30,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """
     Get user activity summary from api_audit_log.
@@ -340,7 +331,7 @@ def get_user_api_activity_summary(
     def _get():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_user_api_activity_summary', [user_id, days])
+            call_audit_reader(cur, 'sp_get_user_api_activity_summary', [user_id, days], allowed_projects)
 
             # Result set 1: Summary
             summary_row = cur.fetchone()
@@ -377,12 +368,4 @@ def get_user_api_activity_summary(
     return handle_db_operation(
         _get,
         error_context=f"get_user_api_activity_summary(user_id={user_id}, days={days})",
-        default_return={
-            'summary': {
-                'total_requests': 0, 'successful_requests': 0, 'failed_requests': 0,
-                'unique_endpoints': 0, 'first_request': None, 'last_request': None,
-                'avg_duration_ms': 0.0,
-            },
-            'endpoint_activity': [],
-        },
     )

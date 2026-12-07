@@ -16,6 +16,8 @@ from typing import Optional, Dict, Any, List, Union, Callable
 from functools import wraps
 from contextvars import ContextVar
 
+from src.Util.admin_scope import call_audit_reader
+from src.Util.error_handler import DatabaseError
 from src.Util.db_config import get_connection
 from src.Util.uuid_generator import generate_activity_log_id
 from src.Util.auth_constants import (
@@ -589,7 +591,8 @@ class ActivityLogger:
             target_user_id: Optional[str] = None,
             ip_address: Optional[str] = None,
             user_agent: Optional[str] = None,
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            *, affected_project_id: Optional[str] = None,
     ) -> bool:
         """
         Log an activity to the database using stored procedure
@@ -598,7 +601,8 @@ class ActivityLogger:
             user_id: ID of the user performing the action
             activity_type: Type of activity (use ActivityType enum values or catalog codes)
             details: Additional details about the activity (dict or string)
-            project_id: Project ID if applicable
+            project_id: Project context, when available
+            affected_project_id: Single project verified by the operation that produced this event
             user_group_id: User group ID if applicable
             target_user_id: Target user ID if applicable
             ip_address: IP address of the user
@@ -635,6 +639,9 @@ class ActivityLogger:
                     metadata_json
                 ])
 
+                if affected_project_id is not None:
+                    cur.execute("UPDATE activity_logs SET affected_project_id = %s WHERE id = %s",
+                                (affected_project_id, activity_id))
                 con.commit()
                 logger.info(f"AUTH_PERF|activity_log|{(time.monotonic() - t0) * 1000:.3f}")
                 return True
@@ -653,6 +660,7 @@ class ActivityLogger:
             activity_type: Optional[str] = None,
             days: int = 30,
             search: Optional[str] = None,
+            *, allowed_projects: Optional[frozenset[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Get recent activities with filtering using stored procedure
@@ -674,7 +682,7 @@ class ActivityLogger:
                 cur = con.cursor()
 
                 # Call stored procedure to get activity logs
-                cur.callproc('sp_get_activity_logs', [
+                call_audit_reader(cur, 'sp_get_activity_logs', [
                     limit,
                     offset,
                     user_id,
@@ -682,7 +690,7 @@ class ActivityLogger:
                     activity_type,
                     days,
                     search,
-                ])
+                ], allowed_projects)
 
                 # Fetch results from the stored procedure
                 # In pymysql, callproc returns the result, use fetchall directly
@@ -719,8 +727,7 @@ class ActivityLogger:
                 return activities
 
         except Exception as e:
-            logger.error(f"Failed to get recent activity: {str(e)}")
-            return []
+            raise DatabaseError("Failed to get recent activity", original_error=e) from e
 
     @staticmethod
     def count_activity_logs(
@@ -729,6 +736,7 @@ class ActivityLogger:
             activity_type: Optional[str] = None,
             days: int = 30,
             search: Optional[str] = None,
+            *, allowed_projects: Optional[frozenset[str]] = None,
     ) -> int:
         """
         Count activity logs with filtering using stored procedure
@@ -748,24 +756,23 @@ class ActivityLogger:
                 cur = con.cursor()
 
                 # Call stored procedure to count activity logs
-                cur.callproc('sp_count_activity_logs', [
+                call_audit_reader(cur, 'sp_count_activity_logs', [
                     user_id,
                     project_id,
                     activity_type,
                     days,
                     search,
-                ])
+                ], allowed_projects)
 
                 # Fetch result from stored procedure
                 row = cur.fetchone()
                 return row[0] if row else 0
 
         except Exception as e:
-            logger.error(f"Failed to count activity logs: {str(e)}")
-            return 0
+            raise DatabaseError("Failed to count activity logs", original_error=e) from e
 
     @staticmethod
-    def get_activity_by_id(activity_id: str) -> Optional[Dict[str, Any]]:
+    def get_activity_by_id(activity_id: str, *, allowed_projects: Optional[frozenset[str]] = None) -> Optional[Dict[str, Any]]:
         """
         Get a single activity log entry by ID with enriched fields.
 
@@ -779,13 +786,22 @@ class ActivityLogger:
             with get_connection() as con:
                 cur = con.cursor()
 
-                cur.execute("""
+                predicate = "al.id = %s"
+                params = [activity_id]
+                project_column = "al.project_id"
+                if allowed_projects is not None:
+                    if not allowed_projects:
+                        return None
+                    project_column = "al.affected_project_id"
+                    predicate += " AND al.affected_project_id IN %s"
+                    params.append(tuple(sorted(allowed_projects)))
+                cur.execute(f"""
                     SELECT 
                         al.id,
                         al.user_id,
                         al.activity_type,
                         al.details,
-                        al.project_id,
+                        {project_column},
                         al.user_group_id,
                         al.target_user_id,
                         al.ip_address,
@@ -805,12 +821,12 @@ class ActivityLogger:
                         ac.activity_description
                     FROM activity_logs al
                     LEFT JOIN users u ON al.user_id = u.id
-                    LEFT JOIN projects p ON al.project_id = p.id
+                    LEFT JOIN projects p ON {project_column} = p.id
                     LEFT JOIN users tu ON al.target_user_id = tu.id
                     LEFT JOIN user_groups ug ON al.user_group_id = ug.id
                     LEFT JOIN activity_catalog ac ON al.activity_catalog_id = ac.id
-                    WHERE al.id = %s
-                """, (activity_id,))
+                    WHERE {predicate}
+                """, params)
 
                 row = cur.fetchone()
                 if not row:
@@ -842,8 +858,7 @@ class ActivityLogger:
                 }
 
         except Exception as e:
-            logger.error(f"Failed to get activity by id: {str(e)}")
-            return None
+            raise DatabaseError("Failed to get activity by id", original_error=e) from e
 
     @staticmethod
     def get_activity_catalog(category: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1068,6 +1083,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_CREATION.value,
             details={"project_name": project_name},
             project_id=project_id,
+            affected_project_id=project_id,
             **ActivityLogger._get_request_context(),
             **kwargs
         )
@@ -1080,6 +1096,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_UPDATE.value,
             details={"changes": changes},
             project_id=project_id,
+            affected_project_id=project_id,
             **ActivityLogger._get_request_context(),
             **kwargs
         )
@@ -1092,6 +1109,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_DELETE.value,
             details={"project_name": project_name},
             project_id=project_id,
+            affected_project_id=project_id,
             **ActivityLogger._get_request_context(),
             **kwargs
         )
@@ -1104,6 +1122,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_MEMBER_ADD.value,
             details="Added member to project",
             project_id=project_id,
+            affected_project_id=project_id,
             target_user_id=target_user_id,
             **ActivityLogger._get_request_context(),
             **kwargs
@@ -1117,6 +1136,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_MEMBER_REMOVE.value,
             details="Removed member from project",
             project_id=project_id,
+            affected_project_id=project_id,
             target_user_id=target_user_id,
             **ActivityLogger._get_request_context(),
             **kwargs
@@ -1130,6 +1150,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_MEMBER_REMOVED.value,
             details="Member removed from project",
             project_id=project_id,
+            affected_project_id=project_id,
             target_user_id=target_user_id,
             **ActivityLogger._get_request_context(),
             **kwargs
@@ -1143,6 +1164,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_OWNERSHIP_TRANSFERRED.value,
             details="Project ownership transferred",
             project_id=project_id,
+            affected_project_id=project_id,
             target_user_id=target_user_id,
             **ActivityLogger._get_request_context(),
             **kwargs
@@ -1156,6 +1178,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_ARCHIVED.value,
             details="Project archived",
             project_id=project_id,
+            affected_project_id=project_id,
             **ActivityLogger._get_request_context(),
             **kwargs
         )
@@ -1168,6 +1191,7 @@ class ActivityLogger:
             activity_type=ActivityType.PROJECT_UNARCHIVED.value,
             details="Project unarchived",
             project_id=project_id,
+            affected_project_id=project_id,
             **ActivityLogger._get_request_context(),
             **kwargs
         )
@@ -1427,9 +1451,9 @@ def count_activity_logs(**kwargs) -> int:
     return activity_logger.count_activity_logs(**kwargs)
 
 
-def get_activity_by_id(activity_id: str) -> Optional[Dict[str, Any]]:
+def get_activity_by_id(activity_id: str, *, allowed_projects: Optional[frozenset[str]] = None) -> Optional[Dict[str, Any]]:
     """Convenience function for getting a single activity by ID"""
-    return activity_logger.get_activity_by_id(activity_id)
+    return activity_logger.get_activity_by_id(activity_id, allowed_projects=allowed_projects)
 
 
 def get_activity_catalog(category: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1447,12 +1471,12 @@ def get_activity_stats(project_id: Optional[str] = None, days: int = 30) -> List
     return activity_logger.get_activity_stats(project_id, days)
 
 
-def get_recent_security_events(p_hours: int = 24, p_limit: int = 100) -> List[Dict[str, Any]]:
+def get_recent_security_events(p_hours: int = 24, p_limit: int = 100, *, allowed_projects: Optional[frozenset[str]] = None) -> List[Dict[str, Any]]:
     """Convenience function for getting recent security events from activity_logs"""
     try:
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_recent_security_events', [p_hours, p_limit])
+            call_audit_reader(cur, 'sp_get_recent_security_events', [p_hours, p_limit], allowed_projects)
 
             columns = [
                 'id', 'user_id', 'activity_type', 'details', 'ip_address',
@@ -1471,8 +1495,7 @@ def get_recent_security_events(p_hours: int = 24, p_limit: int = 100) -> List[Di
             return events
 
     except Exception as e:
-        logger.error(f"Failed to get recent security events: {str(e)}")
-        return []
+        raise DatabaseError("Failed to get recent security events", original_error=e) from e
 
 
 # ========== Context Manager for Auto-Logging ==========

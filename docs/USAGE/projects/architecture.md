@@ -40,7 +40,7 @@ currently falls short. The access chain that connects users to projects is descr
 | `sp_get_user_accessible_projects` | `GET /projects` for other callers; group-reach checks |
 | `sp_update_project` | `PUT /projects/{project_hash}` |
 | `sp_delete_project` | `DELETE /projects/{project_hash}` |
-| `sp_get_project_members_paginated` | `GET /projects/{project_hash}/members` |
+| `sp_get_project_members_paginated_scoped` | `GET /projects/{project_hash}/members` |
 | `sp_get_user_groups_for_project` | `GET /projects/{project_hash}/groups` |
 | `sp_get_project_statistics` | `statistics` on details and `/stats`: project row, access counts, then per-group member counts |
 | `sp_get_project_groups_for_project` | `project_groups` on details |

@@ -11,20 +11,20 @@ from datetime import datetime, timezone
 import re
 from typing import Annotated, Optional, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Depends, Path, Query
+from fastapi import APIRouter, Depends, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.activity_logger import get_recent_activity, count_activity_logs, ActivityType, get_activity_by_id
 from src.Util.security import HTTPBearerOrCookie
+from src.Util.admin_scope import audit_project_ids, require_root_authority
 from src.Util.decorators import log_and_handle_errors
 from src.Util.log_context_models import LogContext
-from src.Util.error_handler import AuthorizationError, ErrorCode, NotFoundError, ValidationError
-from src.Util.db_error_wrapper import handle_db_operation
+from src.Util.error_handler import ErrorCode, NotFoundError, ValidationError
 from src.Util.db import (
     count_users, count_projects, count_active_sessions,
     get_recent_users_count, get_recent_projects_count,
     get_recent_activity_count, check_database_health, check_redis_health,
-    is_root_user, get_user_type, count_user_groups
+    count_user_groups
 )
 from src.Util.db.db_project_groups import count_project_groups
 # Imported as a module: the route handlers below reuse these helpers' names.
@@ -48,8 +48,7 @@ async def get_dashboard_stats(
     """
     Return headline counts for the admin dashboard.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `totals` (users, projects, user groups, project groups,
     active sessions, activities in the last 7 days), `recent_activity` and `growth`
@@ -58,14 +57,7 @@ async def get_dashboard_stats(
     (database and Redis status; `overall_status` is `healthy` only when both are healthy).
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(log_context.user_id)
     
     # Get basic counts
     total_users = count_users()
@@ -155,8 +147,7 @@ async def get_activity_feed(
     """
     List activity-log entries, newest first, with filters and offset pagination.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Request:** the activity-type filter is the `activity_type_filter` query parameter;
     an empty `search` is ignored.
@@ -166,20 +157,14 @@ async def get_activity_feed(
     `filters`.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    allowed_projects = audit_project_ids(log_context.user_id)
     
     # Treat empty string as None (no filtering)
     search_param = search if search else None
     
     # Get recent activities with filters
     activities = get_recent_activity(
+        allowed_projects=allowed_projects,
         limit=limit,
         offset=offset,
         user_id=user_id,
@@ -191,6 +176,7 @@ async def get_activity_feed(
 
     # Get total count for pagination
     total_count = count_activity_logs(
+        allowed_projects=allowed_projects,
         user_id=user_id,
         project_id=project_id,
         activity_type=activity_type_filter,
@@ -269,14 +255,7 @@ async def get_activity_types(
     enum, whether or not any entry of that type has been logged.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    audit_project_ids(log_context.user_id)
     
     # Get activity types from enum
     activity_types = [activity_type.value for activity_type in ActivityType]
@@ -294,29 +273,21 @@ async def get_activity_types(
     log_success=False
 )
 async def get_activity_detail(
-        activity_id: Annotated[str, Path(description="Activity log ID: `act-` followed by 32 hex characters.")],
+        activity_id: Annotated[str, Path(description="Application `act-<32 hex>` or trigger `act-log-<UUID>` activity ID.")],
         credentials: HTTPAuthorizationCredentials = Depends(security),
         log_context: LogContext = None
 ) -> Dict[str, Any]:
     """
     Return one activity-log entry with all stored and enriched fields.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Responses:** 200 with `activity` (type, details, severity, user/project/target
     summaries, IP, user agent, metadata and activity-type name/category/description);
-    400 if the ID is not `act-` plus 32 hex characters; 404 if no entry has that ID.
+    Malformed IDs return 400. An unknown or out-of-scope entry returns 404.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    allowed_projects = audit_project_ids(log_context.user_id)
     
     # Validate activity_id format
     if not activity_id or not activity_id.strip():
@@ -325,15 +296,14 @@ async def get_activity_detail(
             error_code=ErrorCode.INVALID_INPUT,
         )
     
-    # Validate activity_id matches expected format: act-{32 hex chars}
-    if not re.match(r'^act-[0-9a-fA-F]{32}$', activity_id):
+    if not re.fullmatch(r'act-(?:[0-9a-fA-F]{32}|log-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})', activity_id):
         raise ValidationError(
             message=f"Invalid activity ID format: {activity_id}",
             error_code=ErrorCode.INVALID_INPUT,
         )
     
     # Fetch activity by ID
-    activity = get_activity_by_id(activity_id)
+    activity = get_activity_by_id(activity_id, allowed_projects=allowed_projects)
     
     if not activity:
         raise NotFoundError(
@@ -390,8 +360,7 @@ async def get_system_health(
     """
     Check database and Redis health and return a simple score for the admin dashboard.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `components` (database, redis), `metrics` (total users,
     projects, active sessions) and `health_score`: 100, minus 50 if the database check
@@ -399,14 +368,7 @@ async def get_system_health(
     or more, otherwise `unhealthy`. For the full component report see `GET /system/health`.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(log_context.user_id)
     
     # Get health checks
     db_health = check_database_health()
@@ -462,8 +424,7 @@ async def get_user_statistics(
     """
     Return active-user counts by type plus new and active users over the last `days` days.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `statistics`: `total_users` and `user_types` (active users
     only), `new_users`, `active_users` (distinct users with activity-log entries),
@@ -471,14 +432,7 @@ async def get_user_statistics(
     holds only an `error` message.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(log_context.user_id)
     
     stats = system_metrics.get_user_statistics(days)
 
@@ -503,8 +457,7 @@ async def get_project_statistics(
     """
     Return active-project counts, new and activity-bearing projects over the last `days` days, and average membership.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `statistics`: `total_projects` (active only), `new_projects`,
     `active_projects` (distinct projects with activity-log entries),
@@ -512,14 +465,7 @@ async def get_project_statistics(
     `statistics` holds only an `error` message.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(log_context.user_id)
     
     stats = system_metrics.get_project_statistics(days)
 
@@ -543,8 +489,7 @@ async def get_system_overview(
     """
     Return host resource usage, database/Redis health, application metrics, and Patreon and billing status.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `system_overview`: `health_score` and `status` (`healthy` at
     80 or more, `degraded` at 60 or more, otherwise `unhealthy`), host CPU, memory, disk
@@ -553,14 +498,7 @@ async def get_system_overview(
     that long. On an internal failure the overview is `{"status": "error", "health_score": 0, ...}`.
     """
     # Check admin access
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(log_context.user_id)
     
     overview = system_metrics.get_system_overview()
 

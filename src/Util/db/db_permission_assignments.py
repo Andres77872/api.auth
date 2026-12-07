@@ -252,7 +252,7 @@ def get_user_permission_groups(user_id: str):
     )
 
 
-def get_users_with_permission_group(permission_group_id: str):
+def get_users_with_permission_group(permission_group_id: str, *, scope=None):
     """
     Get users that have a specific permission group directly assigned.
     
@@ -269,7 +269,20 @@ def get_users_with_permission_group(permission_group_id: str):
         with get_connection() as con:
             cur = con.cursor(pymysql.cursors.DictCursor)
             
-            cur.callproc('sp_get_users_with_permission_group', (permission_group_id,))
+            if scope is None or scope.is_root:
+                cur.callproc('sp_get_users_with_permission_group', (permission_group_id,))
+            else:
+                from src.Util.db.db_user_directory import user_directory_filter
+
+                predicate, params = user_directory_filter(scope)
+                cur.execute(
+                    f"""SELECT u.id, u.user_hash, u.username, u.email, u.user_type, u.role_id,
+                               upg.assigned_at, upg.assigned_by, upg.notes
+                        FROM user_permission_groups upg JOIN v_users u ON u.id = upg.user_id
+                        WHERE upg.permission_group_id = %s AND upg.is_active AND {predicate}
+                        ORDER BY u.username""",
+                    [permission_group_id, *params],
+                )
             return cur.fetchall()
     
     return handle_db_operation(

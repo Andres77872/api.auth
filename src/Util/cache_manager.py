@@ -51,6 +51,7 @@ REVOKED_FAMILY_PREFIX = "revoked_family:"
 USER_SESSIONS_PREFIX = "user_sessions:"
 USER_REFRESH_FAMILIES_PREFIX = "user_refresh_families:"
 ACCESS_PREFIX = "access:"
+ACCESS_PROJECT_SEPARATOR = "_project:_"
 ROLE_PREFIX = "role:"
 USER_INFO_PREFIX = "user_info:"
 PERMISSION_PREFIX = "permission:"
@@ -83,10 +84,13 @@ class CacheManager:
         return int(self.redis.delete(*keys))
 
     def _delete_pattern(self, pattern: str, batch_size: int = 100) -> int:
+        return self._delete_keys_in_batches(self._iter_keys(pattern, count=batch_size), batch_size)
+
+    def _delete_keys_in_batches(self, keys: Iterator[Any], batch_size: int = 100) -> int:
         deleted_count = 0
         batch: List[Any] = []
 
-        for key in self._iter_keys(pattern, count=batch_size):
+        for key in keys:
             batch.append(key)
             if len(batch) >= batch_size:
                 deleted_count += self._delete_keys(batch)
@@ -99,41 +103,27 @@ class CacheManager:
         return sum(1 for _ in self._iter_keys(pattern, count=batch_size))
 
     def invalidate_user_sessions(self, user_id: str) -> int:
-        invalidated_count = 0
-
-        # Scan raw session keys
-        for key in self._iter_keys(f"{SESSION_PREFIX}*", count=100):
-            try:
-                session_data = self.redis.get(key)
-                if not session_data:
-                    continue
-
-                data = json.loads(session_data)
-                if data.get('user_id') == user_id:
-                    invalidated_count += int(self.redis.delete(key))
-            except Exception:
-                continue
-
-        # Phase 2.1c: Also invalidate full-session cache keys
-        return invalidated_count + self.invalidate_user_full_sessions(user_id)
+        deleted = self._delete_user_session_records(SESSION_PREFIX, user_id)
+        return deleted + self.invalidate_user_full_sessions(user_id)
 
     def invalidate_user_full_sessions(self, user_id: str) -> int:
-        """Drop the user's derived ``session_full:*`` entries; the access sessions stay valid."""
-        invalidated_count = 0
-        for key in self._iter_keys(f"{SESSION_FULL_PREFIX}*", count=100):
-            try:
-                raw = self.redis.get(key)
-                if not raw:
-                    continue
-                if isinstance(raw, bytes):
-                    raw = raw.decode()
-                data = json.loads(raw)
-                if data.get('user_id') == user_id:
-                    invalidated_count += int(self.redis.delete(key))
-            except Exception:
-                continue
+        """Drop the user's derived session records while keeping active access sessions."""
+        return self._delete_user_session_records(SESSION_FULL_PREFIX, user_id)
 
-        return invalidated_count
+    def _delete_user_session_records(self, prefix: str, user_id: str) -> int:
+        deleted = 0
+        for key in self._iter_keys(f"{prefix}*", count=100):
+            raw = self.redis.get(key)
+            if not raw:
+                continue
+            try:
+                record = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Malformed records cannot authenticate a session.
+                continue
+            if isinstance(record, dict) and record.get("user_id") == user_id:
+                deleted += int(self.redis.delete(key))
+        return deleted
 
     # =============================================================================
     # CACHE KEY GENERATION
@@ -426,6 +416,13 @@ class CacheManager:
     # ACCESS CHECK CACHING
     # =============================================================================
 
+    @staticmethod
+    def _access_check_key(user_id: str, project_id: str) -> str:
+        # A plain underscore separates generated IDs. For IDs containing underscores,
+        # mark the boundary explicitly while preserving both legacy cleanup patterns.
+        separator = ACCESS_PROJECT_SEPARATOR if "_" in str(user_id) or "_" in str(project_id) else "_"
+        return f"{ACCESS_PREFIX}{user_id}{separator}{project_id}"
+
     def set_access_check(self, user_id: str, project_id: str, access_result: Dict[str, Any]) -> bool:
         """
         Cache access check result
@@ -439,7 +436,7 @@ class CacheManager:
             Success status
         """
         try:
-            cache_key = self._generate_cache_key(ACCESS_PREFIX, user_id, project_id)
+            cache_key = self._access_check_key(user_id, project_id)
             result_json = json.dumps(access_result, default=str)
 
             result = self.redis.setex(cache_key, ACCESS_CHECK_TTL, result_json)
@@ -465,7 +462,7 @@ class CacheManager:
             Cached access result or None
         """
         try:
-            cache_key = self._generate_cache_key(ACCESS_PREFIX, user_id, project_id)
+            cache_key = self._access_check_key(user_id, project_id)
             cached_data = self.redis.get(cache_key)
 
             if cached_data:
@@ -654,27 +651,28 @@ class CacheManager:
             logger.error(f"Failed to invalidate user cache for user_{user_id}: {e}")
             return False
 
-    def invalidate_project_cache(self, project_id: str) -> bool:
-        """
-        Invalidate all cache entries for a specific project
-        
-        Args:
-            project_id: Project ID
-            
-        Returns:
-            Success status
-        """
-        try:
-            # Find all keys related to this project
-            patterns = [
-                f"{ACCESS_PREFIX}*_{project_id}",
-                f"{PERMISSION_PREFIX}*_{project_id}_*",
-                f"{ROLE_PREFIX}*_{project_id}_*"
-            ]
+    def _project_access_keys(self, project_id: str, *, include_legacy_patterns: bool) -> Iterator[Any]:
+        separator = ACCESS_PROJECT_SEPARATOR.encode()
+        requested_project = str(project_id).encode()
+        for key in self._iter_keys(f"{ACCESS_PREFIX}*_{project_id}"):
+            raw_key = key.encode() if isinstance(key, str) else key
+            _, marker, owner = raw_key.rpartition(separator)
+            if marker:
+                matches = owner == requested_project
+            else:
+                # Extra underscores make the user/project boundary ambiguous in older keys.
+                matches = raw_key.count(b"_") == 1 or include_legacy_patterns
+            if matches:
+                yield key
 
-            deleted_count = 0
-            for pattern in patterns:
-                deleted_count += self._delete_pattern(pattern)
+    def invalidate_project_cache(self, project_id: str, *, include_legacy_patterns: bool = False) -> bool:
+        """Clear project access checks. Only root maintenance may use the broader legacy patterns."""
+        try:
+            keys = self._project_access_keys(project_id, include_legacy_patterns=include_legacy_patterns)
+            deleted_count = self._delete_keys_in_batches(keys)
+            if include_legacy_patterns:
+                for prefix in (PERMISSION_PREFIX, ROLE_PREFIX):
+                    deleted_count += self._delete_pattern(f"{prefix}*_{project_id}_*")
 
             logger.info(f"Invalidated {deleted_count} cache entries for project_{project_id}")
             return True

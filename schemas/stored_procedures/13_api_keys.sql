@@ -42,21 +42,25 @@ CREATE PROCEDURE sp_create_api_key(
     IN p_expires_at DATETIME
 )
 BEGIN
-    DECLARE v_owner_exists INT DEFAULT 0;
-    DECLARE v_owner_active INT DEFAULT 0;
+    DECLARE v_owner_type VARCHAR(20);
+    DECLARE v_owner_active BOOLEAN;
+    DECLARE v_creator_type VARCHAR(20);
     DECLARE v_project_exists INT DEFAULT 0;
     DECLARE v_project_active INT DEFAULT 0;
     DECLARE v_has_access BOOLEAN DEFAULT FALSE;
 
-    -- Validate owner user exists and is active
-    SELECT COUNT(*) INTO v_owner_exists FROM v_users WHERE id = p_owner_user_id;
-    IF v_owner_exists = 0 THEN
+    SELECT user_type, is_active INTO v_owner_type, v_owner_active
+    FROM users WHERE id = p_owner_user_id FOR SHARE;
+    IF v_owner_type IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Owner user does not exist';
     END IF;
-
-    SELECT COUNT(*) INTO v_owner_active FROM v_users WHERE id = p_owner_user_id AND is_active = 1;
-    IF v_owner_active = 0 THEN
+    IF NOT v_owner_active THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Owner user is not active';
+    END IF;
+
+    SELECT user_type INTO v_creator_type FROM users WHERE id = p_created_by AND is_active = 1 FOR SHARE;
+    IF v_owner_type = 'root' AND NOT (v_creator_type <=> 'root') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Root authority required for this key owner';
     END IF;
 
     -- Validate project exists and is active
@@ -74,67 +78,33 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Project is not active or is archived';
     END IF;
 
-    -- Check if CREATOR is root - root can create keys for any user on any project
-    -- Spec: "Root Can Manage Any Key" - root bypasses target user's project access check
-    BEGIN
-        DECLARE v_creator_type VARCHAR(20);
-        DECLARE v_creator_exists INT DEFAULT 0;
-        
-        -- Check creator exists and get their user_type
-        SELECT COUNT(*) INTO v_creator_exists FROM v_users WHERE id = p_created_by AND is_active = 1;
-        IF v_creator_exists > 0 THEN
-            SELECT user_type INTO v_creator_type FROM v_users WHERE id = p_created_by AND is_active = 1;
+    IF NOT (v_creator_type <=> 'root') THEN
+        CALL sp_check_user_project_access(p_owner_user_id, p_project_id);
+        SELECT COUNT(*) > 0 INTO v_has_access
+        FROM user_group_members ugm
+        JOIN user_groups ug ON ug.id = ugm.user_group_id AND ug.is_active = 1
+        JOIN user_group_project_groups ugpg ON ug.id = ugpg.user_group_id AND ugpg.is_active = 1
+        JOIN project_groups pg ON pg.id = ugpg.project_group_id AND pg.is_active = 1
+        JOIN project_group_members pgm ON pg.id = pgm.project_group_id AND pgm.is_active = 1
+        JOIN projects p ON p.id = pgm.project_id
+            AND p.is_active = 1
+            AND (p.archived = FALSE OR p.archived IS NULL)
+        WHERE ugm.user_id = p_owner_user_id
+          AND pgm.project_id = p_project_id
+          AND ugm.is_active = 1;
+        IF v_has_access = FALSE THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Owner user does not have access to the specified project';
         END IF;
-        
-        -- If creator is root, bypass all access checks (spec requirement)
-        IF v_creator_type = 'root' THEN
-            SET v_has_access = TRUE;
-        ELSE
-            -- Non-root creator: check that target user has access to project
-            -- This enforces: API keys can only be created for users with project access
-            CALL sp_check_user_project_access(p_owner_user_id, p_project_id);
-            -- Since MySQL stored procs can't easily capture result sets,
-            -- we re-implement the check inline here for the SIGNAL:
-            BEGIN
-                DECLARE v_owner_type VARCHAR(20);
-                SELECT user_type INTO v_owner_type FROM v_users WHERE id = p_owner_user_id AND is_active = 1;
-
-                IF v_owner_type = 'root' THEN
-                    SELECT COUNT(*) > 0 INTO v_has_access
-                    FROM projects p
-                    WHERE p.id = p_project_id
-                      AND p.is_active = 1
-                      AND (p.archived = FALSE OR p.archived IS NULL);
-                ELSE
-                    SELECT COUNT(*) > 0 INTO v_has_access
-                    FROM user_group_members ugm
-                    JOIN user_groups ug ON ug.id = ugm.user_group_id AND ug.is_active = 1
-                    JOIN user_group_project_groups ugpg ON ug.id = ugpg.user_group_id AND ugpg.is_active = 1
-                    JOIN project_groups pg ON pg.id = ugpg.project_group_id AND pg.is_active = 1
-                    JOIN project_group_members pgm ON pg.id = pgm.project_group_id AND pgm.is_active = 1
-                    JOIN projects p ON p.id = pgm.project_id
-                        AND p.is_active = 1
-                        AND (p.archived = FALSE OR p.archived IS NULL)
-                    WHERE ugm.user_id = p_owner_user_id
-                      AND pgm.project_id = p_project_id
-                      AND ugm.is_active = 1;
-                END IF;
-            END;
-
-            IF v_has_access = FALSE THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Owner user does not have access to the specified project';
-            END IF;
-        END IF;
-    END;
+    END IF;
 
     -- Insert the API key
     INSERT INTO user_project_api_keys (
-        id, public_id, project_id, owner_user_id, created_by,
+        id, public_id, project_id, owner_user_id, created_by, root_owner_authorized,
         name, description, secret_hash, hash_algorithm,
         fingerprint, secret_last4, is_active, expires_at,
         created_at
     ) VALUES (
-        p_key_id, p_public_id, p_project_id, p_owner_user_id, p_created_by,
+        p_key_id, p_public_id, p_project_id, p_owner_user_id, p_created_by, (v_owner_type = 'root' AND (v_creator_type <=> 'root')),
         p_name, p_description, p_secret_hash, p_hash_algorithm,
         p_fingerprint, p_secret_last4, TRUE, p_expires_at,
         NOW()
@@ -160,6 +130,7 @@ CREATE PROCEDURE sp_validate_api_key(
 )
 BEGIN
     DECLARE v_key_id VARCHAR(64);
+    DECLARE v_root_owner_authorized BOOLEAN;
     DECLARE v_owner_user_id VARCHAR(64);
     DECLARE v_project_id VARCHAR(64);
     DECLARE v_is_active BOOLEAN;
@@ -169,13 +140,14 @@ BEGIN
     DECLARE v_owner_active INT DEFAULT 0;
     DECLARE v_has_access BOOLEAN DEFAULT FALSE;
 
-    -- Lookup key record
+    -- A legacy root key can establish its issuer only for a self-issued credential.
     SELECT
         id, owner_user_id, project_id, is_active, expires_at,
-        secret_hash, hash_algorithm
+        secret_hash, hash_algorithm,
+        COALESCE(root_owner_authorized, created_by <=> owner_user_id)
     INTO
         v_key_id, v_owner_user_id, v_project_id, v_is_active, v_expires_at,
-        v_secret_hash, v_hash_algorithm
+        v_secret_hash, v_hash_algorithm, v_root_owner_authorized
     FROM user_project_api_keys
     WHERE public_id = p_public_id
     LIMIT 1;
@@ -220,6 +192,7 @@ BEGIN
                     SELECT COUNT(*) > 0 INTO v_has_access
                     FROM projects p
                     WHERE p.id = v_project_id
+                      AND v_root_owner_authorized
                       AND p.is_active = 1
                       AND (p.archived = FALSE OR p.archived IS NULL);
                 ELSE
@@ -253,7 +226,7 @@ BEGIN
                     v_key_id as id, p_public_id as public_id, v_owner_user_id as owner_user_id,
                     v_project_id as project_id, v_is_active as is_active, v_expires_at as expires_at,
                     v_secret_hash as secret_hash, v_hash_algorithm as hash_algorithm,
-                    'valid' as validation_status;
+                    'valid' as validation_status, v_root_owner_authorized AS root_owner_authorized;
             END IF;
         END IF;
     END IF;
@@ -340,12 +313,13 @@ END$$
 -- Lists all API keys scoped to a project, with owner username JOIN, paginated
 -- Does NOT return secret_hash
 -- ===================================================================================
-DROP PROCEDURE IF EXISTS sp_list_project_api_keys$$
-CREATE PROCEDURE sp_list_project_api_keys(
+DROP PROCEDURE IF EXISTS sp_list_project_api_keys_scoped$$
+CREATE PROCEDURE sp_list_project_api_keys_scoped(
     IN p_project_id VARCHAR(64),
     IN p_limit INT,
     IN p_offset INT,
-    IN p_active_only BOOLEAN
+    IN p_active_only BOOLEAN,
+    IN p_include_root BOOLEAN
 )
 BEGIN
     SELECT
@@ -375,15 +349,25 @@ BEGIN
     JOIN projects p ON apk.project_id = p.id
     JOIN v_users u ON apk.owner_user_id = u.id
     WHERE apk.project_id = p_project_id
+      AND (p_include_root OR u.user_type <> 'root')
       AND (p_active_only = FALSE OR apk.is_active = TRUE)
     ORDER BY apk.created_at DESC
     LIMIT p_limit OFFSET p_offset;
 
     -- Return total count for pagination
     SELECT COUNT(*) as total_count
-    FROM user_project_api_keys
-    WHERE project_id = p_project_id
-      AND (p_active_only = FALSE OR is_active = TRUE);
+    FROM user_project_api_keys apk JOIN v_users u ON apk.owner_user_id = u.id
+    WHERE apk.project_id = p_project_id
+      AND (p_include_root OR u.user_type <> 'root')
+      AND (p_active_only = FALSE OR apk.is_active = TRUE);
+END$$
+
+DROP PROCEDURE IF EXISTS sp_list_project_api_keys$$
+CREATE PROCEDURE sp_list_project_api_keys(
+    IN p_project_id VARCHAR(64), IN p_limit INT, IN p_offset INT, IN p_active_only BOOLEAN
+)
+BEGIN
+    CALL sp_list_project_api_keys_scoped(p_project_id, p_limit, p_offset, p_active_only, TRUE);
 END$$
 
 -- ===================================================================================

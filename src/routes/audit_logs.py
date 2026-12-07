@@ -5,25 +5,24 @@ Provides HTTP API surface for the Magic Auth Dashboard's audit-log monitor featu
 exposing both logging systems (activity_logs and api_audit_log) as queryable,
 filterable, and exportable endpoints.
 
-All endpoints require an access token of a root or admin user (any session scope).
+Audit reads use current admin assignments. Global email delivery logs require root.
 """
 
-import csv
-import io
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Annotated, Optional, Dict, Any, List
 
-from fastapi import APIRouter, HTTPException, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
+from src.Util.admin_scope import audit_project_ids, require_root_authority
 from src.Util.decorators import log_and_handle_errors
 from src.Util.log_context_models import LogContext
-from src.Util.error_handler import AuthorizationError, ErrorCode, NotFoundError, ValidationError
-from src.Util.db import db_email, is_root_user, get_user_type, get_user_by_id
+from src.Util.error_handler import ErrorCode, NotFoundError, ValidationError
+from src.Util.db import db_email, get_user_by_id
 from src.Util.db.db_audit_analytics import (
     get_audit_logs,
     count_audit_logs,
@@ -33,8 +32,6 @@ from src.Util.db.db_audit_analytics import (
 )
 from src.Util.activity_logger import (
     get_recent_activity,
-    count_activity_logs,
-    get_activity_by_id,
     get_recent_security_events as get_activity_security_events,
 )
 from src.Util.audit_export import (
@@ -53,23 +50,6 @@ security = HTTPBearerOrCookie()
 
 
 # =================== HELPER: Admin Auth Check ===================
-
-def _check_admin_access(log_context: LogContext) -> None:
-    """
-    Verify the current user is root or admin.
-    Raises AuthorizationError for consumer users.
-    """
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin access required",
-            error_code=ErrorCode.ACCESS_DENIED,
-        )
-
-
-# =================== HELPER: Severity Derivation ===================
 
 def _derive_severity_from_status(status_code: Optional[int]) -> str:
     """
@@ -148,8 +128,7 @@ async def list_admin_email_logs(
 ) -> Dict[str, Any]:
     """List transactional email outbox messages, newest first, with redacted recipients.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:** 200 with `logs` and offset `pagination`. There is no total count:
     `has_more` is true whenever a full page came back. Rows expose `recipient_hash` (hex)
@@ -157,7 +136,7 @@ async def list_admin_email_logs(
     never returned.
     """
 
-    _check_admin_access(log_context)
+    require_root_authority(log_context.user_id)
     logs = db_email.list_email_delivery_logs(
         limit=limit,
         offset=offset,
@@ -209,13 +188,12 @@ async def list_audit_logs(
     """
     List per-request API audit records (written by the API audit middleware), newest first.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Responses:** 200 with `logs`, `pagination` (`total`, `has_more`, `next_offset`) and
     the echoed `filters`. Out-of-range `limit` or `days` is rejected with 400.
     """
-    _check_admin_access(log_context)
+    allowed_projects = audit_project_ids(log_context.user_id)
 
     # Validate limit range
     if limit < 1 or limit > 1000:
@@ -225,6 +203,7 @@ async def list_audit_logs(
         )
 
     logs = get_audit_logs(
+        allowed_projects=allowed_projects,
         limit=limit,
         offset=offset,
         user_id=user_id,
@@ -238,6 +217,7 @@ async def list_audit_logs(
     )
 
     total_count = count_audit_logs(
+        allowed_projects=allowed_projects,
         user_id=user_id,
         project_id=project_id,
         endpoint_path=endpoint_path,
@@ -296,8 +276,7 @@ async def list_security_events(
     """
     List recent security events from the API audit log and the activity log, merged into one shape.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Behavior:** up to `limit` events are read from each source, filtered by `severity`,
     merged newest first and cut to `limit`. API-audit severity is derived from the HTTP
@@ -307,13 +286,14 @@ async def list_security_events(
     **Responses:** 200 with `events` and a `summary` (counts by source and severity,
     `period_hours`).
     """
-    _check_admin_access(log_context)
+    allowed_projects = audit_project_ids(log_context.user_id)
 
     events: List[Dict[str, Any]] = []
 
     # Fetch from api_audit_log (unless source filter excludes it)
     if source is None or source == "api_audit":
         api_events = get_security_events(
+            allowed_projects=allowed_projects,
             limit=limit,
             offset=0,
             days=days,
@@ -345,7 +325,7 @@ async def list_security_events(
     # Fetch from activity_logs (unless source filter excludes it)
     if source is None or source == "activity_log":
         hours = days * 24
-        activity_events = get_activity_security_events(p_hours=hours, p_limit=limit)
+        activity_events = get_activity_security_events(p_hours=hours, p_limit=limit, allowed_projects=allowed_projects)
         for entry in activity_events:
             sev = entry.get("severity_level", "info")
 
@@ -421,13 +401,12 @@ async def get_statistics(
     """
     Summarize API audit traffic over the last `days` days.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Responses:** 200 with `overview` (request totals, success/failure counts and
     duration stats), `by_method`, `top_endpoints` (up to 20) and `status_distribution`.
     """
-    _check_admin_access(log_context)
+    allowed_projects = audit_project_ids(log_context.user_id)
 
     # Validate days range
     if days < 1 or days > 365:
@@ -436,7 +415,7 @@ async def get_statistics(
             error_code=ErrorCode.INVALID_RANGE,
         )
 
-    stats = get_audit_statistics(days=days)
+    stats = get_audit_statistics(days=days, allowed_projects=allowed_projects)
 
     return {
         "overview": stats.get("overview", {}),
@@ -516,8 +495,7 @@ async def export_logs(
     """
     Download activity-log or API-audit records as a CSV or JSON file attachment.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Request:** JSON body `{"source", "format", "limit"?, "filters"?}`; see the request
     body schema. `limit` defaults to 1,000 and may not exceed 10,000.
@@ -528,7 +506,7 @@ async def export_logs(
     non-positive or too-large `limit`, or when more than 10,000 records match `filters`
     (regardless of `limit`; narrow the filters, e.g. `days`).
     """
-    _check_admin_access(log_context)
+    allowed_projects = audit_project_ids(log_context.user_id)
 
     # Parse request body
     try:
@@ -571,7 +549,7 @@ async def export_logs(
         )
 
     # Check if total count exceeds hard limit
-    total_count = _check_export_count(source, filters, effective_limit)
+    total_count = _check_export_count(source, filters, effective_limit, allowed_projects=allowed_projects)
     if total_count > EXPORT_HARD_LIMIT:
         raise ValidationError(
             message=f"Export would return {total_count} records, exceeding the hard limit of {EXPORT_HARD_LIMIT}",
@@ -585,13 +563,13 @@ async def export_logs(
     # Stream the export
     if fmt == "csv":
         return StreamingResponse(
-            stream_csv_export(source, filters, effective_limit),
+            stream_csv_export(source, filters, effective_limit, allowed_projects=allowed_projects),
             media_type="text/csv",
             headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
     else:  # json
         return StreamingResponse(
-            stream_json_export(source, filters, effective_limit),
+            stream_json_export(source, filters, effective_limit, allowed_projects=allowed_projects),
             media_type="application/json",
             headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
@@ -614,19 +592,17 @@ async def get_user_activity(
     """
     Summarize one user's recent activity-log and API-audit history with a merged timeline.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root or admin user; other users get 403.
+    **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
     **Responses:** 200 with `summary` (activity counts grouped by category and name from the
     user's latest 500 activity-log rows, plus API-audit totals and per-endpoint activity)
     and `timeline` (up to 50 entries from each source, newest first). 404 if the user ID
     does not exist.
     """
-    _check_admin_access(log_context)
+    allowed_projects = audit_project_ids(log_context.user_id)
 
     # Check user exists
-    user = get_user_by_id(user_id)
-    if not user:
+    if allowed_projects is None and not get_user_by_id(user_id):
         raise NotFoundError(
             message=f"User not found: {user_id}",
             error_code=ErrorCode.USER_NOT_FOUND,
@@ -634,6 +610,7 @@ async def get_user_activity(
 
     # Fetch activity log summary (from 11_activity_logging.sql)
     activity_summary_data = get_recent_activity(
+        allowed_projects=allowed_projects,
         limit=500,
         offset=0,
         user_id=user_id,
@@ -662,12 +639,13 @@ async def get_user_activity(
     activity_summary_list.sort(key=lambda x: x["count"], reverse=True)
 
     # Fetch API audit summary (from 07_sessions_analytics.sql, renamed SP)
-    api_summary_data = get_user_api_activity_summary(user_id=user_id, days=days)
+    api_summary_data = get_user_api_activity_summary(user_id=user_id, days=days, allowed_projects=allowed_projects)
     api_summary = api_summary_data.get("summary", {})
     api_endpoint_activity = api_summary_data.get("endpoint_activity", [])
 
     # Fetch recent API audit log entries for the timeline (individual events, not aggregates)
     api_audit_timeline_entries = get_audit_logs(
+        allowed_projects=allowed_projects,
         limit=50,
         offset=0,
         user_id=user_id,
@@ -675,6 +653,9 @@ async def get_user_activity(
     )
 
     # Build combined timeline
+    if allowed_projects is not None and not activity_summary_data and not api_audit_timeline_entries:
+        raise NotFoundError(message="No visible activity for this user", error_code=ErrorCode.USER_NOT_FOUND)
+
     timeline: List[Dict[str, Any]] = []
 
     # Add activity log entries to timeline

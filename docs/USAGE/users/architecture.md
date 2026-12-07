@@ -57,27 +57,14 @@ procedures are defined under `schemas/`.
 
 ## Scoping
 
-Two scope models coexist:
+Directory and role reads use the admin's current assigned projects. Ordinary membership can
+grant project access. Administrative access comes from membership of the project's
+`admin_<project_id>` group. SQL applies the same scope and filters to rows, totals and
+pagination. Nested groups and projects also respect that scope.
 
-| Model | Admin's projects | Used by |
-| --- | --- | --- |
-| Overlap | Every project the admin reaches (`sp_get_user_accessible_projects`) | list, detail, `PUT /users/{user_hash}`, status, soft delete |
-| Assigned scope | Only projects whose admin group the admin belongs to (`resolve_admin_scope`) | search, reset-password, admin email routes, type info, list by type |
-
-`src/Util/admin_scope.py` implements the assigned-scope model. Its rules:
-
-- Only `root` and `admin` user types have any scope. Session permissions such as `admin` or
-  `manage_users` coming from a consumer's global role grant nothing on these routes.
-- The caller's type and assignments are read from the database on each request, not from the
-  session, so a demotion or unassignment applies to the next call.
-- Admins are always in scope for themselves.
-
-Root reaches every project, so both models exclude root targets explicitly: an admin's overlap and
-scope never contain a root user (`_require_target_in_admin_projects` in `src/routes/users.py`,
-`user_in_scope` in `src/Util/admin_scope.py`).
-
-The bulk routes require a root or admin caller and apply the assigned-scope model to each target
-([Bulk user operations](bulk-operations.md#authorization)).
+Owners can read their own profiles. Admins can read non-root users in assigned projects.
+Root is required for staff changes to usernames, account status, deletion, global roles,
+and recovery or activation credentials, individually or in bulk.
 
 ## Email identity invariants
 
@@ -133,7 +120,7 @@ shows the new name after their next sign-in.
 | External sign-in | `consumer` | Created by the OAuth pipeline; see the [OAuth suite](../oauth/README.md) |
 | `POST /user-types/root`, `POST /user-types/admin` | `root`, `admin` | Root-only; admin creation adds admin-group memberships |
 | Type change routes, bulk update | `user_type` | Only `PUT /user-types/{user_hash}/type` assigns an admin project |
-| Soft delete, bulk delete, bulk deactivation | `is_active = 0` | Row, addresses and history are kept; no route reactivates |
+| Soft delete, bulk delete, bulk deactivation | `is_active = 0` | Row, addresses and history are kept; root can reactivate the account flag |
 | Hard delete | Removes the row | Root-only; foreign keys cascade |
 
 Design choices visible in the code:

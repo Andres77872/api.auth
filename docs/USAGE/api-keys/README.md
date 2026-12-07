@@ -30,7 +30,7 @@ Storage is the `user_project_api_keys` table and the procedures in
 | Family | Prefix | Auth | Acts on |
 | --- | --- | --- | --- |
 | Self-service | `/users/api-keys` | Access token (`verify_session`), any user type | The caller's own keys. A key owned by someone else returns `404`. |
-| Admin | `/api-keys` | Access token of a root or admin user (`verify_admin_access`) | Keys of any user (root) or keys in projects the admin administers |
+| Admin | `/api-keys` | Access token of a root or admin user (`verify_admin_access`) | Keys of any user (root) or non-root users’ keys in projects the admin administers |
 | Validation | `/auth/validate-api-key` | `X-API-Key` header only | Resolves a raw key to its owner context. Documented in [Authentication usage cases](../authentication-usage-cases.md#validate-an-api-key). |
 
 Full endpoint tables are in [reference.md](reference.md).

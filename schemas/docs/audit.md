@@ -51,7 +51,8 @@ CREATE TABLE activity_logs (
     activity_type VARCHAR(50) NOT NULL,         -- Activity code
     activity_catalog_id VARCHAR(64),            -- Link to catalog
     details TEXT,                               -- Human-readable details
-    project_id VARCHAR(64),                     -- Project context
+    project_id VARCHAR(64),                     -- Session or operation context
+    affected_project_id VARCHAR(64),            -- Verified project for delegated audit access
     user_group_id VARCHAR(64),                  -- Group context
     target_user_id VARCHAR(64),                 -- Target of action
     ip_address VARCHAR(45),                     -- Client IP
@@ -59,7 +60,8 @@ CREATE TABLE activity_logs (
     metadata JSON,                              -- Additional structured data
     severity_level ENUM('info', 'warning', 'critical') NOT NULL DEFAULT 'info',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    INDEX idx_affected_project_time (affected_project_id, created_at DESC)
 );
 ```
 

@@ -1,7 +1,6 @@
 # Audit logs reference
 
-The contract for the audit, activity and email-log routes. Suite-wide rules (root/admin only, no
-project scoping, internal IDs, lookback window) are in [README.md](README.md#rules-and-caveats).
+The contract for the audit, activity and email-log routes. Suite-wide rules (live project assignments, root-only global history, internal IDs and lookback windows) are in [README.md](README.md#rules-and-caveats).
 
 ## Endpoints
 
@@ -73,7 +72,7 @@ Query parameters outside their range are rejected before the handler runs with `
 | --- | --- |
 | `GET /admin/audit/statistics` | `days` (default `7`, 1–365) |
 | `GET /admin/users/{user_id}/activity` | Path `user_id` (internal ID, not the user hash); `days` (default `30`, 1–365) |
-| `GET /admin/activity/{activity_id}` | Path `activity_id`: `act-` followed by 32 hex characters |
+| `GET /admin/activity/{activity_id}` | Path `activity_id` accepts `act-<32 hex>` or `act-log-<UUID>` |
 | `GET /admin/email/logs` | `limit` (default `50`, 1–500), `offset`, and exact-match `status`, `purpose`, `provider` |
 
 `email_messages.status` values: `pending`, `processing`, `retry`, `sent`, `delivered`, `bounced`,
@@ -356,13 +355,13 @@ will change. On a large `api_audit_log`, run the update in batches (for example,
 | Status | Code | When |
 | --- | --- | --- |
 | `401` | `AUTH_1003` | Missing, invalid or expired access token |
-| `403` | `AUTHZ_2001` | Caller is not a root or admin user ("Admin access required") |
+| `403` | `AUTHZ_2002` | Caller lacks the required current user type |
 | `400` | `VAL_3001` | Query parameter out of range or of the wrong type ("Request validation failed") |
-| `400` | `VAL_3001` | `GET /admin/activity/{activity_id}`: ID is not `act-` plus 32 hex characters. Export: body is not valid JSON. |
+| `400` | `VAL_3001` | `GET /admin/activity/{activity_id}`: Malformed application or trigger ID. Export: body is not valid JSON. |
 | `400` | `VAL_3002` | Export: `source` or `format` missing |
 | `400` | `VAL_3012` | Export: unknown `source` or `format` |
 | `400` | `VAL_3009` | Export: `limit` not in 1–10000, or more than `10,000` records match |
-| `404` | `NF_4004` | No activity entry with that ID |
-| `404` | `NF_4001` | `GET /admin/users/{user_id}/activity`: unknown user ID |
+| `404` | `NF_4004` | No visible activity entry with that ID |
+| `404` | `NF_4001` | `GET /admin/users/{user_id}/activity`: unknown user or no activity visible to this admin |
 
 See [Errors](../errors.md) for the envelope.

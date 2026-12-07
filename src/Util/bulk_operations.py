@@ -138,8 +138,19 @@ class BulkOperations:
                             })
                             continue
 
+                        # Prepare update fields. The active route passes
+                        # {"user_hash": ..., "updates": {...}}; keep support for
+                        # the older flat template shape for callers that still use it.
+                        requested_updates = dict(update_data.get('updates') or {})
+                        requested_updates.update({
+                            key: value
+                            for key, value in update_data.items()
+                            if key not in {'user_hash', 'updates'}
+                        })
+
                         # Get user
-                        user = get_user_by_hash(user_hash)
+                        user = (get_user_by_hash(user_hash, include_inactive=True)
+                                if requested_updates.get("is_active") is True else get_user_by_hash(user_hash))
                         if not user:
                             results["errors"].append({"user": user_hash, "error": "User not found"})
                             results["failed"] += 1
@@ -150,16 +161,6 @@ class BulkOperations:
                                 "error": "User not found"
                             })
                             continue
-
-                        # Prepare update fields. The active route passes
-                        # {"user_hash": ..., "updates": {...}}; keep support for
-                        # the older flat template shape for callers that still use it.
-                        requested_updates = dict(update_data.get('updates') or {})
-                        requested_updates.update({
-                            key: value
-                            for key, value in update_data.items()
-                            if key not in {'user_hash', 'updates'}
-                        })
 
                         unsupported_force_fields = _unsupported_forced_password_fields(requested_updates)
                         if unsupported_force_fields:

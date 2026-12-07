@@ -19,7 +19,7 @@ a JSON body. The error envelope and code catalog are in [errors.md](../errors.md
 | `/users/profile` | `GET` | Any user | - | Own account, type info, groups, projects |
 | `/users/profile` | `PUT` | Any user | Form | Change own `username` |
 | `/users/access-summary` | `GET` | Any user | - | Own groups, reachable projects and effective permissions |
-| `/users/list` | `GET` | Root, admin (overlap) | Query | Filtered, paginated user list |
+| `/users/list` | `GET` | Root, admin (scope) | Query | Filtered, paginated user list |
 | `/users/search/query` | `GET` | Root, admin (scope) | Query | Quick username/email search |
 | `/users/me/emails` | `GET` | Any user | - | Own email addresses |
 | `/users/me/emails` | `POST` | Any user | Form or JSON | Add an address and send an activation link (`202`) |
@@ -27,12 +27,12 @@ a JSON body. The error envelope and code catalog are in [errors.md](../errors.md
 | `/users/me/emails/{email_id}` | `DELETE` | Any user | - | Remove an own address |
 | `/users/me/emails/{email_id}/primary` | `POST` | Any user | - | Make an own activated address primary |
 | `/users/{user_hash}/emails` | `GET` | Root, admin (scope) | - | A user's addresses, masked |
-| `/users/{user_hash}/emails/{email_id}/resend` | `POST` | Root, admin (scope) | - | Resend activation for a user's pending address (`202`) |
-| `/users/{user_hash}` | `GET` | Self, root, admin (overlap) | Query | Account detail with groups and projects |
-| `/users/{user_hash}` | `PUT` | Root, admin (overlap) | Form | Change `username`; root also `user_type` |
-| `/users/{user_hash}/status` | `PUT` | Root, admin (overlap) | Query `is_active` | Deactivate a user |
-| `/users/{user_hash}/reset-password` | `POST` | Root, admin (scope) | - | Queue a password-reset link email |
-| `/users/{user_hash}` | `DELETE` | Root, admin (overlap) | - | Soft delete |
+| `/users/{user_hash}/emails/{email_id}/resend` | `POST` | Root | - | Resend activation for a user's pending address (`202`) |
+| `/users/{user_hash}` | `GET` | Self, root, admin (scope) | Query | Account detail with groups and projects |
+| `/users/{user_hash}` | `PUT` | Root | Form | Change `username` or `user_type` |
+| `/users/{user_hash}/status` | `PUT` | Root | Query `is_active` | Activate or deactivate a user |
+| `/users/{user_hash}/reset-password` | `POST` | Root | - | Queue a password-reset link email |
+| `/users/{user_hash}` | `DELETE` | Root | - | Soft delete |
 | `/users/{user_hash}/hard` | `DELETE` | Root | - | Permanent delete |
 | `/users/{user_hash}/type` | `PATCH` | Root | Form | Change `user_type` without assigning a project |
 
@@ -55,8 +55,8 @@ a JSON body. The error envelope and code catalog are in [errors.md](../errors.md
 
 | Path | Method | Caller | Input | Purpose |
 | --- | --- | --- | --- | --- |
-| `/admin/users/bulk-update` | `POST` | Root, admin (scope, per target) with session permission `admin` or `manage_users` | Form | Set `is_active` and/or `user_type` on up to 100 users |
-| `/admin/users/bulk-delete` | `POST` | Root, admin (scope, per target) with session permission `admin` or `manage_users` | Form | Soft-delete up to 50 users |
+| `/admin/users/bulk-update` | `POST` | Root | Form | Set `is_active` and/or `user_type` on up to 100 users |
+| `/admin/users/bulk-delete` | `POST` | Root | Form | Soft-delete up to 50 users |
 
 Fields, limits and result shapes for the bulk routes: [bulk-operations.md](bulk-operations.md).
 
@@ -65,15 +65,11 @@ Fields, limits and result shapes for the bulk routes: [bulk-operations.md](bulk-
 | Rule | Meaning | Routes |
 | --- | --- | --- |
 | Any user | Any active user type; acts on the caller's own account | `/users/profile`, `/users/access-summary`, `/users/me/emails*` |
-| Admin (overlap) | Root: any user. Admin: non-root users sharing at least one project with the admin's *accessible* projects (every project the admin reaches through any user group); the list always includes the admin. Consumers get `403`, except that anyone may read their own detail | list, detail, `PUT /users/{user_hash}`, status, soft delete |
-| Admin (scope) | Root: any user. Admin: themselves plus non-root users who reach one of the admin's *assigned* projects (membership of that project's `admin_<project_id>` group, read live). Consumers get `403` | search, reset-password, admin email routes, `/user-types/{user_hash}/info`, `/user-types/users/{user_type}`, bulk update and delete (per target) |
-| Root | Root user only; others get `403` | hard delete, type changes, root/admin creation, admin project assignment |
+| Admin (scope) | Non-root users who reach a currently assigned project, plus self on the general directory | List, search, details, masked email reads and type information |
+| Root | Any account, subject to the route's self and root-target protections | Account-wide writes, assisted reset and activation, root/admin creation and admin assignments |
 
-Root users reach every active project, but both admin rules exclude them: an admin gets `403` on a
-root target (or, in bulk, a failed entry) and never sees root users in lists or search.
-
-Every route that takes a `{user_hash}` returns `404` for an unknown or inactive user, except
-`DELETE /users/{user_hash}/hard`, which also finds inactive users.
+Owners can read their own profile and use the self-service endpoints. Root can find inactive
+users for reactivation and permanent deletion.
 
 ## Query parameters
 
@@ -93,9 +89,7 @@ Every route that takes a `{user_hash}` returns `404` for an unknown or inactive 
 | `include_group_info` | bool | `true` | Fill each user's `groups` |
 | `include_project_access` | bool | `true` | Fill each user's `projects` with `permissions` |
 
-`pagination.total` counts only by `user_type_filter` and `include_inactive`. It ignores `search`,
-`group_filter`, `project_filter` and admin scoping, and admin scoping runs after the page is fetched,
-so an admin's page can hold fewer than `limit` users. `has_more` is `offset + len(users) < total`.
+The total counts distinct users matching all filters and the caller’s current scope, before pagination.
 
 ### `GET /users/search/query`
 
@@ -105,8 +99,7 @@ so an admin's page can hold fewer than `limit` users. `has_more` is `offset + le
 | `user_type_filter` | string | - | `root`, `admin`, `consumer`; anything else returns `400` |
 | `limit` | int | `50` | Values above `100` become `100`; values below `1` become `50` |
 
-Only active users are searched, ordered by username. The admin scope filter runs after `limit`, so an
-admin can get fewer than `limit` results; `total_results` is the number returned.
+Only active users are searched, ordered by username. The search applies all filters and the caller’s current scope before the limit.
 
 ### `GET /users/{user_hash}`
 
@@ -119,7 +112,7 @@ admin can get fewer than `limit` results; `total_results` is the number returned
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `is_active` | bool | required | Missing returns `422`. `false` deactivates the account (group memberships are kept) and revokes its sessions. Inactive users return `404`, so `true` cannot reactivate anyone |
+| `is_active` | bool | required | Missing returns `422`. `false` deactivates the account (group memberships are kept) and revokes its sessions. Root can reactivate an existing inactive account with `true` |
 
 ### `GET /user-types/users/{user_type}`
 
@@ -254,7 +247,7 @@ was granted the project, not when this admin joined the group.
 | `400` | `VAL_3002` | Missing `assigned_project_ids(s)` on admin creation or promotion; empty `username` or `password` |
 | `400` | `VAL_3007` | Password rejected by the shared policy (`details.reason_codes`) |
 | `400` | `VAL_3012` | Invalid `user_type` |
-| `403` | `AUTHZ_2001` | Caller is not root/admin on a `/users` admin route; target outside the admin's overlap or scope, including any root target of an admin; non-root caller on hard delete |
+| `403` | `AUTHZ_2001` | Caller is not root/admin on a `/users` admin route; target outside the admin's assigned projects, including any root target of an admin; non-root caller on hard delete |
 | `403` | `AUTHZ_2002` | Non-root caller on a root-only `/user-types` route or `PATCH /users/{user_hash}/type`; consumer on a root-or-admin `/user-types` route or a bulk user route; admin sending `user_type`; admin listing root users |
 | `404` | `NF_4004` | Unknown or inactive `user_hash` on `/users` routes; unknown own `email_id` on `DELETE /users/me/emails/{email_id}` |
 | `404` | `NF_4001` | Unknown or inactive `user_hash` on `/user-types` routes |

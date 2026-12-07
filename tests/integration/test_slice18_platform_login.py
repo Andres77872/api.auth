@@ -134,18 +134,17 @@ async def test_platform_refresh_preserves_platform_scope_and_permissions(
 
 
 @pytest.mark.asyncio
-async def test_admin_dashboard_stats_accepts_platform_session(
+async def test_global_dashboard_accepts_platform_root_session(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
     patched_audit_logger, patched_audit_ids, patched_db_connection,
     patched_db_error_logger,
 ):
-    """Admin dashboard endpoint can be reached with a platform-scoped admin session."""
-    session = _make_session()
+    """Admin dashboard endpoint can be reached with a platform-scoped root session."""
+    session = _make_session(user_type="root")
 
     with patch("src.Util.decorators.validate_session", return_value=session), \
          patch("src.Util.decorators.get_user_by_hash", return_value=MagicMock(username="adminuser")), \
-         patch("src.routes.admin_dashboard.get_user_type", return_value="admin"), \
-         patch("src.routes.admin_dashboard.is_root_user", return_value=False), \
+         patch("src.Util.db.get_user_type", return_value="root"), \
          patch("src.routes.admin_dashboard.count_users", return_value=10), \
          patch("src.routes.admin_dashboard.count_projects", return_value=3), \
          patch("src.routes.admin_dashboard.count_active_sessions", return_value=7), \

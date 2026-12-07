@@ -19,13 +19,14 @@ DROP TRIGGER IF EXISTS trg_after_api_key_insert//
 CREATE TRIGGER trg_after_api_key_insert AFTER INSERT ON user_project_api_keys FOR EACH ROW
 BEGIN
     INSERT INTO activity_logs (
-        id, user_id, activity_type, details, project_id, target_user_id,
+        id, user_id, activity_type, details, project_id, affected_project_id, target_user_id,
         metadata, severity_level, created_at
     ) VALUES (
         CONCAT('act-log-', UUID()),
         NEW.created_by,
         'api_key_created',
         CONCAT('API key created: ', NEW.name, ' for owner ', NEW.owner_user_id, ' on project ', NEW.project_id),
+        NEW.project_id,
         NEW.project_id,
         NEW.owner_user_id,
         JSON_OBJECT(
@@ -49,7 +50,7 @@ BEGIN
     -- Key revoked: is_active went from TRUE to FALSE
     IF NEW.is_active = FALSE AND OLD.is_active = TRUE AND NEW.revoked_at IS NOT NULL THEN
         INSERT INTO activity_logs (
-            id, user_id, activity_type, details, project_id, target_user_id,
+            id, user_id, activity_type, details, project_id, affected_project_id, target_user_id,
             metadata, severity_level, created_at
         ) VALUES (
             CONCAT('act-log-', UUID()),
@@ -57,6 +58,7 @@ BEGIN
             'api_key_revoked',
             CONCAT('API key revoked: ', NEW.name, ' (', NEW.public_id, ')'),
             NEW.project_id,
+            IF(OLD.project_id <=> NEW.project_id, NEW.project_id, NULL),
             NEW.owner_user_id,
             JSON_OBJECT(
                 'key_id', NEW.id,
@@ -76,7 +78,7 @@ BEGIN
        AND (OLD.expires_at IS NULL OR OLD.expires_at < NOW())
        AND NEW.expires_at > NOW() THEN
         INSERT INTO activity_logs (
-            id, user_id, activity_type, details, project_id, target_user_id,
+            id, user_id, activity_type, details, project_id, affected_project_id, target_user_id,
             metadata, severity_level, created_at
         ) VALUES (
             CONCAT('act-log-', UUID()),
@@ -84,6 +86,7 @@ BEGIN
             'api_key_reactivated',
             CONCAT('API key reactivated: ', NEW.name, ' (', NEW.public_id, ')'),
             NEW.project_id,
+            IF(OLD.project_id <=> NEW.project_id, NEW.project_id, NULL),
             NEW.owner_user_id,
             JSON_OBJECT(
                 'key_id', NEW.id,
@@ -101,7 +104,7 @@ BEGIN
     IF NEW.is_active = FALSE AND OLD.is_active = TRUE AND NEW.revoked_at IS NULL
        AND NEW.expires_at IS NOT NULL AND NEW.expires_at <= NOW() THEN
         INSERT INTO activity_logs (
-            id, user_id, activity_type, details, project_id, target_user_id,
+            id, user_id, activity_type, details, project_id, affected_project_id, target_user_id,
             metadata, severity_level, created_at
         ) VALUES (
             CONCAT('act-log-', UUID()),
@@ -109,6 +112,7 @@ BEGIN
             'api_key_expired',
             CONCAT('API key expired: ', NEW.name, ' (', NEW.public_id, ')'),
             NEW.project_id,
+            IF(OLD.project_id <=> NEW.project_id, NEW.project_id, NULL),
             NEW.owner_user_id,
             JSON_OBJECT(
                 'key_id', NEW.id,
@@ -129,7 +133,7 @@ BEGIN
                 AND (OLD.expires_at IS NULL OR OLD.expires_at < NOW())
                 AND NEW.expires_at > NOW()) THEN
         INSERT INTO activity_logs (
-            id, user_id, activity_type, details, project_id, target_user_id,
+            id, user_id, activity_type, details, project_id, affected_project_id, target_user_id,
             metadata, severity_level, created_at
         ) VALUES (
             CONCAT('act-log-', UUID()),
@@ -137,6 +141,7 @@ BEGIN
             'api_key_updated',
             CONCAT('API key updated: ', NEW.name, ' (', NEW.public_id, ')'),
             NEW.project_id,
+            IF(OLD.project_id <=> NEW.project_id, NEW.project_id, NULL),
             NEW.owner_user_id,
             JSON_OBJECT(
                 'key_id', NEW.id,

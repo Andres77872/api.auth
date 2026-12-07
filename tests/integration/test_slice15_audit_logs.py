@@ -24,8 +24,7 @@ def _patch_audit(**extra_mocks):
     Returns a context manager that yields a dict of mock objects.
     """
     mocks = {
-        "get_user_type": MagicMock(return_value="admin"),
-        "is_root_user": MagicMock(return_value=False),
+        "audit_project_ids": MagicMock(return_value=frozenset({"prj-a"})),
         "get_audit_logs": MagicMock(return_value=[]),
         "count_audit_logs": MagicMock(return_value=0),
         "get_audit_statistics": MagicMock(return_value={"overview": {}, "by_method": [], "top_endpoints": [], "status_distribution": []}),
@@ -43,8 +42,7 @@ def _patch_audit(**extra_mocks):
 def _patch_dashboard(**extra_mocks):
     """Patch dependencies at the admin_dashboard route module level."""
     mocks = {
-        "get_user_type": MagicMock(return_value="admin"),
-        "is_root_user": MagicMock(return_value=False),
+        "audit_project_ids": MagicMock(return_value=frozenset({"prj-a"})),
         "get_recent_activity": MagicMock(return_value=[]),
         "count_activity_logs": MagicMock(return_value=0),
         "get_activity_by_id": MagicMock(return_value=None),
@@ -315,7 +313,7 @@ class TestAuditExport:
             "attachment; filename=audit_export_api_audit_"
         )
         assert response.json() == [{"id": "audit-1"}]
-        stream.assert_called_once_with("api_audit", {}, 25)
+        stream.assert_called_once_with("api_audit", {}, 25, allowed_projects=frozenset({"prj-a"}))
 
     @pytest.mark.asyncio
     async def test_csv_export(self, client, integration_env):
@@ -341,7 +339,7 @@ class TestAuditExport:
             "attachment; filename=audit_export_activity_"
         )
         assert response.text == "id,http_method\r\naudit-1,GET\r\n"
-        stream.assert_called_once_with("activity", {"days": 7}, 10)
+        stream.assert_called_once_with("activity", {"days": 7}, 10, allowed_projects=frozenset({"prj-a"}))
 
     @pytest.mark.asyncio
     async def test_limit_exceeds_hard_limit(self, client, integration_env):
@@ -377,7 +375,7 @@ class TestAuditExport:
 
         assert response.status_code == 200
         assert response.json() == []
-        stream.assert_called_once_with("api_audit", {"days": 7}, 1000)
+        stream.assert_called_once_with("api_audit", {"days": 7}, 1000, allowed_projects=frozenset({"prj-a"}))
 
 
 # ─── GET /admin/activity (search enhancement) ───────────────────────────────
@@ -462,7 +460,7 @@ class TestUserActivity:
 
     @pytest.mark.asyncio
     async def test_user_with_no_activity(self, client, integration_env):
-        with _patch_audit(
+        with _patch_audit(audit_project_ids=MagicMock(return_value=None),
             get_user_by_id=MagicMock(return_value=MagicMock(id="usr-abc123")),
             get_user_api_activity_summary=MagicMock(return_value={"summary": {"total_requests": 0, "successful_requests": 0, "failed_requests": 0, "unique_endpoints": 0, "first_request": None, "last_request": None, "avg_duration_ms": 0.0}, "endpoint_activity": []}),
             get_recent_activity=MagicMock(return_value=[]),
@@ -509,3 +507,42 @@ class TestUserActivity:
             assert entry["is_success"] is True
             assert entry["duration_ms"] == 45
             assert entry["client_ip"] == "192.168.1.1"
+
+
+@pytest.mark.parametrize("source", ["api_audit", "activity"])
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+@pytest.mark.parametrize("count_succeeds", [False, True], ids=["count-failure", "row-failure"])
+@pytest.mark.usefixtures("patched_db_error_logger")
+async def test_export_reports_database_failure_before_sending_headers(source, fmt, count_succeeds):
+    from contextlib import ExitStack
+    import pymysql
+    from tests.integration.admin_scope_support import ADMIN, AUTH, directory, router_client, session_for
+
+    reader = "src.Util.db.db_audit_analytics" if source == "api_audit" else "src.Util.activity_logger"
+    with directory(session_for(ADMIN)), ExitStack() as failures:
+        failures.enter_context(patch(reader + ".get_connection", side_effect=pymysql.OperationalError(2013, "audit read failed")))
+        if count_succeeds:
+            failures.enter_context(patch("src.routes.audit_logs._check_export_count", return_value=1))
+        async with router_client("src.routes.audit_logs") as http:
+            response = await http.post("/admin/audit/export", headers=AUTH, json={"source": source, "format": fmt})
+    assert response.status_code == 500
+    assert "content-disposition" not in response.headers
+    assert response.json()["error"]["category"] == "database"
+
+
+@pytest.mark.parametrize(("path", "reader"), [
+    ("/admin/audit/logs", "src.Util.db.db_audit_analytics"),
+    ("/admin/audit/statistics", "src.Util.db.db_audit_analytics"),
+    ("/admin/activity", "src.Util.activity_logger"),
+    ("/admin/activity/act-" + "a" * 32, "src.Util.activity_logger"),
+])
+@pytest.mark.usefixtures("patched_db_error_logger")
+async def test_audit_reader_outage_is_visible(path, reader):
+    import pymysql
+    from tests.integration.admin_scope_support import ADMIN, AUTH, directory, router_client, session_for
+
+    with directory(session_for(ADMIN)), patch(reader + ".get_connection", side_effect=pymysql.OperationalError(2013, "read failed")):
+        async with router_client("src.routes.audit_logs", "src.routes.admin_dashboard") as http:
+            response = await http.get(path, headers=AUTH)
+    assert response.status_code == 500
+    assert response.json()["error"]["category"] == "database"

@@ -133,19 +133,18 @@ paging until a page has fewer than `limit` rows.
 }
 ```
 
-The member list (`GET /projects/{project_hash}/members`) is the complete view: it also lists every
-active root user and leaves out inactive users.
+The member list includes active users visible to the caller. Only root can see root accounts.
 
 ### Project members
 
-Members are active users who reach the project through the group chain, plus every active root
-user, ordered by user type then username. Archived projects return no members.
+Members are active users who reach the project through the group chain, ordered by user type then username. Root callers also see every active root account.
+Delegated rosters exclude root accounts before filtering, counting and pagination. Archived projects return no members.
 
 | Field | Content |
 | --- | --- |
 | `user_hash`, `username`, `email`, `user_type`, `is_active`, `created_at` | From the user record |
 | `access_level` | `root_access`, `admin_access` or `group_access`, from `user_type` |
-| `groups` | Consumers only: names of all their user groups; `[]` for root and admin users |
+| `groups` | Consumers only: names of user groups visible to the caller; `[]` for root and admin users |
 | `joined_at` | Earliest active grant that reaches the project; project creation time for root users |
 | `granted_by` | Always `null` |
 
@@ -154,10 +153,7 @@ user, ordered by user type then username. Archived projects return no members.
 
 ### Activity entries
 
-Entries are newest first and include `activity_type`, `activity_name`, `activity_category`,
-`details`, `metadata`, `severity_level`, `created_at`, the acting user (`user_id`, `username`,
-`user_hash`), any target user, `ip_address` and `user_agent`. `pagination.total` is the filtered
-count.
+Entries are newest first and must have verified ownership for this project. Members see event IDs, types, names, project IDs, timestamps and severity. Root and assigned project admins also see actor and audit metadata.
 
 ### Not implemented (501)
 

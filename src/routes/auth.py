@@ -1718,6 +1718,7 @@ async def validate_user_api_key(
     if context.get("auth_method") != "api_key":
         raise HTTPException(status_code=500, detail="Invalid API-key validation context")
 
+    request.state.audit_api_key_actor =
     user_hash = context.get("user_hash")
     if not user_hash:
         raise HTTPException(status_code=500, detail="API-key validation context missing user_hash")

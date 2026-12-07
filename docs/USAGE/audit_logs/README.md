@@ -27,10 +27,12 @@ example `api_key_created`, `role_assigned`). See [reference.md](reference.md#act
 Platform-wide rules are in [Platform-wide contracts](../README.md#platform-wide-contracts). These
 apply to this suite:
 
-- **Root and admin user types only.** Every route checks the caller's user type. An `admin`
-  permission from a global role does not grant access; other callers get `403` `AUTHZ_2001`.
-- **No project scoping.** An admin sees every project's records, not only the projects they
-  administer.
+- Root can read the full history. Project admins can read records whose verified
+  `affected_project_id` belongs to a project they currently administer. An admin with no
+  assignments sees an empty feed. The same rule applies to totals, timelines and exports.
+- Only root can read global email delivery logs and platform dashboard summaries.
+- Existing rows with unknown ownership stay visible to root. The session's `project_id`
+  is retained for context and never grants access to a row.
 - **Filters take internal IDs.** `user_id` and `project_id` are internal IDs (`usr-...`), not user
   or project hashes.
 - **A lookback window always applies.** `days` defaults to `30` (`7` for statistics) and accepts

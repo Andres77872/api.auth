@@ -125,8 +125,7 @@ def _error(response: httpx.Response) -> dict:
 async def test_admin_statistics_routes_return_metrics(db, path, helper, args, body_key):
     stats = {"from": helper}
     with patch("src.Util.decorators.validate_session", return_value=_session()), \
-         patch.object(admin_dashboard, "is_root_user", return_value=True), \
-         patch.object(admin_dashboard, "get_user_type", return_value="admin"), \
+         patch("src.Util.db.get_user_type", return_value="root"), \
          patch(f"src.Util.system_metrics.{helper}", return_value=stats) as fetch:
         async with _client(admin_dashboard.router) as client:
             response = await client.get(path, headers=BEARER)
@@ -139,9 +138,10 @@ async def test_admin_statistics_routes_return_metrics(db, path, helper, args, bo
 # ─── 2. Bulk routes read the helper result shape they are given ──────────────
 
 @pytest.fixture
-def bulk_admin():
+def bulk_root(root_group_contract):
     with patch.object(bulk_routes, "validate_session", return_value=_session()), \
-         patch.object(bulk_routes, "get_user_by_hash", return_value=_user()), \
+         patch.object(bulk_routes, "get_user_by_hash", return_value=_user(user_type="root")), \
+         patch("src.Util.db.get_user_type", return_value="root"), \
          patch.object(bulk_routes, "resolve_admin_scope", return_value=AdminScope("usr-admin-id", "root")), \
          patch("src.Util.auth_lifecycle.revoke_user_auth_state"), \
          patch.object(bulk_helpers, "log_activity"), \
@@ -152,7 +152,7 @@ def bulk_admin():
 
 
 @pytest.mark.asyncio
-async def test_bulk_delete_reports_its_deletions(db, bulk_admin):
+async def test_bulk_delete_reports_its_deletions(db, bulk_root):
     targets = {
         "usr-alice": _user(id="usr-1", user_hash="usr-alice", username="alice", user_type="consumer"),
         "usr-root": _user(id="usr-2", user_hash="usr-root", username="rooty", user_type="root"),
@@ -178,7 +178,7 @@ async def test_bulk_delete_reports_its_deletions(db, bulk_admin):
 
 
 @pytest.mark.asyncio
-async def test_bulk_assign_roles_resolves_role_names(db, bulk_admin):
+async def test_bulk_assign_roles_resolves_role_names(db, bulk_root):
     project = SimpleNamespace(id="prj-1", project_hash="prj-hash-1", project_name="Demo")
     roles = {"editor": {"id": "role-editor-id", "role_hash": "rh-editor", "role_name": "editor"}}
     with patch("src.Util.db.get_project_by_hash", return_value=project), \
@@ -199,7 +199,7 @@ async def test_bulk_assign_roles_resolves_role_names(db, bulk_admin):
 
 
 @pytest.mark.asyncio
-async def test_bulk_assign_roles_rejects_unknown_role_before_writing(db, bulk_admin):
+async def test_bulk_assign_roles_rejects_unknown_role_before_writing(db, bulk_root):
     project = SimpleNamespace(id="prj-1", project_hash="prj-hash-1", project_name="Demo")
     with patch("src.Util.db.get_project_by_hash", return_value=project), \
          patch.object(db_global_roles, "get_role_by_name", create=True, return_value=None), \
@@ -217,7 +217,7 @@ async def test_bulk_assign_roles_rejects_unknown_role_before_writing(db, bulk_ad
 
 
 @pytest.mark.asyncio
-async def test_bulk_group_assign_resolves_group_names(db, bulk_admin):
+async def test_bulk_group_assign_resolves_group_names(db, bulk_root):
     group = SimpleNamespace(id="ug-1", group_hash="ugh-editors", group_name="editors", is_active=True)
     with patch.object(bulk_routes, "get_user_group_by_name", create=True, side_effect={"editors": group}.get), \
          patch("src.Util.db.get_user_group_by_hash", side_effect={"ugh-editors": group}.get), \
@@ -238,7 +238,7 @@ async def test_bulk_group_assign_resolves_group_names(db, bulk_admin):
 
 
 @pytest.mark.asyncio
-async def test_bulk_group_assign_rejects_unknown_group_before_writing(db, bulk_admin):
+async def test_bulk_group_assign_rejects_unknown_group_before_writing(db, bulk_root):
     with patch.object(bulk_routes, "get_user_group_by_name", create=True, return_value=None), \
          patch("src.Util.db.assign_user_to_user_group") as assign:
         async with _client(bulk_routes.router) as client:
@@ -315,7 +315,8 @@ async def test_role_routes_return_their_intended_errors(db, method, path, db_res
 
 @pytest.mark.asyncio
 async def test_direct_assignment_of_unknown_permission_group_is_404(db):
-    with patch.object(permission_routes, "validate_session", return_value=_session()), \
+    with patch("src.Util.db.get_user_type", return_value="root"), \
+         patch.object(permission_routes, "validate_session", return_value=_session()), \
          patch.object(permission_routes, "get_user_by_hash", return_value=_user()), \
          patch.object(db_global_roles, "get_permission_group_by_hash", return_value=None):
         async with _client(permission_routes.router) as client:
@@ -370,9 +371,10 @@ async def test_permission_admin_guard_admits_consumers_holding_manage_roles(db, 
     consumer = _user(id="usr-1", user_hash="usr-alice", username="alice", user_type="consumer")
     with patch.object(permission_routes, "validate_session", return_value=_session(user_hash="usr-alice")), \
          patch.object(permission_routes, "get_user_by_hash", return_value=consumer), \
-         patch.object(permission_routes, "get_user_permission_groups", return_value=[]):
+         patch.object(permission_routes, "get_user_group_by_hash", return_value=SimpleNamespace(id="g", group_hash="group", group_name="team")), \
+         patch.object(permission_routes, "get_user_group_permission_groups", return_value=[]):
         async with _client(permission_routes.router) as client:
-            response = await client.get("/permissions/users/usr-alice/permission-groups", headers=BEARER)
+            response = await client.get("/permissions/admin/user-groups/group/permission-groups", headers=BEARER)
 
     assert response.status_code == status, response.text
 
@@ -408,7 +410,8 @@ async def test_health_reports_database_outage_as_unhealthy(
 ):
     outage = DatabaseError(message="Database connection error", error_code=ErrorCode.CONNECTION_ERROR)
     with patch("src.routes.system.validate_session", return_value=_session()), \
-         patch("src.routes.system.count_users", side_effect=outage), \
+         patch("src.routes.system.is_root_user", return_value=True), \
+         patch("src.routes.system.check_database_health", side_effect=outage), \
          patch("src.routes.system.count_user_groups", side_effect=outage), \
          patch("src.routes.system.count_project_groups", return_value=3):
         response = await client.get("/system/health", headers=BEARER)

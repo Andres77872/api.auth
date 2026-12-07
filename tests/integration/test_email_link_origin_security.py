@@ -17,12 +17,13 @@ from src.Util.patreon.config import load_patreon_config
 
 
 USER_HASH = "usr-11111111-1111-4111-8111-111111111111"
+TARGET_HASH = "usr-22222222-2222-4222-8222-222222222222"
 ROUTES = [
     ("/auth/password/forgot", {"email_or_username": "victim@example.test"}, "enqueue_password_reset_link", "reset_link"),
     ("/users/me/emails", {"email": "victim@example.test"}, "add_user_email_and_enqueue", "activation_link"),
     ("/users/me/emails/email-fixture/resend", None, "resend_user_email_activation", "activation_link"),
-    (f"/users/{USER_HASH}/emails/email-fixture/resend", None, "resend_user_email_activation", "activation_link"),
-    (f"/users/{USER_HASH}/reset-password", None, "enqueue_admin_password_reset_link", "reset_link"),
+    (f"/users/{TARGET_HASH}/emails/email-fixture/resend", None, "resend_user_email_activation", "activation_link"),
+    (f"/users/{TARGET_HASH}/reset-password", None, "enqueue_admin_password_reset_link", "reset_link"),
     ("/auth/patreon/link/request", {"patreon_email_hint": "patron-linked@example.test", "explicit_user_intent": True}, "create_patreon_proof", "patreon_link_proof_url"),
 ]
 
@@ -40,16 +41,14 @@ def link_seams(monkeypatch, integration_env):
     member = member_payload["data"][0]
     campaign_id = member["relationships"]["campaign"]["data"]["id"]
     session = SimpleNamespace(user_id="1", user_hash=USER_HASH, user_type="consumer", session_id="test-session")
-    user = SimpleNamespace(id="1", user_hash=USER_HASH, username="fixture", user_type="admin", is_active=True)
-    scope = SimpleNamespace(is_admin=True)
+    user = SimpleNamespace(id="1", user_hash=USER_HASH, username="fixture", user_type="root", is_active=True)
+    target = SimpleNamespace(id="2", user_hash=TARGET_HASH, username="recipient", user_type="consumer", is_active=True)
+    monkeypatch.setattr("src.Util.db.get_user_type", lambda user_id: "root" if str(user_id) == user.id else "consumer")
     queues = {}
     config = load_patreon_config()
     with ExitStack() as stack:
         for obj, name, value in [
-            (users, "get_user_by_hash", MagicMock(return_value=user)),
-            (users, "_require_admin_or_root", MagicMock(return_value=scope)),
-            (users, "resolve_admin_scope", MagicMock(return_value=scope)),
-            (users, "require_user_in_scope", MagicMock()),
+            (users, "get_user_by_hash", MagicMock(side_effect=lambda value: target if value == TARGET_HASH else user)),
             (auth, "_check_email_send_rate_limit", MagicMock(return_value=None)),
             (users, "_check_email_send_rate_limit", MagicMock(return_value=None)),
             (users, "_check_resend_cooldown", MagicMock(return_value=None)),
@@ -92,7 +91,7 @@ def request_headers(origin=None, **extra):
 def test_email_origin_header_and_failure_contracts_are_in_openapi(app):
     schema = app.openapi()
     for path, _, _, _ in ROUTES:
-        documented_path = path.replace(USER_HASH, "{user_hash}").replace("email-fixture", "{email_id}")
+        documented_path = path.replace(TARGET_HASH, "{user_hash}").replace("email-fixture", "{email_id}")
         operation = schema["paths"][documented_path]["post"]
         assert {"400", "503"} <= operation["responses"].keys()
         assert any(

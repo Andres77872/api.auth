@@ -39,13 +39,13 @@ many users and is documented here too. Full contract: [Roles reference](referenc
 
 ## Rules and caveats
 
-- **Who can write.** `root` and `admin` users, or a consumer whose **role** grants `manage_roles`
-  (user-group and direct grants do not count here). Reads need any access token; API keys are not
-  accepted.
+- Root manages global role assignments on accounts, individually and in bulk. The owner, root,
+  or an admin with the target in an assigned project may read an account's role.
+- Root, admin, and callers with a role granting `manage_roles` may manage the role catalog.
 - **Reserved names are root-only.** Non-root callers cannot create, edit, move, or hand out
   `admin`, `manage_users`, `manage_roles`, and the other
-  [reserved permission names](reference.md#reserved-permission-names), and cannot change their own role.
-  The same holds for bulk role assignment and for the `/permissions` assignment routes.
+  [reserved permission names](reference.md#reserved-permission-names).
+  The same reserved-name checks apply to `/permissions` assignment routes.
 - **Doubled path.** Role CRUD lives at `/roles/...`: the router prefix `/roles` plus route paths
   that also start with `/roles`.
 - **Form fields.** Writes take form-encoded or multipart bodies. A JSON body is not read (`400`

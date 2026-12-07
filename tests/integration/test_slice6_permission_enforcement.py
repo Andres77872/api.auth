@@ -95,7 +95,7 @@ async def test_consumer_cannot_list_users(client, fake_redis, patched_db_connect
         patch("src.Util.decorators.get_user_by_hash", return_value=_make_user(user_type="consumer")),
         patch("src.routes.users.get_user_by_hash", return_value=_make_user(user_type="consumer")),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="consumer"),
+        patch("src.Util.db.get_user_type", return_value="consumer"),
     ):
         response = await client.get(
             "/users/list",
@@ -151,7 +151,7 @@ async def test_admin_cannot_change_user_type(client, fake_redis, patched_db_conn
         patch("src.Util.decorators.get_user_by_hash", return_value=_make_user(user_type="admin")),
         patch("src.routes.users.get_user_by_hash", return_value=_make_user(user_type="admin")),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="admin"),
     ):
         response = await client.patch(
             "/users/usr-test-001/type",
@@ -184,12 +184,10 @@ async def test_root_can_list_users(client, fake_redis, patched_db_connection,
         patch("src.Util.decorators.get_user_by_hash", return_value=root_user),
         patch("src.routes.users.get_user_by_hash", return_value=root_user),
         patch("src.routes.users.is_root_user", return_value=True),
-        patch("src.routes.users.get_user_type", return_value="root"),
-        patch("src.routes.users.list_users_with_access", return_value=[]),
-        patch("src.routes.users.count_users", return_value=0),
+        patch("src.Util.db.get_user_type", return_value="root"),
+        patch("src.routes.users.directory_page", return_value=([], 0)),
         patch("src.routes.users.get_user_accessible_projects", return_value=[]),
         patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
-        patch("src.routes.users.get_project_by_hash", return_value=None),
         patch("src.routes.users.get_user_permissions", return_value=[]),
         patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
     ):
@@ -222,7 +220,7 @@ async def test_root_can_change_user_type(client, fake_redis, patched_db_connecti
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: root_user if h == "usr-root-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: root_user if h == "usr-root-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=True),
-        patch("src.routes.users.get_user_type", return_value="root"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.update_user_type", return_value={"success": True}),
     ):
         response = await client.patch(

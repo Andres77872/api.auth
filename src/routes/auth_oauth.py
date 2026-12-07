@@ -191,6 +191,7 @@ async def oauth_init(
     if not _globally_enabled():
         return oauth_error_response(ErrorCode.OAUTH_PROVIDER_DISABLED, status_code=403)
     context = await validate_api_key_context(x_api_key)
+    request.state.audit_api_key_actor = context
     project_hash = str(context.get("project_hash") or "")
     body = await read_json_object(request)
     if body is None or not project_hash:
@@ -243,6 +244,7 @@ async def oauth_init(
 
 @router.get("/providers")
 async def oauth_providers(
+    request: Request,
     x_api_key: str | None = Header(default=None, alias="X-API-Key", description=_X_API_KEY_DESCRIPTION),
 ) -> Response:
     """List the OAuth sign-in providers enabled for the calling project, so login pages can render from data.
@@ -260,6 +262,7 @@ async def oauth_providers(
     from src.middleware.authentication import validate_api_key_context
 
     context = await validate_api_key_context(x_api_key)
+    request.state.audit_api_key_actor = context
     project_hash = str(context.get("project_hash") or "")
     providers: list[dict[str, Any]] = []
     if _globally_enabled() and project_hash:

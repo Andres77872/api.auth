@@ -387,12 +387,13 @@ def get_project_members_page(
     limit: int = 50,
     offset: int = 0,
     user_type: Optional[str] = None,
+    *, include_root: bool = True,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Get paginated project members through the DB layer."""
     def _get() -> Tuple[List[Dict[str, Any]], int]:
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc('sp_get_project_members_paginated', [project_id, user_type, limit, offset])
+            cur.callproc('sp_get_project_members_paginated_scoped', [project_id, user_type, limit, offset, include_root])
 
             members = []
             for row in cur.fetchall():

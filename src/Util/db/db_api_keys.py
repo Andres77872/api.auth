@@ -328,6 +328,7 @@ def list_project_api_keys(
     limit: int = 50,
     offset: int = 0,
     active_only: bool = False,
+    *, include_root: bool = True,
 ) -> tuple:
     """List all API keys scoped to a project via sp_list_project_api_keys.
 
@@ -350,7 +351,10 @@ def list_project_api_keys(
     def _list():
         with get_connection() as con:
             cur = con.cursor()
-            cur.callproc("sp_list_project_api_keys", [project_id, limit, offset, active_only])
+            if include_root:
+                cur.callproc("sp_list_project_api_keys", [project_id, limit, offset, active_only])
+            else:
+                cur.callproc("sp_list_project_api_keys_scoped", [project_id, limit, offset, active_only, False])
 
             # First result set: paginated keys
             keys = _fetch_all_dict_rows(cur)

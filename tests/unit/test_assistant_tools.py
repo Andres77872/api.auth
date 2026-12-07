@@ -274,6 +274,7 @@ async def test_selected_real_read_routes_through_asgi_and_form_preview(monkeypat
     monkeypatch.setattr(system, "count_projects", lambda: 3)
     monkeypatch.setattr(system, "count_user_groups", lambda: 2)
     monkeypatch.setattr(system, "count_project_groups", lambda: 1)
+    monkeypatch.setattr(system, "is_root_user", lambda user_id: user_id == root_session.user_id)
     monkeypatch.setattr(admin_oauth, "validate_session", lambda token: root_session)
     monkeypatch.setattr(admin_oauth, "is_root_user", lambda user_id: True)
     monkeypatch.setattr(admin_oauth.db_oauth_connections, "list_provider_catalog", lambda: [])

@@ -10,11 +10,14 @@ Authenticated routes here take the access token as `Authorization: Bearer <acces
 
 | Route family | Who may call | Otherwise |
 | --- | --- | --- |
-| `/admin/dashboard/stats`, `/admin/activity*`, `/admin/health`, `/admin/users/statistics`, `/admin/projects/statistics`, `/admin/system/overview` | Root, or a user whose `user_type` is `admin` | `403` `AUTHZ_2001` |
-| `POST /system/cache/clear`, `POST /system/cache/invalidate/*` | Root, or `user_type` `admin` | `403` `AUTHZ_2001` |
-| `GET /system/info`, `GET /system/health`, `GET /system/cache/stats` | Any valid access session | `401` `AUTH_1003` |
-| `POST /admin/users/bulk-update`, `POST /admin/users/bulk-delete` | Root, or `user_type` `admin`, and session permissions include `admin` or `manage_users`; each target is then checked (see [Bulk operations](#bulk-operations)) | `403` `AUTHZ_2002` |
-| `POST /admin/projects/{project_hash}/bulk-assign-roles`, `POST /admin/user-groups/bulk-assign` | Session permissions include `admin` | `403` `AUTHZ_2002` |
+| `/admin/activity*` | Root or project admin (verified assigned projects only) | `403` `AUTHZ_2002` |
+| `/admin/dashboard/stats`, `/admin/health`, `/admin/users/statistics`, `/admin/projects/statistics`, `/admin/system/overview` | Root | `403` `AUTHZ_2002` |
+| `POST /system/cache/clear`, `POST /system/cache/invalidate/user/{user_hash}` | Root | `403` `AUTHZ_2001` |
+| `POST /system/cache/invalidate/project/{project_id}` | Root or an admin currently assigned to that project | `403` `AUTHZ_2001` |
+| `GET /system/info`, `GET /system/health` | Any valid session for service identity and database/Redis readiness. Root for tenant counts and detailed diagnostics | `401` `AUTH_1003` |
+| `GET /system/cache/stats` | Root | `403` `AUTHZ_2002` |
+| Account bulk update, deletion and global role assignment | Root | `403` `AUTHZ_2002` |
+| `POST /admin/user-groups/bulk-assign` | Root or admin with the required project scope | `403` |
 
 Root and admin sessions carry the `admin` and `manage_users` permissions by default.
 
@@ -26,7 +29,7 @@ Root and admin sessions carry the `admin` and `manage_users` permissions by defa
 
 ```bash
 curl "$BASE_URL/admin/dashboard/stats" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```json
@@ -170,8 +173,7 @@ curl "$BASE_URL/admin/activity/act-0123456789abcdef0123456789abcdef" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-- `activity_id` must be `act-` followed by exactly 32 hex characters; anything else answers `400`
-  `VAL_3001`. A well-formed ID with no entry answers `404` `NF_4004`.
+- Both application IDs (`act-<32 hex>`) and trigger IDs (`act-log-<UUID>`) are accepted. A well-formed ID with no entry answers `404` `NF_4004`.
 - `activity` has the feed fields plus `severity_level`, `user_agent`, `metadata`, and the catalog's
   `activity_name`, `activity_category` and `activity_description`.
 
@@ -183,10 +185,10 @@ Pick the probe by what you need:
 | --- | --- | --- | --- | --- |
 | `/ping` | `GET` | Public | Nothing | `204`, no body |
 | `/system/ping` | `GET` | Public | Nothing | `200` JSON with `timestamp` |
-| `/system/info` | `GET` | Any access session | Aggregate counts | `200` |
-| `/system/health` | `GET` | Any access session | Database, Redis, groups, email, Patreon, billing | `200`, `status` `healthy` or `degraded` |
-| `/admin/health` | `GET` | Root or admin | Database, Redis | `200`, score and `healthy`/`degraded`/`unhealthy` |
-| `/admin/system/overview` | `GET` | Root or admin | Host CPU, memory, disk; database; Redis; app metrics; Patreon; billing | `200`, score and status |
+| `/system/info` | `GET` | Any session for identity, root for counts | Service details | `200` |
+| `/system/health` | `GET` | Any session for database/Redis readiness, root for detailed diagnostics | Component health | `200`, `status` `healthy` or `degraded` |
+| `/admin/health` | `GET` | Root | Database, Redis | `200`, score and `healthy`/`degraded`/`unhealthy` |
+| `/admin/system/overview` | `GET` | Root | Host CPU, memory, disk; database; Redis; app metrics; Patreon; billing | `200`, score and status |
 
 Load balancers and container health checks should use `/ping` or `/system/ping`: they touch no
 database, Redis or provider, and need no credentials. Every request still needs a `User-Agent`.
@@ -214,7 +216,7 @@ curl "$BASE_URL/system/ping"
 
 ```bash
 curl "$BASE_URL/system/info" \
-  -H "Authorization: Bearer $ACCESS_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```json
@@ -251,11 +253,11 @@ curl "$BASE_URL/system/info" \
 
 ### Component health
 
-`GET /system/health` reports every component and an overall `status`.
+`GET /system/health` reports database and Redis readiness to signed-in users. Root also receives group counts and detailed email, Patreon, and billing diagnostics.
 
 ```bash
 curl "$BASE_URL/system/health" \
-  -H "Authorization: Bearer $ACCESS_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```jsonc
@@ -357,11 +359,11 @@ them; refresh families, rate-limit counters and API-key validation entries are n
 
 ### Cache statistics
 
-`GET /system/cache/stats` — any valid access session.
+`GET /system/cache/stats` requires root.
 
 ```bash
 curl "$BASE_URL/system/cache/stats" \
-  -H "Authorization: Bearer $ACCESS_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```json
@@ -394,12 +396,12 @@ read from runtime settings.
 
 ### Clear the whole cache
 
-`POST /system/cache/clear` — root or admin. Deletes every `session:*`, `access:*`, `role:*`,
+`POST /system/cache/clear` requires root. It deletes every `session:*`, `access:*`, `role:*`,
 `permission:*`, `user_info:*` and `user_type:*` key.
 
 ```bash
 curl -X POST "$BASE_URL/system/cache/clear" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```json
@@ -420,13 +422,14 @@ A failed Redis deletion answers `500` `INT_7001`.
 
 ### Invalidate one user
 
-`POST /system/cache/invalidate/user/{user_hash}` — root or admin. Drops the user's `access:*`,
+`POST /system/cache/invalidate/user/{user_hash}` requires root, including for the caller's own
+account. It drops the user's `access:*`,
 `permission:*`, `user_type:*` and `user_info:*` entries and their access sessions, so their current
 access tokens stop working until they refresh. Refresh families are kept.
 
 ```bash
 curl -X POST "$BASE_URL/system/cache/invalidate/user/$USER_HASH" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 ```json
@@ -438,17 +441,21 @@ curl -X POST "$BASE_URL/system/cache/invalidate/user/$USER_HASH" \
 }
 ```
 
-An unknown or inactive `user_hash` answers `404` `NF_4004`; a Redis failure answers `500` `INT_7001`.
+Root receives `404` `NF_4004` for an unknown or inactive user. Other authenticated callers
+receive `403` `AUTHZ_2001` before the account lookup. A Redis failure returns `500` `INT_7001`.
 
 ### Invalidate one project
 
-`POST /system/cache/invalidate/project/{project_id}` — root or admin. Takes the project ID
-(`proj-...`), drops `access:*`, `permission:*` and `role:*` entries whose keys reference it, and
-answers `200` even when nothing matched (the project is not looked up).
+`POST /system/cache/invalidate/project/{project_id}` takes the internal project ID
+(`proj-...`). An admin can clear access checks owned by a project they currently administer.
+Sessions, refresh tokens and account-wide permissions stay valid. An unassigned, archived or
+unknown project returns `403` `AUTHZ_2001` to an admin.
 
-`project_id` may contain only letters, digits, `-` and `_` (at most 128 characters), so it cannot
-widen the key pattern; anything else answers `400` `VAL_3001` (`validation_errors[].field` =
-`path.project_id`).
+Root can also clean up matching legacy access, permission and role keys, including for a
+removed project. An authorized cleanup returns `200` even when no keys match.
+
+A project ID may contain up to 128 letters, digits, hyphens or underscores. An invalid
+ID returns `400` `VAL_3001` with `validation_errors[].field` set to `path.project_id`.
 
 ## User types and admin project assignments
 
@@ -466,9 +473,9 @@ Four routes change many users in one request. All take form fields
 
 | Path | Method | Auth | Max `user_hashes` | Other fields |
 | --- | --- | --- | --- | --- |
-| `/admin/users/bulk-update` | `POST` | Root or admin user with `admin` or `manage_users` | `100` | `is_active` and/or `user_type` (at least one); `user_type` needs root |
-| `/admin/users/bulk-delete` | `POST` | Root or admin user with `admin` or `manage_users` | `50` | `confirm_deletion=true` required |
-| `/admin/projects/{project_hash}/bulk-assign-roles` | `POST` | `admin` | `100` | `role_names` (role names, repeatable) |
+| `/admin/users/bulk-update` | `POST` | Root | `100` | `is_active` and/or `user_type` (at least one); `user_type` needs root |
+| `/admin/users/bulk-delete` | `POST` | Root | `50` | `confirm_deletion=true` required |
+| `/admin/projects/{project_hash}/bulk-assign-roles` | `POST` | Root | `100` | `role_names` (role names, repeatable) |
 | `/admin/user-groups/bulk-assign` | `POST` | `admin` | `100` | `group_names` (user-group names, repeatable) |
 
 ### Request rejections
@@ -481,13 +488,10 @@ These reject the whole request before anything is written:
 | Too many `user_hashes` | `400` `VAL_3010` |
 | Bulk update: invalid `user_type` / no update field | `400` `VAL_3012` / `400` `VAL_3002` |
 | Bulk update: `force_password_reset` sent | `400` `VAL_3001`; it is not supported (use reset-link recovery) |
-| Bulk update or delete: caller is not a root or admin user (a consumer holding `admin` or `manage_users` included) | `403` `AUTHZ_2002` |
-| Bulk update: `user_type` by a non-root caller | `403` `AUTHZ_2002` |
+| Account bulk update, deletion or role assignment by a non-root caller | `403` `AUTHZ_2002` |
 | Bulk delete: `confirm_deletion` not `true` | `400` `VAL_3001` |
 | Role assignment: unknown project | `404` `NF_4004` |
 | Role assignment: any unknown or inactive role name | `404` `NF_4007` |
-| Role assignment by non-root: a role grants a reserved permission (`admin`, `manage_users`, ...) | `403` `AUTHZ_2002` |
-| Role assignment by non-root: caller lists themselves | `403` `AUTHZ_2009` |
 | Group assignment: any unknown or inactive group name | `404` `NF_4003` |
 
 ### Partial failures
@@ -512,9 +516,7 @@ Typical item errors: `User not found`, `Cannot bulk delete root users`,
 
 Route-specific behavior:
 
-- **Bulk update and delete** check each target like the single-user routes: nobody may deactivate
-  or delete their own account, and an admin may only touch non-root users who reach one of the
-  projects the admin is assigned to. A refused user fails in `results` and is left unchanged.
+- **Bulk update and delete** require root. Self-deactivation and self-deletion fail individually in `results`.
 - **Bulk update** also returns `updates_applied`. Setting `is_active=false` revokes each
   deactivated user's access sessions and refresh families, and so does a `user_type` change.
 - **Bulk delete** never deletes root users; they count in `protected_count` and appear in `errors`.
@@ -527,7 +529,7 @@ Route-specific behavior:
 
 ```bash
 curl -X POST "$BASE_URL/admin/users/bulk-update" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "user_hashes=$USER_A&user_hashes=$USER_B&is_active=false"
 ```
 
@@ -574,12 +576,12 @@ and delivery logs never return a password, a reset link, a full address or a mes
 ```bash
 # 1. Overall status and any component that is not healthy
 curl -s "$BASE_URL/system/health" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   | jq '{status, unhealthy: (.components | with_entries(select(.value.status != "healthy")))}'
 
 # 2. Headline counts and database/Redis status
 curl -s "$BASE_URL/admin/dashboard/stats" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 3. Failed password logins in the last day
 curl -s "$BASE_URL/admin/activity?days=1&activity_type_filter=user_login&search=AUTH_1001&limit=100" \
@@ -598,7 +600,7 @@ To shut out compromised accounts:
 
    ```bash
    curl -X POST "$BASE_URL/admin/users/bulk-update" \
-     -H "Authorization: Bearer $ADMIN_TOKEN" \
+     -H "Authorization: Bearer $ROOT_TOKEN" \
      -d "user_hashes=$USER_A&user_hashes=$USER_B&is_active=false"
    ```
 
@@ -621,7 +623,7 @@ Per-user cache invalidation is not needed after deactivation, and answers `404` 
 
    ```bash
    curl "$BASE_URL/admin/users/statistics?days=90" \
-     -H "Authorization: Bearer $ADMIN_TOKEN"
+     -H "Authorization: Bearer $ROOT_TOKEN"
    ```
 
 2. List deactivated users and users who never signed in:
@@ -643,8 +645,8 @@ Per-user cache invalidation is not needed after deactivation, and answers `404` 
 
 - Probe liveness with `/ping` or `/system/ping`; alert on `/system/health` `status` and read
   `components` for the cause.
-- Prefer `POST /system/cache/invalidate/user/{user_hash}` over a full clear; the full clear signs
-  everyone out.
+- For root maintenance affecting one user, use `POST /system/cache/invalidate/user/{user_hash}`.
+  A full clear ends every user's current access sessions.
 - Treat every bulk `200` as possibly partial: check `summary.error_count` and `errors`.
 - Keep bulk role assignments to one role name per request.
 - Test a bulk change on a couple of users before running it on a hundred.
@@ -657,7 +659,8 @@ Per-user cache invalidation is not needed after deactivation, and answers `404` 
 | --- | --- | --- |
 | `/system/health` `status` is `degraded` | A component listed under [Component health](#component-health) is failing. | Find the component whose `status` is not `healthy` or `disabled`. |
 | Load balancer gets `401` from `/system/health` | The route needs an access session. | Probe `/ping` or `/system/ping`. |
-| `403` `AUTHZ_2001` on dashboard, activity or cache write routes | Caller's `user_type` is not root or `admin`; permissions do not count here. | Use a root or admin account. |
+| `403` `AUTHZ_2002` on dashboard or activity routes | Global dashboard routes require root. Activity reads require root or admin. | Check the caller's current user type. |
+| `403` `AUTHZ_2001` on cache maintenance | The caller lacks authority for the requested operation. | For global or account cleanup, use root. For project cleanup, check the admin's current assignment to the internal project ID. |
 | `403` `AUTHZ_2002` on bulk routes | Session lacks the `admin` (or `manage_users`) permission, or `user_type` change by non-root. | Grant the permission or use root. |
 | Everyone was signed out | `POST /system/cache/clear` deleted all access sessions. | Expected; clients refresh or sign in. |
 | `400` on `/system/cache/invalidate/project/...` | `project_id` holds a character other than letters, digits, `-` or `_`, or is longer than 128. | Send the plain project ID (`proj-...`). |
@@ -666,32 +669,32 @@ Per-user cache invalidation is not needed after deactivation, and answers `404` 
 | Only one role remains after bulk role assignment | A user has one global role; the last name wins. | Send one role per request. |
 | `statistics` contains only `error` | The statistics query failed. | Check database health. |
 | `/admin/activity?user_id=usr-...` returns nothing | A `user_hash` was sent instead of the internal ID. | Use `user.id` from the feed or `results[].user_id` from bulk update. |
-| `400` on `/admin/activity/{activity_id}` | ID is not `act-` plus 32 hex characters. | Copy `id` from the feed. |
+| `400` on `/admin/activity/{activity_id}` | Malformed activity ID. | Copy `id` from the feed. |
 | `/admin/system/overview` is slow | CPU is sampled for `1` second. | Expected. |
 
 ## Quick reference
 
 | Path | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `/admin/dashboard/stats` | `GET` | Root or admin | Headline counts and database/Redis status |
-| `/admin/users/statistics` | `GET` | Root or admin | User counts, growth and activity rate (`days`) |
-| `/admin/projects/statistics` | `GET` | Root or admin | Project counts and utilization (`days`) |
+| `/admin/dashboard/stats` | `GET` | Root | Headline counts and database/Redis status |
+| `/admin/users/statistics` | `GET` | Root | User counts, growth and activity rate (`days`) |
+| `/admin/projects/statistics` | `GET` | Root | Project counts and utilization (`days`) |
 | `/admin/activity` | `GET` | Root or admin | Activity feed with filters |
 | `/admin/activity/types` | `GET` | Root or admin | Valid `activity_type_filter` values |
 | `/admin/activity/{activity_id}` | `GET` | Root or admin | One activity entry |
-| `/admin/health` | `GET` | Root or admin | Database/Redis health score |
-| `/admin/system/overview` | `GET` | Root or admin | Host, database, Redis, app, Patreon, billing |
+| `/admin/health` | `GET` | Root | Database/Redis health score |
+| `/admin/system/overview` | `GET` | Root | Host, database, Redis, app, Patreon, billing |
 | `/ping` | `GET` | Public | Liveness (`204`) |
 | `/system/ping` | `GET` | Public | Liveness (`200` JSON) |
-| `/system/info` | `GET` | Any access session | Service identity and counts |
-| `/system/health` | `GET` | Any access session | Component health |
-| `/system/cache/stats` | `GET` | Any access session | Cache key counts |
-| `/system/cache/clear` | `POST` | Root or admin | Delete all auth cache and access sessions |
-| `/system/cache/invalidate/user/{user_hash}` | `POST` | Root or admin | Drop one user's cache and access sessions |
-| `/system/cache/invalidate/project/{project_id}` | `POST` | Root or admin | Drop project cache entries |
-| `/admin/users/bulk-update` | `POST` | `admin` or `manage_users` permission | Activate, deactivate or retype up to `100` users |
-| `/admin/users/bulk-delete` | `POST` | `admin` or `manage_users` permission | Delete up to `50` users |
-| `/admin/projects/{project_hash}/bulk-assign-roles` | `POST` | `admin` permission | Assign a global role to up to `100` users |
+| `/system/info` | `GET` | Any session for identity, root for counts | Service info |
+| `/system/health` | `GET` | Any session for database/Redis readiness, root for details | Component health |
+| `/system/cache/stats` | `GET` | Root | Cache key counts |
+| `/system/cache/clear` | `POST` | Root | Delete global auth cache and current access sessions |
+| `/system/cache/invalidate/user/{user_hash}` | `POST` | Root | Drop one user's cache and current access sessions |
+| `/system/cache/invalidate/project/{project_id}` | `POST` | Root or an admin assigned to the project | Drop project authorization cache entries |
+| `/admin/users/bulk-update` | `POST` | Root | Activate, deactivate or retype up to `100` users |
+| `/admin/users/bulk-delete` | `POST` | Root | Delete up to `50` users |
+| `/admin/projects/{project_hash}/bulk-assign-roles` | `POST` | Root | Assign a global role to up to `100` users |
 | `/admin/user-groups/bulk-assign` | `POST` | `admin` permission | Add up to `100` users to user groups |
 
 ## Related

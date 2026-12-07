@@ -215,12 +215,13 @@ BEGIN
     ORDER BY user_type, username;
 END$$
 
-DROP PROCEDURE IF EXISTS sp_get_project_members_paginated$$
-CREATE PROCEDURE sp_get_project_members_paginated(
+DROP PROCEDURE IF EXISTS sp_get_project_members_paginated_scoped$$
+CREATE PROCEDURE sp_get_project_members_paginated_scoped(
     IN p_project_id VARCHAR(64),
     IN p_user_type VARCHAR(20),
     IN p_limit INT,
-    IN p_offset INT
+    IN p_offset INT,
+    IN p_include_root BOOLEAN
 )
 BEGIN
     SELECT DISTINCT u.id,
@@ -235,6 +236,7 @@ BEGIN
     FROM v_users u
     INNER JOIN v_user_project_access vupa ON u.id = vupa.user_id
     WHERE u.is_active = 1
+      AND (u.user_type <> 'root' OR (p_include_root AND vupa.access_type = 'root_access'))
       AND vupa.project_id = p_project_id
       AND (p_user_type IS NULL OR u.user_type = p_user_type)
     ORDER BY u.user_type, u.username
@@ -244,8 +246,17 @@ BEGIN
     FROM v_users u
     INNER JOIN v_user_project_access vupa ON u.id = vupa.user_id
     WHERE u.is_active = 1
+      AND (u.user_type <> 'root' OR (p_include_root AND vupa.access_type = 'root_access'))
       AND vupa.project_id = p_project_id
       AND (p_user_type IS NULL OR u.user_type = p_user_type);
+END$$
+
+DROP PROCEDURE IF EXISTS sp_get_project_members_paginated$$
+CREATE PROCEDURE sp_get_project_members_paginated(
+    IN p_project_id VARCHAR(64), IN p_user_type VARCHAR(20), IN p_limit INT, IN p_offset INT
+)
+BEGIN
+    CALL sp_get_project_members_paginated_scoped(p_project_id, p_user_type, p_limit, p_offset, TRUE);
 END$$
 
 DROP PROCEDURE IF EXISTS sp_find_admin_group_for_project$$

@@ -1,7 +1,7 @@
 # Audit logs usage
 
 One task per section. Parameter ranges, response fields and error codes are in
-[reference.md](reference.md). All examples need a root or admin access token in `$ADMIN_TOKEN`.
+[reference.md](reference.md). Use a root or assigned project admin token for audit reads. Email delivery logs require root.
 
 ## Pick the right endpoint
 
@@ -63,8 +63,7 @@ curl "http://localhost:8000/admin/activity/act-0123456789abcdef0123456789abcdef"
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-The ID must be `act-` plus 32 hex characters. Rows written by database triggers have
-`act-log-{uuid}` IDs and cannot be opened here; read them from the feed or an export.
+Both application IDs (`act-<32 hex>`) and trigger IDs (`act-log-<UUID>`) can be opened from the feed.
 
 ## API audit logs
 
@@ -153,7 +152,7 @@ Returns `summary` (activity counts by category and name, API request totals) and
 
 ```bash
 curl "http://localhost:8000/admin/email/logs?status=dead&purpose=password_reset&limit=100" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 Returns `logs` from the `email_messages` ledger, newest first. Each row shows `recipient_hash` and

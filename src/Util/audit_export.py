@@ -72,6 +72,7 @@ def _fetch_export_data(
     source: str,
     filters: Dict[str, Any],
     limit: int,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> list:
     """
     Fetch export data from the appropriate source.
@@ -90,6 +91,7 @@ def _fetch_export_data(
         return get_audit_logs(
             limit=limit,
             offset=0,
+            allowed_projects=allowed_projects,
             user_id=filters.get("user_id"),
             project_id=filters.get("project_id"),
             endpoint_path=filters.get("endpoint_path"),
@@ -106,6 +108,7 @@ def _fetch_export_data(
         return get_recent_activity(
             limit=limit,
             offset=0,
+            allowed_projects=allowed_projects,
             user_id=filters.get("user_id"),
             project_id=filters.get("project_id"),
             activity_type=filters.get("activity_type"),
@@ -119,6 +122,7 @@ def _check_export_count(
     source: str,
     filters: Dict[str, Any],
     limit: int,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> int:
     """
     Check the total count of records that would match the export filters.
@@ -130,6 +134,7 @@ def _check_export_count(
         from src.Util.db.db_audit_analytics import count_audit_logs
 
         return count_audit_logs(
+            allowed_projects=allowed_projects,
             user_id=filters.get("user_id"),
             project_id=filters.get("project_id"),
             endpoint_path=filters.get("endpoint_path"),
@@ -144,6 +149,7 @@ def _check_export_count(
         from src.Util.activity_logger import count_activity_logs
 
         return count_activity_logs(
+            allowed_projects=allowed_projects,
             user_id=filters.get("user_id"),
             project_id=filters.get("project_id"),
             activity_type=filters.get("activity_type"),
@@ -171,10 +177,11 @@ def _serialize_value(value: Any) -> Any:
     return value
 
 
-async def stream_csv_export(
+def stream_csv_export(
     source: str,
     filters: Dict[str, Any],
     limit: int,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generate CSV export rows as a streaming generator.
@@ -189,8 +196,11 @@ async def stream_csv_export(
     Yields:
         CSV-formatted string chunks
     """
-    data = _fetch_export_data(source, filters, limit)
+    data = _fetch_export_data(source, filters, limit, allowed_projects=allowed_projects)
+    return _csv_chunks(source, data)
 
+
+async def _csv_chunks(source: str, data: list) -> AsyncGenerator[str, None]:
     if not data:
         # Return empty CSV with just headers
         output = io.StringIO()
@@ -233,15 +243,16 @@ async def stream_csv_export(
         yield output.getvalue()
 
 
-async def stream_json_export(
+def stream_json_export(
     source: str,
     filters: Dict[str, Any],
     limit: int,
+    *, allowed_projects: Optional[frozenset[str]] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generate JSON export as a streaming generator.
 
-    Yields JSON objects one at a time (JSON Lines format).
+    Read the bounded result before starting the response, then stream a JSON array.
 
     Args:
         source: "activity" or "api_audit"
@@ -251,8 +262,11 @@ async def stream_json_export(
     Yields:
         JSON-formatted string chunks
     """
-    data = _fetch_export_data(source, filters, limit)
+    data = _fetch_export_data(source, filters, limit, allowed_projects=allowed_projects)
+    return _json_chunks(data)
 
+
+async def _json_chunks(data: list) -> AsyncGenerator[str, None]:
     # Yield opening bracket
     yield "["
 

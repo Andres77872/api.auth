@@ -171,14 +171,14 @@ async def test_non_root_cannot_change_its_own_role(caller, method):
 
 
 @pytest.mark.asyncio
-async def test_ordinary_role_work_is_unchanged_for_manage_roles_holders():
+async def test_role_catalog_delegation_does_not_grant_account_role_assignment():
     linked, _ = await _send(CONSUMER_ADMIN, "post", "/roles/permission-groups/GH-PLAIN/permissions/PH-READ")
     grouped, _ = await _send(CONSUMER_ADMIN, "post", "/roles/RH-PLAIN/permission-groups/GH-PLAIN")
     assigned, _ = await _send(CONSUMER_ADMIN, "put", f"/roles/users/{ADMIN.user_hash}/role", data={"role_hash": "RH-PLAIN"})
 
     assert linked.status_code == 200, linked.text
     assert grouped.status_code == 200, grouped.text
-    assert assigned.status_code == 200, assigned.text
+    assert assigned.status_code == 403, assigned.text
 
 
 @pytest.mark.asyncio
@@ -219,7 +219,7 @@ async def _bulk_assign(caller, user_hashes, role_names):
     with ExitStack() as stack:
         stack.enter_context(patch(f"{BULK}.validate_session", return_value=session))
         stack.enter_context(patch(f"{BULK}.get_user_by_hash", side_effect=lambda user_hash, **kw: USERS.get(user_hash)))
-        stack.enter_context(patch(f"{BULK}.is_root_user", side_effect=lambda user_id: user_id == ROOT.id))
+        stack.enter_context(patch("src.Util.db.get_user_type", return_value=caller.user_type))
         stack.enter_context(patch(f"{BULK}.db_global_roles", role_db))
         stack.enter_context(patch(f"{BULK}.bulk_assign_roles", assign))
         stack.enter_context(patch(f"{BULK}.ActivityLogger", MagicMock()))
@@ -243,8 +243,8 @@ async def test_bulk_role_assignment_cannot_grant_reserved_permissions_or_target_
     privileged_assign.assert_not_called()
     assert own.status_code == 403, own.text
     own_assign.assert_not_called()
-    assert ordinary.status_code == 200, ordinary.text
-    ordinary_assign.assert_called_once()
+    assert ordinary.status_code == 403, ordinary.text
+    ordinary_assign.assert_not_called()
     assert by_root.status_code == 200, by_root.text
     root_assign.assert_called_once()
 
@@ -256,7 +256,6 @@ async def test_bulk_role_assignment_cannot_replace_a_role_granting_reserved_perm
     by_root, root_assign = await _bulk_assign(ROOT, [MEMBER_A.user_hash], ["readers"])
 
     assert demote.status_code == 403, demote.text
-    assert demote.json()["error"]["details"]["context"]["user_hashes"] == [MEMBER_A.user_hash]
     demote_assign.assert_not_called()
     assert by_root.status_code == 200, by_root.text
     root_assign.assert_called_once()
@@ -278,6 +277,7 @@ async def _assign(caller, method, path, **kwargs):
     writers = {name: MagicMock(return_value=True) for name in ASSIGNMENT_WRITERS}
     session = SimpleNamespace(user_id=caller.id, user_hash=caller.user_hash, permissions=[])
     with ExitStack() as stack:
+        stack.enter_context(patch("src.Util.db.get_user_type", return_value=caller.user_type))
         stack.enter_context(patch(f"{PERMS}.validate_session", return_value=session))
         stack.enter_context(patch(f"{PERMS}.get_user_by_hash", side_effect=lambda user_hash, **kw: USERS.get(user_hash)))
         stack.enter_context(patch(f"{PERMS}.get_user_group_by_hash", side_effect={TEAM.group_hash: TEAM}.get))
@@ -325,11 +325,15 @@ async def test_non_root_cannot_assign_or_remove_groups_granting_reserved_permiss
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method, path, kwargs, writer", _assignment_routes("GH-PLAIN"), ids=ASSIGNMENT_ROUTE_IDS)
-async def test_ordinary_group_assignments_are_unchanged_for_manage_roles_holders(method, path, kwargs, writer):
+async def test_manage_roles_holders_can_only_assign_ordinary_permissions_to_groups(method, path, kwargs, writer):
     response, reached = await _assign(CONSUMER_ADMIN, method, path, **kwargs)
 
-    assert response.status_code == 200, f"{method.upper()} {path}: {response.status_code} {response.text}"
-    assert writer in reached
+    if writer in {"assign_permission_group_to_user", "remove_permission_group_from_user"}:
+        assert response.status_code == 403, response.text
+        assert writer not in reached
+    else:
+        assert response.status_code == 200, response.text
+        assert writer in reached
 
 
 @pytest.mark.asyncio

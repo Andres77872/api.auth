@@ -55,14 +55,9 @@ curl "http://localhost:8000/users/list?limit=25&offset=0&sort_by=created_at&sort
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Root sees everyone. An admin sees themselves plus non-root users sharing a project with them. Each item has
-the user's groups and projects with effective permissions unless you turn those off with
-`include_group_info=false` or `include_project_access=false`.
-
-> [!NOTE]
-> `pagination.total` ignores `search`, `group_filter`, `project_filter` and admin scoping, and admin
-> filtering happens after the page is read, so an admin's page can be short or even empty before the
-> end. To read everything, keep increasing `offset` by `limit` until it reaches `pagination.total`.
+Root sees everyone. An admin sees themselves plus non-root users who reach an assigned project.
+Groups and projects in each result follow the same scope. The total includes only users
+matching the scope and all search filters, before pagination.
 
 ### Search users
 
@@ -72,7 +67,7 @@ curl "http://localhost:8000/users/search/query?q=jane&user_type_filter=consumer&
 ```
 
 Matches active users by username or activated primary email substring. `limit` is capped at `100`. Admins only
-get non-root users in their assigned projects (and themselves), and that filter runs after `limit`.
+get non-root users in their assigned projects (and themselves), with scope applied before `limit`.
 
 ### Inspect a user
 
@@ -81,8 +76,8 @@ curl "http://localhost:8000/users/$USER_HASH?include_group_hierarchy=true&includ
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Anyone can read their own record. Root can read anyone; an admin can read non-root users who share a
-project with them, otherwise `403`. The account is in `user`, with per-project `effective_permissions` and
+Anyone can read their own record. Root can read anyone; an admin can read non-root users who reach a
+project the admin currently administers, otherwise `403`. The account is in `user`, with per-project `effective_permissions` and
 `access_groups`.
 
 ## Change a user
@@ -91,12 +86,11 @@ project with them, otherwise `403`. The account is in `user`, with per-project `
 
 ```bash
 curl -X PUT "http://localhost:8000/users/$USER_HASH" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   --data-urlencode "username=jane.doe"
 ```
 
-Root, or an admin sharing a project with a non-root user. Send at least one of `username`,
-`user_type`; only root may send `user_type` (see [User types](user-types.md#change-a-users-type)).
+Root can change `username` or `user_type` (see [User types](user-types.md#change-a-users-type)).
 A taken username returns `409` (`CONF_5004`). The user's sessions stay valid unless `user_type`
 changes, which signs them out everywhere.
 
@@ -104,25 +98,24 @@ changes, which signs them out everywhere.
 
 ```bash
 curl -X PUT "http://localhost:8000/users/$USER_HASH/status?is_active=false" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
-- Root, or an admin sharing a project with a non-root user (`403` otherwise). Nobody can deactivate
+- Root only. Nobody can deactivate
   themselves (`400`).
 - Returns `user_hash` and `is_active: false`. The account is deactivated and its sessions and
   refresh tokens are revoked; group memberships are kept (soft delete also deactivates them).
-- No route reactivates an account: an inactive user is not found by the status route (`404`) or by
-  bulk update. Plan deactivations accordingly.
+- Root can reactivate the account with `is_active=true`. This changes the active flag only.
 - To deactivate many users, use [bulk update](bulk-operations.md).
 
 ### Send a password-reset link
 
 ```bash
 curl -X POST "http://localhost:8000/users/$USER_HASH/reset-password" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
-- Root, or an admin for users in their assigned projects (and themselves). Root targets are refused
+- Root only. Root targets are refused
   with `400`.
 - No body. No password is set and none is returned. The link goes to the user's primary activated
   address, else their earliest-activated one. The user finishes with `POST /auth/password/reset`
@@ -137,10 +130,10 @@ curl -X POST "http://localhost:8000/users/$USER_HASH/reset-password" \
 
 ```bash
 curl -X DELETE "http://localhost:8000/users/$USER_HASH" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
-- Root, or an admin sharing a project with a non-root user. Nobody can delete themselves.
+- Root only. Nobody can delete themselves.
 - The account and its active group memberships are deactivated; the row, email addresses and history
   stay. Sessions and refresh tokens are revoked.
 

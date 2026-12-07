@@ -144,6 +144,10 @@ def verify_api_key_token_against_cache(presented_token: str, public_id: str, cac
     if not cached or cached.get("validation_status") != "valid":
         return False
 
+    # Revalidate root entries cached before SQL recorded issuer authority.
+    if cached.get("user_type") == "root" and cached.get("root_owner_authorized") is not True:
+        return False
+
     encoded_hash = cached.get("secret_hash")
     if not isinstance(encoded_hash, str):
         return False

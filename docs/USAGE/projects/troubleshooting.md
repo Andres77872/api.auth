@@ -88,7 +88,7 @@ failed before reaching the stub.
 ### Statistics differ from the member list
 
 Cause: `statistics.total_users` counts only users reached through groups, so root users are
-missing unless they are group members, while the member list includes every active root user.
+missing unless they are group members, while the roster includes every active root user for root callers.
 `active_sessions` is always `null` because the statistics procedure does not measure sessions
 ([project statistics](reference.md#project-statistics)).
 
@@ -97,15 +97,14 @@ Fix: use `GET /projects/{project_hash}/members` (`pagination.total`) for the com
 ### Member list counts do not add up
 
 Cause: `statistics.total_members` covers all members, but `root_users`, `admin_users`,
-`consumer_users` and `active_members` count only the current page. Every active root user is
-listed as a member of every non-archived project.
+`consumer_users` and `active_members` count only the current page. Only root callers see active root accounts on the roster.
 
 Fix: page through the whole list, or filter with `user_type`.
 
 ### `user_access.user_groups` lists groups unrelated to the project
 
 Cause: `GET /projects/{project_hash}` returns all of the caller's user groups, not only those that
-reach the project. The same is true of `groups` in the member list.
+reach the project. The member list filters consumer groups to the administrator’s scope.
 
 Fix: to see which groups lead to the project, use `GET /projects/{project_hash}/groups` and
 compare.

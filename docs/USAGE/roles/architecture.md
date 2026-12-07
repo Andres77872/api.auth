@@ -80,7 +80,7 @@ would also deactivate group memberships), `sp_global_remove_permission_from_grou
 Some routers and middleware trust administrative names in session permissions. Group administration
 requires a live root/admin identity and complete project scope instead. A consumer's session permissions come from its role, so anyone who could put such a name into a
 role could grant it, including to themselves. The `/roles` router therefore lets only root create,
-edit, move, or hand out these names, and forbids non-root callers from changing their own role. The
+edit or move these names. All account-wide role assignments and removals require root. The
 list and the exact root-only operations are in
 [Roles reference](reference.md#reserved-permission-names).
 

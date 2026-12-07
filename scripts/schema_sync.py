@@ -63,6 +63,10 @@ PATCH_FILES = (
 
 # Additive column catch-up for existing DBs (MySQL has no ADD COLUMN IF NOT EXISTS).
 COLUMN_PATCHES = (
+    ("user_project_api_keys.root_owner_authorized",
+     "ALTER TABLE user_project_api_keys ADD COLUMN root_owner_authorized BOOLEAN NULL DEFAULT NULL"),
+    ("api_audit_log.affected_project_id", "ALTER TABLE api_audit_log ADD COLUMN affected_project_id VARCHAR(64) NULL"),
+    ("activity_logs.affected_project_id", "ALTER TABLE activity_logs ADD COLUMN affected_project_id VARCHAR(64) NULL"),
     ("user_groups.scope_project_id", "ALTER TABLE user_groups ADD COLUMN scope_project_id VARCHAR(64) NULL"),
     ("project_groups.scope_project_id", "ALTER TABLE project_groups ADD COLUMN scope_project_id VARCHAR(64) NULL"),
     (
@@ -112,6 +116,10 @@ DATA_PATCHES = (
 # (label, table, index_name, action, sql); 'add' runs when the index is missing, 'drop'
 # when it is still present. No row is ever deleted.
 INDEX_PATCHES = (
+    ("add API audit project/time index", "api_audit_log", "idx_affected_project_time", "add",
+     "ALTER TABLE api_audit_log ADD INDEX idx_affected_project_time (affected_project_id, request_timestamp DESC)"),
+    ("add activity project/time index", "activity_logs", "idx_affected_project_time", "add",
+     "ALTER TABLE activity_logs ADD INDEX idx_affected_project_time (affected_project_id, created_at DESC)"),
     (
         "add uk_external_accounts_active_namespace_sub",
         "user_external_accounts",
@@ -712,6 +720,8 @@ def _diff_objects(cursor) -> list[Drift]:
 def _verify_markers(cursor) -> list[str]:
     failures: list[str] = []
     live = _live_objects(cursor)
+    if _column_type(cursor, "user_project_api_keys", "root_owner_authorized") != "tinyint(1)":
+        failures.append("missing or invalid user_project_api_keys.root_owner_authorized")
     for kind, names in (("tables", STALE_TABLES), ("views", STALE_VIEWS), ("triggers", STALE_TRIGGERS)):
         for name in names:
             if name in live[kind]:

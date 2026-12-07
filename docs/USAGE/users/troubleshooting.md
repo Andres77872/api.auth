@@ -5,38 +5,21 @@ Symptom, cause and fix for the `/users`, `/user-types` and bulk user routes. Err
 
 ## Access and scoping
 
-### Admin gets 403 "User not in your projects"
+### An admin cannot read a target account
 
-**Cause:** list, detail, update, status and soft delete let an admin act only on users who share at
-least one project with the admin's reachable projects.
+A project admin may read non-root accounts that reach a project the admin is currently assigned
+to administer. Check the admin's project assignments and the target's active group memberships.
+Account owners may read their own profile.
 
-**Fix:** compare `GET /users/access-summary` for the admin with `GET /users/{user_hash}` as root. Give
-the admin reach to one of the user's projects, or have root do the change.
+### An admin can read a user but gets 403 on account changes
 
-### Admin can read a user but gets 403 on reset, email or type-info routes
+Account status changes, deletion, staff renames, assisted recovery, activation resends and
+global role changes require root. An additional project assignment only changes project visibility.
 
-**Cause:** these routes use the stricter *assigned* scope: the admin must be assigned to one of the
-user's projects (member of its `admin_<project_id>` group). Reach through ordinary user groups does
-not count. See [Caller rules](reference.md#caller-rules).
+### List or search returns fewer users than the limit
 
-**Fix:** assign the admin to the project with `POST /user-types/admin/{user_hash}/projects/add`, or have
-root perform the action.
-
-### Admin gets 403 on a root user, or root users are missing from lists
-
-**Cause:** by design. Root users reach every project, but they are outside every admin's scope:
-admins cannot read, update, deactivate, delete, reset, list or search them, and bulk requests report
-them as failed entries.
-
-**Fix:** have a root user act on other root users.
-
-### List or search returns fewer users than `limit`, or `total` looks wrong
-
-**Cause:** `pagination.total` on `GET /users/list` ignores `search`, group and project filters and
-admin scoping. Admin scoping is applied after the page (or search `limit`) is read.
-
-**Fix:** treat `total` as an upper bound and page with `offset` until it reaches `total`. Narrow the
-search term instead of raising the search `limit`, which is capped at `100`.
+The directory total counts users in scope who match all filters. Search returns at most 100
+matching active accounts. A short page can mean there are fewer matches than requested.
 
 ### User is signed out after a type change
 
@@ -66,10 +49,9 @@ removed from the user's reach is signed out on its next request and must sign in
 
 ### Reactivating a user returns 404
 
-**Cause:** routes look users up among active accounts only. `PUT /users/{user_hash}/status?is_active=true`
-and bulk update with `is_active=true` cannot find a deactivated or soft-deleted user.
-
-**Fix:** there is no reactivation route. Treat deactivation as one-way through the API.
+Root can reactivate an existing account using `PUT /users/{user_hash}/status?is_active=true`
+or bulk update. Check the public user hash if the single-user endpoint returns 404. Group
+memberships disabled by a soft delete need to be granted again separately.
 
 ### Soft delete returns 500 but the user is gone
 
@@ -207,22 +189,11 @@ changing the primary signs out every session except the one that made the change
 
 ### Bulk update or delete reports "User not found" for a known user
 
-**Cause:** the user is inactive; bulk routes look up active users only.
-
-**Fix:** nothing to do for deletes or deactivations. Reactivation is not possible through the API.
+Deletion and deactivation look up active users. Root can reactivate an inactive account using
+`is_active=true` in bulk update.
 
 ### Bulk routes return 403 for a valid token
 
-**Cause:** the caller is not a root or admin user (a consumer is refused even with `admin` or
-`manage_users` from a global role), the session's permissions lack both names, or a non-root caller
-sent `user_type`.
-
-**Fix:** use a root or admin session; only root may change types in bulk.
-
-### Bulk results fail some users with a scope or self error
-
-**Cause:** each target is checked like the single-user routes: nobody may deactivate or delete their
-own account, and an admin may only touch non-root users who reach a project the admin is assigned to.
-Refused users are left unchanged; the rest of the batch still runs.
-
-**Fix:** remove those hashes, or have root act on them.
+Global account mutations require an active root account. Use a root session to change account
+status, types or roles, or to soft-delete users. Bulk deletion rejects root targets and both
+routes reject self-deactivation or self-deletion.

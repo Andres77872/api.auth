@@ -207,14 +207,12 @@ for `root` and `admin` users it changes nothing.
 
 ```bash
 curl -X PUT "http://localhost:8000/roles/users/$USER_HASH/role" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "role_hash=$ROLE_HASH"
 ```
 
-Replaces any current role. The target must be active (`403` `AUTH_1005` otherwise). A non-root caller
-cannot target itself, and needs root if either the new or the current role grants a reserved name.
-Bulk assignment (`POST /admin/projects/{project_hash}/bulk-assign-roles`) applies the same rules to
-every listed user.
+Root can replace any current role on an active target. Inactive targets return `403`.
+The same authorization applies to bulk role assignments.
 The change reaches the user's existing tokens within about 30 seconds.
 
 ### Look up a role
@@ -224,14 +222,14 @@ curl "http://localhost:8000/roles/users/me/role" -H "Authorization: Bearer $TOKE
 curl "http://localhost:8000/roles/users/$USER_HASH/role" -H "Authorization: Bearer $TOKEN"
 ```
 
-Any access token can look up any active user. `role` is `null` when the user has no role or the role
+Owners can look up their own role. Root can look up any active user. Admins can look up users in their assigned projects. `role` is `null` when the user has no role or the role
 is soft-deleted.
 
 ### Remove a user's role
 
 ```bash
 curl -X DELETE "http://localhost:8000/roles/users/$USER_HASH/role" \
-  -H "Authorization: Bearer $TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 Returns `previous_role` (`null` if it was soft-deleted). A user with no role at all gets `500`
@@ -243,13 +241,13 @@ Returns `previous_role` (`null` if it was soft-deleted). A user with no role at 
 
 ```bash
 curl -X POST "http://localhost:8000/admin/projects/$PROJECT_HASH/bulk-assign-roles" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "user_hashes=$USER_A" \
   -d "user_hashes=$USER_B" \
   -d "role_names=content_editor"
 ```
 
-- Needs `admin` in the caller's session permissions (every `root` and `admin` session has it).
+- Requires a root account.
 - Up to 100 `user_hashes`. Every role name must be an active role, otherwise `404` `NF_4007` and
   nothing is assigned.
 - The role is global; the project is used only for validation and the audit trail.

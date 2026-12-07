@@ -60,6 +60,7 @@ def _lookup_row(issued_key: dict, validation_status: str = "valid") -> dict:
         "owner_user_id": "usr-root-1",
         "project_id": "proj-1",
         "validation_status": validation_status,
+        "root_owner_authorized": True,
         "secret_hash": issued_key["secret_hash"],
         "hash_algorithm": "HMAC-SHA256",
     }
@@ -230,3 +231,19 @@ class TestVerifyApiKeyTokenAgainstCache:
         assert verify_api_key_token_against_cache(
             _forged(issued_key), issued_key["public_id"], self._entry(issued_key),
         ) is False
+
+
+async def test_legacy_root_cache_entry_requires_database_issuer_validation(cache_redis, issued_key, middleware):
+    from src.Util.cache_manager import cache_manager
+
+    with _patched_db(issued_key):
+        await validate_api_key_context(issued_key["token"])
+    cached = cache_manager.get_api_key(issued_key["public_id"])
+    del cached["root_owner_authorized"]
+    cache_manager.set_api_key(issued_key["public_id"], cached)
+    with _patched_db(issued_key, validation_status="no_project_access") as db:
+        with pytest.raises(HTTPException) as exc:
+            await validate_api_key_context(issued_key["token"])
+        assert exc.value.status_code == 403
+        assert middleware._extract_api_key_context(issued_key["token"]) is None
+        assert db.auth_lookup.called and db.ctx_lookup.called

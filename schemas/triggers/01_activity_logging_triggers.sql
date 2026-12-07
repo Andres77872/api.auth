@@ -78,12 +78,13 @@ END//
 DROP TRIGGER IF EXISTS trg_after_project_insert//
 CREATE TRIGGER trg_after_project_insert AFTER INSERT ON projects FOR EACH ROW
 BEGIN
-    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, metadata, severity_level, created_at)
+    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
         NEW.created_by,
         'project_creation',
         CONCAT('Project created: ', NEW.project_name),
+        NEW.id,
         NEW.id,
         JSON_OBJECT('project_hash', NEW.project_hash, 'project_name', NEW.project_name, 'owner_id', NEW.owner_id),
         'info',
@@ -102,13 +103,14 @@ BEGIN
         ELSE 'project_update'
     END;
     
-    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, metadata, severity_level, created_at)
+    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
         NEW.id,
         v_activity_type,
         CONCAT('Project ', v_activity_type, ': ', NEW.project_name),
         NEW.id,
+        IF(OLD.id <=> NEW.id, NEW.id, NULL),
         JSON_OBJECT(
             'old', JSON_OBJECT('archived', OLD.archived, 'owner_id', OLD.owner_id),
             'new', JSON_OBJECT('archived', NEW.archived, 'owner_id', NEW.owner_id)
@@ -121,11 +123,12 @@ END//
 DROP TRIGGER IF EXISTS trg_after_project_delete//
 CREATE TRIGGER trg_after_project_delete AFTER DELETE ON projects FOR EACH ROW
 BEGIN
-    INSERT INTO activity_logs (id, activity_type, details, project_id, metadata, severity_level, created_at)
+    INSERT INTO activity_logs (id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
         'project_delete',
         CONCAT('Project deleted: ', OLD.project_name),
+        OLD.id,
         OLD.id,
         JSON_OBJECT('project_hash', OLD.project_hash, 'project_name', OLD.project_name),
         'warning',
@@ -299,12 +302,13 @@ END//
 DROP TRIGGER IF EXISTS trg_after_pgm_insert//
 CREATE TRIGGER trg_after_pgm_insert AFTER INSERT ON project_group_members FOR EACH ROW
 BEGIN
-    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, metadata, severity_level, created_at)
+    INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
         NEW.assigned_by,
         'project_group_assign',
         'Project assigned to project group',
+        NEW.project_id,
         NEW.project_id,
         JSON_OBJECT('project_id', NEW.project_id, 'project_group_id', NEW.project_group_id),
         'info',
@@ -316,13 +320,14 @@ DROP TRIGGER IF EXISTS trg_after_pgm_update//
 CREATE TRIGGER trg_after_pgm_update AFTER UPDATE ON project_group_members FOR EACH ROW
 BEGIN
     IF NEW.is_active = FALSE AND OLD.is_active = TRUE THEN
-        INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, metadata, severity_level, created_at)
+        INSERT INTO activity_logs (id, user_id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
         VALUES (
             CONCAT('act-log-', UUID()),
             NEW.removed_by,
             'project_group_remove',
             'Project removed from project group',
             NEW.project_id,
+            IF(OLD.project_id <=> NEW.project_id, NEW.project_id, NULL),
             JSON_OBJECT('project_id', NEW.project_id, 'project_group_id', NEW.project_group_id),
             'warning',
             NOW()
@@ -333,11 +338,12 @@ END//
 DROP TRIGGER IF EXISTS trg_after_pgm_delete//
 CREATE TRIGGER trg_after_pgm_delete AFTER DELETE ON project_group_members FOR EACH ROW
 BEGIN
-    INSERT INTO activity_logs (id, activity_type, details, project_id, metadata, severity_level, created_at)
+    INSERT INTO activity_logs (id, activity_type, details, project_id, affected_project_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
         'project_group_remove',
         'Project membership deleted from project group',
+        OLD.project_id,
         OLD.project_id,
         JSON_OBJECT('project_id', OLD.project_id, 'project_group_id', OLD.project_group_id),
         'warning',

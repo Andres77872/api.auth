@@ -5,8 +5,8 @@ Sets user context on request.state for downstream middleware (like audit logging
 This middleware tries to extract auth info without enforcing it.
 
 Supports dual authentication paths:
-- X-API-Key header → API key authentication (checked first)
-- Authorization: Bearer → JWT session authentication (fallback)
+- Session routes use their Bearer token or access cookie when present.
+- Key-only requests can carry API-key audit context.
 """
 
 import logging
@@ -36,8 +36,8 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
     Middleware to set authentication context on request.state.
 
     This middleware attempts to extract user information from either:
-    1. X-API-Key header (API key authentication — checked first)
-    2. Authorization: Bearer header (JWT session authentication — fallback)
+    1. The access token used by a session route, from its header or cookie.
+    2. An API key when there is no session credential.
 
     It populates request.state with user context. It does NOT enforce
     authentication — that's handled by the dependency injection in routes.
@@ -62,8 +62,8 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
         """
         Extract auth context and set on request.state.
 
-        Checks X-API-Key header first. If present, validates via API key logic.
-        If absent or invalid, falls back to existing Bearer token flow.
+        Use the credential selected by session authentication. Dedicated key
+        endpoints attribute the request after validating the key themselves.
         Always sets request.state.auth_method.
 
         Args:
@@ -101,29 +101,26 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
             request.state.billing_s2s_auth_context_skipped = True
             return await call_next(request)
 
-        # --- Path 1: API Key Authentication (X-API-Key header) ---
-        api_key_header = request.headers.get("x-api-key")
+        if request_path == "/auth/validate-api-key":
+            request.state.auth_method = "api_key"
+            return await call_next(request)
 
-        if api_key_header and request.url.path not in {"/auth/validate", "/auth/validate-api-key"}:
+        from src.Util.security import extract_jwt_token_from_request
+
+        access_token = extract_jwt_token_from_request(request)
+        api_key_header = request.headers.get("x-api-key")
+        if not access_token and api_key_header and request_path != "/auth/validate":
             try:
                 auth_context = self._extract_api_key_context(api_key_header)
+            except Exception as exc:
+                logger.debug("API key context extraction failed: %s", exc)
+            else:
                 if auth_context:
                     request.state.user = auth_context["user"]
                     request.state.session_id = auth_context["session_id"]
                     request.state.project_id = auth_context["project_id"]
                     request.state.project_hash = auth_context["project_hash"]
                     request.state.auth_method = "api_key"
-                    # Process request with API key context set
-                    response = await call_next(request)
-                    return response
-            except Exception as e:
-                # Don't fail the request, just log and fall through to Bearer
-                logger.debug(f"API key context extraction failed: {e}")
-
-        # --- Path 2: Access-token authentication (Bearer/access_token cookie) ---
-        from src.Util.security import extract_jwt_token_from_request
-
-        access_token = extract_jwt_token_from_request(request)
 
         if access_token and access_token.count(".") == 2:
 
@@ -229,7 +226,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
 
         from src.Util.db.db_users import get_user_by_id
         owner = get_user_by_id(owner_user_id)
-        if not owner:
+        if not owner or (owner.user_type == "root" and key_data.get("root_owner_authorized") != 1):
             return None
 
         # Resolve permissions (same logic as verify_api_key dependency)
@@ -265,6 +262,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
             "groups": groups,
             "key_id": key_data["id"],
             "public_id": public_id,
+            "root_owner_authorized": key_data.get("root_owner_authorized") == 1,
             "secret_hash": encode_secret_hash_for_cache(stored_hash),
             "cached_at": datetime.now(timezone.utc).isoformat(),
         })

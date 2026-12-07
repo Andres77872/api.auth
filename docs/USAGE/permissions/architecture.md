@@ -70,7 +70,7 @@ The same file also defines project-scoped role and grant/deny procedures and
   auth-time set. This router still makes reserved names root-only, because its own guard trusts
   `manage_roles` from an assignment: without that rule any delegate could hand the delegation on.
 - **The admin guard is wider than the `/roles` guard.** It accepts `manage_roles` from any source, so
-  assignment work can be delegated through a user group or a direct assignment without granting
+  ordinary user-group assignment work can be delegated through a user group or a direct assignment without granting
   `/roles` access. Only root can delegate or withdraw it; see
   [Permissions scenarios](scenarios.md#delegate-the-permissions-admin-routes-to-a-team).
 - **Catalogs are metadata.** Both project catalogs exist to drive UI suggestions. No resolver or guard

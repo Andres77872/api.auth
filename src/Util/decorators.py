@@ -218,6 +218,7 @@ def log_and_handle_errors(
                 
                 # Log successful operation
                 if log_success and log_context:
+                    affected_project_id = getattr(request.state, "audit_affected_project_id", None) if request else None
                     duration = (datetime.now(timezone.utc) - start_time).total_seconds()
                     
                     # Phase 2.3: Log to activity logger — async via BackgroundTasks if available
@@ -236,6 +237,7 @@ def log_and_handle_errors(
                                         "request_id": request_id
                                     },
                                     project_id=log_context.project_id,
+                                    affected_project_id=affected_project_id,
                                     ip_address=log_context.ip_address,
                                     user_agent=log_context.user_agent
                                 )
@@ -251,6 +253,7 @@ def log_and_handle_errors(
                                         "request_id": request_id
                                     },
                                     project_id=log_context.project_id,
+                                    affected_project_id=affected_project_id,
                                     ip_address=log_context.ip_address,
                                     user_agent=log_context.user_agent
                                 )
@@ -266,6 +269,7 @@ def log_and_handle_errors(
                                     "request_id": request_id
                                 },
                                 project_id=log_context.project_id,
+                                affected_project_id=affected_project_id,
                                 ip_address=log_context.ip_address,
                                 user_agent=log_context.user_agent
                             )

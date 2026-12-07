@@ -88,12 +88,12 @@ class TestVerifyApiKeyAuthFlow:
 class TestApiKeyAuthEndToEnd:
     """Slice 18: API key auth through middleware → request.state."""
 
-    async def test_api_key_priority_over_bearer(
+    async def test_session_route_prefers_bearer(
         self, client, fake_redis, valid_token,
         patched_db_connection, patched_audit_logger, patched_audit_ids,
         patched_db_error_logger,
     ):
-        """Both X-API-Key and Bearer present → middleware processes API key first."""
+        """The session credential supplies the audit identity on session routes."""
         # Create a valid session
         access_token = "test-session-token-002"
         session_data = make_session_payload(
@@ -103,17 +103,13 @@ class TestApiKeyAuthEndToEnd:
         )
         create_test_session(fake_redis, access_token, session_data)
 
-        # Mock middleware's API key validation to return None (invalid)
-        # This causes middleware to fall through to Bearer auth
-        with patch("src.Util.db.db_api_keys.validate_api_key_lookup", return_value=None), \
+        with patch("src.Util.db.db_api_keys.validate_api_key_lookup", return_value=None) as key_lookup, \
              patch("src.routes.users.get_user_by_hash", return_value=_make_mock_user(
                 user_id="1", user_hash="usr-test-hash-001", username="testuser"
              )), \
              patch("src.routes.users.get_user_type_info", return_value={"user_type": "consumer", "roles": []}), \
              patch("src.routes.users.get_user_groups_for_user", return_value=[]), \
              patch("src.routes.users.get_user_accessible_projects", return_value=[]):
-            # Middleware checks X-API-Key first (returns None → falls through),
-            # then processes Bearer → session validated → endpoint succeeds
             response = await client.get(
                 "/users/profile",
                 headers={
@@ -121,7 +117,7 @@ class TestApiKeyAuthEndToEnd:
                     "Authorization": f"Bearer {access_token}",
                 },
             )
-        # API key validation fails (mock returns None), falls through to Bearer → 200
+        key_lookup.assert_not_called()
         assert response.status_code == 200
 
 
@@ -312,6 +308,7 @@ class TestValidateApiKeyAdapterContract:
              patch("src.Util.db.db_global_roles.get_user_permissions", return_value=["completion:run"]):
             mock_lookup.return_value = {
                 "id": "key-safe-1",
+                "root_owner_authorized": True,
                 "public_id": valid_token["public_id"],
                 "owner_user_id": "usr-1",
                 "project_id": "proj-1",
@@ -356,6 +353,7 @@ class TestValidateApiKeyAdapterContract:
              )):
             mock_lookup.return_value = {
                 "id": "key-safe-1",
+                "root_owner_authorized": True,
                 "public_id": valid_token["public_id"],
                 "owner_user_id": "usr-1",
                 "project_id": "proj-1",
@@ -414,6 +412,7 @@ class TestValidateApiKeyAdapterContract:
         if lookup_payload is not None:
             lookup_payload = {
                 "id": "key-safe-1",
+                "root_owner_authorized": True,
                 "public_id": valid_token["public_id"],
                 "owner_user_id": "usr-1",
                 "project_id": "proj-1",

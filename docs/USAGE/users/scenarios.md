@@ -98,8 +98,7 @@ curl "http://localhost:8000/users/$USER_HASH?include_permission_details=true" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Keep paging with `offset` until it reaches `pagination.total`; admin pages can be short. A `403` in
-step 2 means the user shares no project with you or is a root user.
+Page until `offset` reaches the filtered `pagination.total`. A `403` in step 2 means the target is outside your administrative scope.
 
 ## Offboard a departing user
 
@@ -112,16 +111,16 @@ curl "http://localhost:8000/users/$USER_HASH" \
 
 # 2a. Deactivate the account only; group memberships are kept
 curl -X PUT "http://localhost:8000/users/$USER_HASH/status?is_active=false" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 2b. Or soft-delete: deactivates the account and its group memberships
 curl -X DELETE "http://localhost:8000/users/$USER_HASH" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 - Pick one of 2a or 2b. Both revoke sessions and refresh tokens, and after either one the user is
   inactive, so the other call no longer finds them.
-- Both are one-way through the API: no route reactivates an account.
+- Root can restore the active flag with `is_active=true`. Reactivation leaves group memberships as they are.
 - Keep the account unless something requires permanent removal
   ([Permanently delete a user](usage.md#permanently-delete-a-user)).
 
@@ -136,11 +135,11 @@ curl "http://localhost:8000/users/$USER_HASH/emails" \
 
 # 2a. Stop the account now (one-way): all sessions are revoked immediately
 curl -X PUT "http://localhost:8000/users/$USER_HASH/status?is_active=false" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 2b. Or keep the account: send a reset link; completing it revokes every session
 curl -X POST "http://localhost:8000/users/$USER_HASH/reset-password" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 - The reset link goes to the primary activated address, else the earliest-activated one. If the user
@@ -153,7 +152,7 @@ curl -X POST "http://localhost:8000/users/$USER_HASH/reset-password" \
 ```bash
 # 1. Queue a link and read has_delivery_target
 curl -X POST "http://localhost:8000/users/$USER_HASH/reset-password" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 2. Inspect the user's addresses (masked)
 curl "http://localhost:8000/users/$USER_HASH/emails" \
@@ -161,7 +160,7 @@ curl "http://localhost:8000/users/$USER_HASH/emails" \
 
 # 3. If an address is still pending, re-send its activation link
 curl -X POST "http://localhost:8000/users/$USER_HASH/emails/$EMAIL_ID/resend" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 - `has_delivery_target: false` means the user has no activated address; nothing was sent.
@@ -203,10 +202,9 @@ curl "http://localhost:8000/users/list?group_filter=$USER_GROUP_HASH&include_gro
 
 # 2. Deactivate up to 100 per request
 curl -X POST "http://localhost:8000/admin/users/bulk-update" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "user_hashes=$USER_A&user_hashes=$USER_B&is_active=false"
 ```
 
 Read `summary` and `results` in the `200` response, fix the causes, and resend only the failed hashes.
-Your own account, and for an admin root users and users outside the projects you administer, fail
-individually and are left unchanged ([Bulk user operations](bulk-operations.md)).
+Self-deactivation fails individually ([Bulk user operations](bulk-operations.md)).

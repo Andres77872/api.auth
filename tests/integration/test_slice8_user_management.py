@@ -65,12 +65,11 @@ async def test_admin_list_users_returns_200(client, fake_redis, patched_db_conne
         patch("src.Util.decorators.get_user_by_hash", return_value=admin_user),
         patch("src.routes.users.get_user_by_hash", return_value=admin_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
-        patch("src.routes.users.list_users_with_access", return_value=[]),
-        patch("src.routes.users.count_users", return_value=0),
+        patch("src.Util.db.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_admin_assigned_projects", return_value=["1"]),
+        patch("src.routes.users.directory_page", return_value=([], 0)),
         patch("src.routes.users.get_user_accessible_projects", return_value=[]),
         patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
-        patch("src.routes.users.get_project_by_hash", return_value=MagicMock()),
         patch("src.routes.users.get_user_permissions", return_value=["admin"]),
         patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
     ):
@@ -106,7 +105,9 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_admin_assigned_projects", return_value=["1"]),
+        patch("src.Util.db.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
         patch("src.routes.users.get_user_groups_for_user", return_value=[]),
@@ -114,7 +115,6 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
         patch("src.routes.users.get_projects_for_user_group", return_value=[]),
         patch("src.routes.users.get_user_permissions", return_value=[]),
         patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
-        patch("src.routes.users.get_project_by_hash", return_value=MagicMock()),
     ):
         response = await client.get(
             "/users/usr-target-001",
@@ -125,16 +125,16 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
 
 
 @pytest.mark.asyncio
-async def test_admin_update_user_status_returns_200(client, fake_redis, patched_db_connection,
+async def test_root_update_user_status_returns_200(client, fake_redis, patched_db_connection,
                                                      patched_db_error_logger, patched_audit_logger,
                                                      patched_audit_ids, patched_cache_manager,
                                                      patched_activity_logger):
     """Admin can PUT /users/{hash}/status to activate/deactivate."""
     token = "test-admin-status-token"
-    session = _make_session(access_token=token)
+    session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
-    admin_user = _make_user()
+    admin_user = _make_user(user_type="root")
     target_user = _make_user(user_id="2", user_hash="usr-target-001")
     shared_project = MagicMock()
     shared_project.id = "1"
@@ -147,7 +147,7 @@ async def test_admin_update_user_status_returns_200(client, fake_redis, patched_
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.routes.users.set_user_active_status", return_value=True),
         patch("src.Util.db.invalidate_user_sessions", return_value=True),
@@ -165,16 +165,16 @@ async def test_admin_update_user_status_returns_200(client, fake_redis, patched_
 
 
 @pytest.mark.asyncio
-async def test_admin_deactivate_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
+async def test_root_deactivate_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
                                                               patched_db_error_logger, patched_audit_logger,
                                                               patched_audit_ids, patched_cache_manager,
                                                               patched_activity_logger):
     """Deactivation must call lifecycle user-wide auth revocation, not just legacy sessions."""
     token = "test-admin-status-revoke-token"
-    session = _make_session(access_token=token)
+    session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
-    admin_user = _make_user()
+    admin_user = _make_user(user_type="root")
     target_user = _make_user(user_id="2", user_hash="usr-target-001")
     shared_project = MagicMock()
     shared_project.id = "1"
@@ -186,7 +186,7 @@ async def test_admin_deactivate_user_revokes_refresh_families(client, fake_redis
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.routes.users.set_user_active_status", return_value=True),
         patch("src.routes.users.revoke_user_auth_state", create=True) as revoke_auth_state,
@@ -202,25 +202,24 @@ async def test_admin_deactivate_user_revokes_refresh_families(client, fake_redis
 
 
 @pytest.mark.asyncio
-async def test_admin_reset_password_no_plaintext(client, fake_redis, patched_db_connection,
+async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_connection,
                                                   patched_db_error_logger, patched_audit_logger,
                                                   patched_audit_ids, patched_cache_manager,
                                                   patched_activity_logger):
     """POST /users/{hash}/reset-password returns 200 WITHOUT temporary_password."""
     token = "test-admin-reset-token"
-    session = _make_session(access_token=token)
+    session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
-    admin_user = _make_user()
+    admin_user = _make_user(user_type="root")
     target_user = _make_user(user_id="2", user_hash="usr-target-001")
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="admin"),
         patch("src.Util.db.get_admin_assigned_projects", return_value=["proj-1"]),
         patch("src.Util.db.get_user_accessible_projects", return_value=[MagicMock(id="proj-1")]),
         patch("src.routes.users.update_user", return_value={
@@ -242,16 +241,16 @@ async def test_admin_reset_password_no_plaintext(client, fake_redis, patched_db_
 
 
 @pytest.mark.asyncio
-async def test_admin_delete_user_returns_200(client, fake_redis, patched_db_connection,
+async def test_root_delete_user_returns_200(client, fake_redis, patched_db_connection,
                                               patched_db_error_logger, patched_audit_logger,
                                               patched_audit_ids, patched_cache_manager,
                                               patched_activity_logger):
     """Admin can DELETE /users/{hash} (soft delete)."""
     token = "test-admin-delete-token"
-    session = _make_session(access_token=token)
+    session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
-    admin_user = _make_user()
+    admin_user = _make_user(user_type="root")
     target_user = _make_user(user_id="2", user_hash="usr-target-001")
     shared_project = MagicMock()
     shared_project.id = "1"
@@ -264,7 +263,7 @@ async def test_admin_delete_user_returns_200(client, fake_redis, patched_db_conn
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.Util.db.delete_user", return_value={"success": True}),
         patch("src.Util.db.invalidate_user_sessions", return_value=True),
@@ -281,16 +280,16 @@ async def test_admin_delete_user_returns_200(client, fake_redis, patched_db_conn
 
 
 @pytest.mark.asyncio
-async def test_admin_delete_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
+async def test_root_delete_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
                                                           patched_db_error_logger, patched_audit_logger,
                                                           patched_audit_ids, patched_cache_manager,
                                                           patched_activity_logger):
     """Delete/soft-delete must revoke access sessions and refresh families centrally."""
     token = "test-admin-delete-revoke-token"
-    session = _make_session(access_token=token)
+    session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
-    admin_user = _make_user()
+    admin_user = _make_user(user_type="root")
     target_user = _make_user(user_id="2", user_hash="usr-target-001")
     shared_project = MagicMock()
     shared_project.id = "1"
@@ -302,7 +301,7 @@ async def test_admin_delete_user_revokes_refresh_families(client, fake_redis, pa
         patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="admin"),
+        patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.Util.db.delete_user", return_value={"success": True}),
         patch("src.routes.users.revoke_user_auth_state", create=True) as revoke_auth_state,

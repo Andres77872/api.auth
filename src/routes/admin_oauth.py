@@ -172,8 +172,12 @@ def _production() -> bool:
     return str(os.environ.get("APP_ENV", "")).strip().lower() in {"prod", "production"}
 
 
-def _audit(activity: ActivityType, *, request: Request, session_data: Any, reason: str, connection: str | None = None) -> None:
+def _audit(activity: ActivityType, *, request: Request, session_data: Any, reason: str,
+           connection: str | None = None, project_id: str | None = None) -> None:
     """Record an admin write. ``reason`` names the changed fields -- never their values."""
+
+    if project_id is not None:
+        request.state.audit_affected_project_id = project_id
 
     try:
         from src.Util import activity_logger as activity_logger_module
@@ -181,6 +185,8 @@ def _audit(activity: ActivityType, *, request: Request, session_data: Any, reaso
         activity_logger_module.ActivityLogger.log_activity(
             user_id=getattr(session_data, "user_id", None),
             activity_type=activity.value,
+            affected_project_id=project_id,
+            project_id=getattr(session_data, "project_id", None) if project_id is not None else None,
             details=safe_details({"reason": reason, "connection": connection}),
             ip_address=client_ip(request),
             user_agent=user_agent(request),
@@ -957,7 +963,7 @@ async def list_connection_bindings(
     "/projects/{project_hash}/bindings",
     responses={**_PROJECT_403, 404: {"description": "Unknown project."}},
 )
-async def list_project_bindings(project_hash: ProjectHashPath, session_data=Depends(require_oauth_admin)) -> dict[str, Any]:
+async def list_project_bindings(project_hash: ProjectHashPath, request: Request, session_data=Depends(require_oauth_admin)) -> dict[str, Any]:
     """List a project's OAuth bindings with their allowed URLs and readiness.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie) of a
@@ -973,6 +979,7 @@ async def list_project_bindings(project_hash: ProjectHashPath, session_data=Depe
 
     project = _require_project(project_hash)
     _assert_project_access(session_data, project)
+    request.state.audit_affected_project_id = project.id
     rows = db_oauth_connections.list_bindings_for_project(project_hash=project_hash)
     return {"success": True, "bindings": [_binding_info(row) for row in rows]}
 
@@ -981,7 +988,7 @@ async def list_project_bindings(project_hash: ProjectHashPath, session_data=Depe
     "/projects/{project_hash}/readiness",
     responses={**_PROJECT_403, 404: {"description": "Unknown project."}},
 )
-async def project_readiness(project_hash: ProjectHashPath, session_data=Depends(require_oauth_admin)) -> dict[str, Any]:
+async def project_readiness(project_hash: ProjectHashPath, request: Request, session_data=Depends(require_oauth_admin)) -> dict[str, Any]:
     """Explain, per binding, whether a project's OAuth providers are usable and which layer is missing.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie) of a
@@ -1003,6 +1010,7 @@ async def project_readiness(project_hash: ProjectHashPath, session_data=Depends(
 
     project = _require_project(project_hash)
     _assert_project_access(session_data, project)
+    request.state.audit_affected_project_id = project.id
     rows = db_oauth_connections.list_bindings_for_project(project_hash=project_hash)
     providers = []
     for row in rows:
@@ -1098,7 +1106,7 @@ async def upsert_binding(
             error_code=ErrorCode.INVALID_INPUT,
         ) from exc
     invalidate_connection_cache()
-    _audit(ActivityType.OAUTH_BINDING_UPDATED, request=request, session_data=session_data,
+    _audit(ActivityType.OAUTH_BINDING_UPDATED, request=request, session_data=session_data, project_id=project.id,
            reason=f"{connection_key}:" + ",".join(sorted(body.model_fields_set)), connection=body.connection_hash[:12])
     return {"success": True, "message": "Binding saved", "binding": _binding_info(row or {})}
 
@@ -1127,7 +1135,7 @@ async def delete_binding(
     row = _require_binding(project_hash, connection_key)
     db_oauth_connections.delete_binding(binding_id=str(row["binding_id"]))
     invalidate_connection_cache()
-    _audit(ActivityType.OAUTH_BINDING_REMOVED, request=request, session_data=session_data, reason=connection_key)
+    _audit(ActivityType.OAUTH_BINDING_REMOVED, request=request, session_data=session_data, project_id=project.id, reason=connection_key)
     return {"success": True, "message": "Binding removed"}
 
 
@@ -1178,7 +1186,7 @@ async def add_binding_url(
         created_by=session_data.user_id,
     )
     invalidate_connection_cache()
-    _audit(ActivityType.OAUTH_BINDING_URL_ADDED, request=request, session_data=session_data, reason=f"{connection_key}:{body.kind}")
+    _audit(ActivityType.OAUTH_BINDING_URL_ADDED, request=request, session_data=session_data, project_id=project.id, reason=f"{connection_key}:{body.kind}")
     return {"success": True, "message": "URL added", "url": AllowedUrl(**(created or {}))}
 
 
@@ -1210,5 +1218,5 @@ async def remove_binding_url(
     if not outcome or int(outcome.get("removed") or 0) == 0:
         raise NotFoundError(message="Allowed URL not found", error_code=ErrorCode.RESOURCE_NOT_FOUND)
     invalidate_connection_cache()
-    _audit(ActivityType.OAUTH_BINDING_URL_REMOVED, request=request, session_data=session_data, reason=connection_key)
+    _audit(ActivityType.OAUTH_BINDING_URL_REMOVED, request=request, session_data=session_data, project_id=project.id, reason=connection_key)
     return {"success": True, "message": "URL removed"}

@@ -205,6 +205,7 @@ CREATE TABLE IF NOT EXISTS api_audit_log (
     error_code VARCHAR(50),
     error_message TEXT,
     project_id VARCHAR(64),
+    affected_project_id VARCHAR(64) NULL,
     target_resource_type VARCHAR(50),
     target_resource_id VARCHAR(64),
     metadata JSON,
@@ -219,6 +220,7 @@ CREATE TABLE IF NOT EXISTS api_audit_log (
     INDEX idx_user_endpoint (user_id, endpoint_path),
     INDEX idx_success (is_success, request_timestamp DESC),
     INDEX idx_project (project_id, request_timestamp DESC),
+    INDEX idx_affected_project_time (affected_project_id, request_timestamp DESC),
     INDEX idx_request_id (request_id),
     INDEX idx_security (security_event, request_timestamp DESC),
     INDEX idx_audit_required (requires_audit, request_timestamp DESC)
@@ -548,6 +550,7 @@ CREATE TABLE IF NOT EXISTS user_project_api_keys (
     project_id VARCHAR(64) NOT NULL,
     owner_user_id VARCHAR(64) NOT NULL,
     created_by VARCHAR(64) NULL,
+    root_owner_authorized BOOLEAN NULL DEFAULT NULL,
     name VARCHAR(100) NOT NULL,
     description TEXT NULL,
     secret_hash BINARY(32) NOT NULL,

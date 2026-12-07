@@ -8,7 +8,8 @@ definitions are in the [Roles reference](../roles/reference.md).
 
 "Admin" = user type `root` or `admin`, or a consumer holding `manage_roles` from its role, a user
 group, or a direct assignment (`sp_check_user_has_permission_extended`). "Token" = any valid access
-token. All routes answer `200` on success.
+token. “Scoped admin” means root, or an admin reading their own account or a non-root account
+reachable through a currently assigned project. All routes answer `200` on success.
 
 | Path | Method | Guard | Request | Returns |
 | --- | --- | --- | --- | --- |
@@ -16,9 +17,9 @@ token. All routes answer `200` on success.
 | `/permissions/admin/user-groups/{group_hash}/permission-groups` | GET | Admin | — | `user_group`, `permission_groups`, `count` |
 | `/permissions/admin/user-groups/{group_hash}/permission-groups/{pg_hash}` | DELETE | Admin | — | `user_group`, `permission_group` |
 | `/permissions/admin/user-groups/{group_hash}/permission-groups/bulk` | POST | Admin | Form: `permission_group_hashes` (repeat) | `user_group`, `results`, `success_count`, `total_count` |
-| `/permissions/users/{user_hash}/permission-groups` | POST | Admin | Form: `permission_group_hash`, `notes` | `user`, `permission_group`, `notes` |
-| `/permissions/users/{user_hash}/permission-groups` | GET | Admin | — | `user`, `direct_permission_groups`, `count` |
-| `/permissions/users/{user_hash}/permission-groups/{pg_hash}` | DELETE | Admin | — | `user`, `permission_group` |
+| `/permissions/users/{user_hash}/permission-groups` | POST | Root | Form: `permission_group_hash`, `notes` | `user`, `permission_group`, `notes` |
+| `/permissions/users/{user_hash}/permission-groups` | GET | Scoped admin | — | `user`, `direct_permission_groups`, `count` |
+| `/permissions/users/{user_hash}/permission-groups/{pg_hash}` | DELETE | Root | — | `user`, `permission_group` |
 | `/permissions/users/me/permission-groups` | GET | Token | — | `user`, `direct_permission_groups`, `count` |
 | `/permissions/users/me/permissions` | GET | Token | — | `user`, `permissions`, `count` |
 | `/permissions/users/me/permissions/check/{permission_name}` | GET | Token | — | `user`, `permission`, `has_permission` |
@@ -28,7 +29,7 @@ token. All routes answer `200` on success.
 | `/permissions/projects/{project_hash}/permission-group-catalog` | GET | Token | — | `project`, `cataloged_permission_groups`, `count`, `note` |
 | `/permissions/permissions/groups/{pg_hash}/project-catalog` | GET | Token | — | `permission_group`, `cataloged_in_projects`, `count`, `note` |
 | `/permissions/permissions/groups/{pg_hash}/user-groups` | GET | Admin | — | `permission_group`, `user_groups`, `count` |
-| `/permissions/permissions/groups/{pg_hash}/users` | GET | Admin | — | `permission_group`, `users_with_direct_assignment`, `count` |
+| `/permissions/permissions/groups/{pg_hash}/users` | GET | Scoped admin | — | `permission_group`, `users_with_direct_assignment`, `count` |
 
 Every write response also has a `message` string. No response from this router has a `success`
 field. Credentials: `Authorization: Bearer <access JWT>` or the `access_token` cookie; API keys are

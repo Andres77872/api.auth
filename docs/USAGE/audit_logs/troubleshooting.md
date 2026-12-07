@@ -4,19 +4,15 @@ Symptom, cause and fix. Error codes are listed in [reference.md](reference.md#er
 
 ## Access
 
-### `403` "Admin access required"
+### An audit request returns 403
 
-**Cause:** the caller's user type is not root or admin. Audit routes check the user type only; an
-`admin` permission from a global role does not count.
+Use a live root or admin account for audit reads. Global summaries and the email delivery ledger require root.
 
-**Fix:** use a root or admin account.
+### Assigned project history is empty
 
-### An admin sees other projects' records
-
-**Cause:** audit routes have no project scoping. Any admin sees all projects.
-
-**Fix:** none in the API. If you need isolation, restrict who holds the admin user type, or filter
-exports by `project_id` before sharing them.
+Check the caller's current administrative assignments and the record's `affected_project_id`.
+Existing rows without verified ownership remain available to root. A session's project alone
+does not establish ownership.
 
 ## Missing or unexpected data
 
@@ -67,12 +63,10 @@ middleware resolved route templates.
 
 **Fix:** remove the type filter and use `search`, then pick the exact type from the results.
 
-### `GET /admin/activity/{activity_id}` returns `400` for an ID from the feed
+### Activity detail returns 400 or 404
 
-**Cause:** rows written by database triggers have IDs of the form `act-log-{uuid}`, but the route
-accepts only `act-` plus 32 hex characters.
-
-**Fix:** read those rows from the feed or from a JSON export, which includes `metadata`.
+Copy the full ID from the feed. The detail endpoint accepts application IDs (`act-<32 hex>`)
+and trigger IDs (`act-log-<UUID>`). A valid ID outside the caller’s scope returns 404.
 
 ### The activity `user_id` is the changed user, not the admin who changed it
 

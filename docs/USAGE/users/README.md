@@ -2,7 +2,7 @@
 
 The users domain manages accounts: each user's profile, type (`root`, `admin` or `consumer`), email
 addresses and lifecycle from creation to deletion. End users call it to read their own access and
-manage their addresses; root and admin operators call it to find, update, deactivate and delete
+manage their addresses; root and admin operators can find users. Root can update, deactivate and delete
 users, create operators and assign admins to projects. Group membership, roles and permissions are
 managed by other suites.
 
@@ -17,16 +17,16 @@ managed by other suites.
 - **Email addresses are separate identities.** `user_emails` holds up to 5 pending or activated
   addresses per user; only activated ones sign in or receive reset links. The email in user summaries comes from the activated primary address.
 - **Soft delete by default.** Deactivation and soft delete keep the row; hard delete removes it and
-  everything the user owns. No route reactivates an account.
+  everything the user owns. Root may reactivate the account flag.
 
 ## Route families
 
 | Family | Routes | Caller | Details |
 | --- | --- | --- | --- |
 | Self-service | `GET`/`PUT /users/profile`, `GET /users/access-summary`, `/users/me/emails*` | Any signed-in user | [Usage](usage.md), [email management](email-management.md) |
-| User administration | `/users/list`, `/users/search/query`, `/users/{user_hash}` (read, update, status, reset-password, soft and hard delete, type), `/users/{user_hash}/emails*` | Root or admin; hard delete and type change root only | [Usage](usage.md) |
+| User administration | `/users/list`, `/users/search/query`, `/users/{user_hash}` (read, update, status, reset-password, soft and hard delete, type), `/users/{user_hash}/emails*` | Scoped admin reads and root account changes | [Usage](usage.md) |
 | User types | `/user-types/*` (10 routes) | Root; type info, list by type and stats also admin | [User types](user-types.md) |
-| Bulk | `POST /admin/users/bulk-update`, `POST /admin/users/bulk-delete` | Root or admin with session permission `admin` or `manage_users` | [Bulk user operations](bulk-operations.md) |
+| Bulk | `POST /admin/users/bulk-update`, `POST /admin/users/bulk-delete` | Root | [Bulk user operations](bulk-operations.md) |
 
 `src/routes/users.py` registers 19 routes, `src/routes/user_types_auth.py` 10, and
 `src/routes/bulk_operations.py` 4 (2 of them documented here). The full inventory is in the
@@ -35,13 +35,10 @@ managed by other suites.
 ## Rules and caveats
 
 - Write routes take form fields; `POST /users/me/emails` also accepts JSON.
-- Admins are scoped two ways: by projects they *reach* (list, detail, update, status, soft delete)
-  and by projects they are *assigned* to (search, reset-password, email and type-info routes). See
-  [Caller rules](reference.md#caller-rules).
-- Root users reach every project but are outside every admin's scope: admins cannot read, update,
-  deactivate, delete, reset or list them, singly or in bulk.
-- Inactive users return `404` on every route except hard delete, and cannot be reactivated through
-  the API.
+- Directory, search and account details use the admin's current assigned projects.
+  Project admins see non-root users and only the groups and projects in their administrative scope.
+- Root can change account status, rename or delete another account, and request recovery or activation
+  on its behalf. Owners can manage their own profiles and email addresses.
 - Updating a profile, username keeps the user's sessions. Changing a user's type
   signs them out everywhere (access sessions and refresh families).
 - Only `PUT /user-types/{user_hash}/type` assigns a project when promoting to `admin`.

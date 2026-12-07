@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Path, Form, Body
+from fastapi import APIRouter, Request, HTTPException, Depends, Query, Path, Form, Body
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
@@ -225,6 +225,7 @@ async def list_projects(
 
 @router.post("", response_model=CreateProjectResponse)
 async def create_new_project(
+        request: Request,
         project_name: str = Form(..., description="Project name (required, non-empty; names do not have to be unique)."),
         project_description: Optional[str] = Form(None, description="Optional free-text project description."),
         credentials: HTTPAuthorizationCredentials = Depends(security)
@@ -294,6 +295,7 @@ async def create_new_project(
         created_at=getattr(new_project, 'project_created', None)
     )
 
+    request.state.audit_affected_project_id = new_project.id
     return CreateProjectResponse(
         success=True,
         message=f"Project \"{project_name}\" created successfully",
@@ -303,6 +305,7 @@ async def create_new_project(
 
 @router.get("/{project_hash}", response_model=ProjectDetailsResponse)
 async def get_project_details(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> ProjectDetailsResponse:
@@ -399,6 +402,7 @@ async def get_project_details(
         "user_groups": [group.group_name for group in user_groups]
     }
 
+    request.state.audit_affected_project_id = project.id
     return ProjectDetailsResponse(
         success=True,
         project=project_info,
@@ -409,6 +413,7 @@ async def get_project_details(
 
 @router.put("/{project_hash}", response_model=UpdateProjectResponse)
 async def update_project_details(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         project_name: Optional[str] = Form(None, description="New project name. Omitted or empty keeps the current name."),
         project_description: Optional[str] = Form(None, description=(
@@ -479,6 +484,7 @@ async def update_project_details(
         project_description=updated_project.project_description
     )
 
+    request.state.audit_affected_project_id = project.id
     return UpdateProjectResponse(
         success=True,
         message="Project updated successfully",
@@ -487,6 +493,7 @@ async def update_project_details(
 
 @router.delete("/{project_hash}", response_model=DeleteProjectResponse)
 async def delete_project_endpoint(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> DeleteProjectResponse:
@@ -538,6 +545,7 @@ async def delete_project_endpoint(
             project_description=project.project_description
         )
 
+        request.state.audit_affected_project_id = project.id
         return DeleteProjectResponse(
             success=True,
             message=f"Project \"{project.project_name}\" deleted successfully",
@@ -553,6 +561,7 @@ async def delete_project_endpoint(
 
 @router.get("/{project_hash}/members", response_model=ProjectMembersResponse)
 async def list_project_members(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         limit: int = Query(50, ge=1, le=100, description="Maximum number of members to return (1-100)."),
         offset: int = Query(0, ge=0, description="Number of members to skip."),
@@ -568,10 +577,10 @@ async def list_project_members(
     root user, or of an admin user assigned to administer the project. Consumers get 403 whatever
     permissions their session carries (including `admin` or `manage_users` from a global role).
 
-    Members are active users who reach the project through the group chain, plus every active root user.
+    Members are active users who reach the project through the group chain, plus active root accounts when the caller is root.
     Archived projects therefore return no members. Results are ordered by user type, then username.
     - `joined_at` is the earliest group grant (project creation time for root users); `granted_by` is always `null`.
-    - `groups` is filled only for consumers and lists all of their user groups, not only those granting this project.
+    - `groups` is filled only for consumers and lists user groups visible to the caller.
     - `statistics.total_members` is the full count; the per-type and `active_members` counts cover only this page.
 
     **Responses:** 401 missing, invalid or expired access token; 403 caller is not root or an admin user, or does
@@ -605,6 +614,7 @@ async def list_project_members(
         limit=limit,
         offset=offset,
         user_type=user_type,
+        include_root=scope.is_root,
     )
 
     # Build members list
@@ -627,7 +637,7 @@ async def list_project_members(
         groups = []
         if user_type_val == 'consumer':
             user_groups = get_user_groups_for_user(user_id)
-            groups = [g.group_name for g in user_groups]
+            groups = [g.group_name for g in user_groups if group_in_scope(scope, "user", g.id)]
 
         # access_level reflects the user's type within this project context,
         # not their global permissions.
@@ -675,6 +685,7 @@ async def list_project_members(
         "active_members": len([m for m in members if m["is_active"]])
     }
 
+    request.state.audit_affected_project_id = project.id
     return ProjectMembersResponse(
         success=True,
         project=project_info,
@@ -699,6 +710,7 @@ async def list_project_members(
 
 @router.get("/{project_hash}/activity")
 async def get_project_activity(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         limit: int = Query(50, ge=1, le=100, description="Maximum number of activity entries to return (1-100)."),
         offset: int = Query(0, ge=0, description="Number of activity entries to skip."),
@@ -717,7 +729,7 @@ async def get_project_activity(
     user groups (never granted for archived projects).
 
     Entries are filtered by `activity_type` and the `days` window; `pagination.total` is the real filtered
-    count. Each entry includes the acting user, IP address, user agent and metadata.
+    count. Members see the event ID, type, name, project, time, and severity. Project administrators also see actor and audit metadata.
 
     **Responses:** 401 missing, invalid or expired access token; 403 no access to this project;
     404 unknown or deleted project.
@@ -762,6 +774,7 @@ async def get_project_activity(
         limit=limit,
         offset=offset,
         project_id=project.id,
+        allowed_projects=frozenset({project.id}),
         activity_type=activity_type,
         days=days
     )
@@ -769,9 +782,15 @@ async def get_project_activity(
     # Get total count for honest pagination
     total_count = count_activity_logs(
         project_id=project.id,
+        allowed_projects=frozenset({project.id}),
         activity_type=activity_type,
         days=days
     )
+
+    if not is_admin:
+        # Members get the project event feed. Administrative audit metadata is privileged.
+        member_fields = ("id", "activity_type", "activity_name", "project_id", "created_at", "severity_level")
+        activities = [{field: row.get(field) for field in member_fields} for row in activities]
 
     # Format response to match expected structure
     activities = {
@@ -784,6 +803,7 @@ async def get_project_activity(
         }
     }
 
+    request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "project": {
@@ -801,6 +821,7 @@ async def get_project_activity(
 
 @router.get("/{project_hash}/stats")
 async def get_detailed_project_stats(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> Dict[str, Any]:
@@ -858,6 +879,7 @@ async def get_detailed_project_stats(
     # Get detailed project statistics
     stats = get_project_stats(project.id) or {}
 
+    request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "project": {
@@ -1005,6 +1027,7 @@ async def archive_unarchive_project(
 
 @router.get("/{project_hash}/groups", response_model=ListUserGroupsResponse)
 async def list_project_user_groups(
+        request: Request,
         project_hash: str = Path(..., description="Project hash."),
         limit: int = Query(100, ge=1, le=500, description="Maximum number of user groups to return (1-500)."),
         offset: int = Query(0, ge=0, description="Number of user groups to skip."),
@@ -1071,6 +1094,7 @@ async def list_project_user_groups(
         has_more=(offset + limit) < len(groups_all)
     )
 
+    request.state.audit_affected_project_id = project.id
     return ListUserGroupsResponse(
         success=True,
         user_groups=user_groups_info,

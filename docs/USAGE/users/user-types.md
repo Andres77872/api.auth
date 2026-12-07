@@ -10,7 +10,7 @@ routes a user may call; project reach still comes from user-group membership. Th
 | Type | Reach | Created by | Can |
 | --- | --- | --- | --- |
 | `root` | Every active project | `POST /user-types/root` (root), or the bootstrap in [Getting started](../getting-started.md) | Everything, including hard delete, type changes and admin assignment |
-| `admin` | Projects whose admin group they belong to, plus any normal group reach | `POST /user-types/admin` (root) or a type change | Manage non-root users in their scope: list, read, update, deactivate, soft-delete (singly or in bulk), send reset links, list their addresses and resend activation |
+| `admin` | Projects whose admin group they belong to, plus any normal group reach | `POST /user-types/admin` (root) or a type change | Read non-root users, scoped group and project details, and masked addresses in assigned projects |
 | `consumer` | Projects reached through their user groups | `POST /auth/register` or a type change | Their own profile, access summary and email addresses |
 
 `capabilities` in type-info responses are fixed per type (see [Enums](reference.md#enums)); they are
@@ -28,8 +28,7 @@ but adds nobody. The admin assignment routes below only add or remove that membe
   It appears as `project_id` in `GET /user-types/admin/{user_hash}/projects` and in the `user_type_info`
   of users who reach the project (`accessible_projects`, or `accessible_projects_details` for
   consumers, in `GET /users/{user_hash}`).
-- Some routes scope an admin by *assigned* projects and others by every project the admin can
-  *reach*; see [Caller rules](reference.md#caller-rules).
+- Directory access follows current administrative assignments. See [Caller rules](reference.md#caller-rules).
 
 ## Create a root user
 
@@ -148,7 +147,7 @@ curl "http://localhost:8000/user-types/users/consumer?limit=50&offset=0" \
 - Admins get `403` (`AUTHZ_2002`) for `root`. For `admin` and `consumer` they see only users who reach
   one of their assigned projects, sorted by username, and `filter.project_filter` lists those project
   hashes. An admin with no assignment sees nobody.
-- Admin items carry `assigned_project` (their first assigned project) when they have one; use the
+- Admin items carry their visible `assigned_projects`; use the
   admin projects route for the full set.
 
 ## User type statistics
@@ -160,9 +159,7 @@ curl "http://localhost:8000/user-types/stats" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Returns `total_users` and a `count` and `percentage` per type, counting active users only. The counts
-are system-wide for every caller. For an admin, `scope` is `{"type": "project_admin", ...}` naming
-their first assigned project by name; for root it is `{"type": "global_root", "access": "unrestricted"}`.
+Returns active-user counts and percentages. Root sees global counts. Admins see distinct users in their currently assigned projects, which are listed in `scope.assigned_projects`.
 
 ## Admin project assignment lifecycle
 

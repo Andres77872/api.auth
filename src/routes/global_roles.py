@@ -13,9 +13,8 @@ Global Role System API Endpoints (router prefix ``/roles``)
   Static permission catalogs are registered before the dynamic role detail route.
 - Reserved permission names (``admin_scope.RESERVED_PERMISSION_NAMES``: ``admin``,
   ``manage_users``, ``manage_roles``, ...) are trusted by other routers in session
-  permissions, so only root may create them or move them into a role -- directly
-  or through a group -- or assign/remove a role that grants them. Non-root callers
-  also cannot change their own role.
+  permissions. Only root may create or move those names into a role. Assigning,
+  replacing or removing any account’s global role also requires root.
 - Soft deletes revoke: the role-derived resolver (``sp_global_get_user_permissions`` /
   ``sp_global_check_user_has_permission``) checks the ``is_active`` flag of every hop,
   the permission group's own included, which are the same rows the reserved-name
@@ -38,6 +37,7 @@ from src.Util.security import HTTPBearerOrCookie
 from src.Util.db import validate_session, get_user_by_hash, get_project_by_hash, is_root_user
 from src.Util.admin_scope import (
     RESERVED_PERMISSION_NAMES,
+    require_root_authority, require_user_in_scope, resolve_admin_scope,
     group_grants_reserved_permission,
     is_reserved_permission_name,
     role_grants_reserved_permission,
@@ -154,16 +154,6 @@ def _require_root_for_reserved(session_data, touches_reserved, action: str) -> N
             message=f"Only root users may {action}",
             error_code=ErrorCode.INSUFFICIENT_PERMISSIONS,
             details={"reserved_permissions": sorted(RESERVED_PERMISSION_NAMES)}
-        )
-
-
-def _require_not_own_role(session_data, user) -> None:
-    """Non-root callers may not change their own role (a self-grant path)."""
-    if str(user.id) == str(session_data.user_id) and not is_root_user(session_data.user_id):
-        raise AuthorizationError(
-            message="You cannot change your own role",
-            error_code=ErrorCode.OPERATION_NOT_ALLOWED,
-            details={"reason": "own_role"}
         )
 
 
@@ -1227,15 +1217,13 @@ async def get_my_role(session_data=Depends(require_valid_session)):
 
 @router.put("/users/{user_hash}/role", responses={
     **_R401,
-    403: {"description": "Caller lacks `root`/`admin`/`manage_roles`, the target user is inactive, a non-root "
-                         "caller targets itself, or a non-root caller's change involves a role granting a "
-                         "reserved permission name."},
+    403: {"description": "Root access required. The target user must be active."},
     404: {"description": "User not found, or role not found / soft-deleted."},
 })
 async def assign_role_to_user(
     user_hash: str = Path(..., description="Hash of the user to assign the role to."),
     role_hash: str = Form(..., description="Hash of the active role to assign."),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     Assign a global role to a user, replacing any role they already have.
@@ -1246,21 +1234,16 @@ async def assign_role_to_user(
     what they can do. Any active user and any active role may be chosen, subject to the
     reserved-name and own-role rules below.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` whose global role grants
-    `manage_roles` (user-group and direct assignments do not count).
-    Only root may assign a role whose groups contain a reserved permission name (see
-    `POST /roles/permissions`), or replace such a role; non-root callers cannot change their own
-    role. Other callers get `403`.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Request:** form field `role_hash`.
 
     **Responses:**
     - `200`: the user and the assigned role.
-    - `403`: the target user is inactive, the caller targets itself (non-root), or a non-root
-      caller's change involves a role granting a reserved permission name.
+    - `403` when the caller lacks root authority or the target is inactive.
     - `404`: user not found, or role not found / soft-deleted.
     """
+    require_root_authority(session_data.user_id)
     # Check if user exists (including inactive)
     user = get_user_by_hash(user_hash, include_inactive=True)
     if not user:
@@ -1285,13 +1268,6 @@ async def assign_role_to_user(
             error_code=ErrorCode.ROLE_NOT_FOUND,
             details={"role_hash": role_hash}
         )
-    _require_not_own_role(session_data, user)
-    _require_root_for_reserved(
-        session_data,
-        lambda: _role_grants_reserved(role) or _role_grants_reserved(global_roles.get_user_role(user.id)),
-        "assign a role granting reserved permissions, or replace one",
-    )
-    
     success = global_roles.assign_role_to_user(user.id, role['id'])
     if not success:
         raise InternalError(
@@ -1310,7 +1286,7 @@ async def assign_role_to_user(
 
 @router.get("/users/{user_hash}/role", responses={
     **_R401,
-    403: {"description": "The target user is inactive."},
+    403: {"description": "Access denied for this user, or the target account is inactive."},
     404: {"description": "User not found."},
 })
 async def get_user_role(
@@ -1320,8 +1296,7 @@ async def get_user_role(
     """
     Get any user's global role.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Any authenticated user may look up any user; no role or permission check.
+    **Auth:** The account owner, root, or a project admin whose assigned project the target can access may read the role.
 
     **Responses:**
     - `200`: `user` (`user_hash`, `username`) and `role`; `role` is `null` when no active role is
@@ -1329,6 +1304,9 @@ async def get_user_role(
     - `403`: the target user is inactive.
     - `404`: user not found.
     """
+    scope = resolve_admin_scope(session_data.user_id)
+    if not scope.is_admin and user_hash != session_data.user_hash:
+        raise AuthorizationError("Access denied", ErrorCode.ACCESS_DENIED)
     # Check if user exists (including inactive)
     user = get_user_by_hash(user_hash, include_inactive=True)
     if not user:
@@ -1338,6 +1316,9 @@ async def get_user_role(
             details={"user_hash": user_hash}
         )
     
+    if str(user.id) != str(session_data.user_id):
+        require_user_in_scope(scope, user)
+
     # Check if user is active
     if not user.is_active:
         raise AuthorizationError(
@@ -1357,14 +1338,12 @@ async def get_user_role(
 
 @router.delete("/users/{user_hash}/role", responses={
     **_R401,
-    403: {"description": "Caller lacks `root`/`admin`/`manage_roles`, the target user is inactive, a non-root "
-                         "caller targets itself, or a non-root caller's change involves a role granting a "
-                         "reserved permission name."},
+    403: {"description": "Root access required. The target user must be active."},
     404: {"description": "User not found."},
 })
 async def remove_role_from_user(
     user_hash: str = Path(..., description="Hash of the user whose role is removed."),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     Remove a user's global role, leaving them with no role.
@@ -1372,22 +1351,17 @@ async def remove_role_from_user(
     For a `consumer` this empties the role-derived auth-time permission set on subsequent
     requests (subject to a short session-validation cache).
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` whose global role grants
-    `manage_roles` (user-group and direct assignments do not count).
-    Only root may remove a role whose groups contain a reserved permission name (see
-    `POST /roles/permissions`); non-root callers cannot remove their own role. Other callers get
-    `403`.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Responses:**
     - `200`: role removed; `previous_role` is the role that was held (`null` if it was already
       soft-deleted).
-    - `403`: the target user is inactive, the caller targets itself (non-root), or a non-root
-      caller's change involves a role granting a reserved permission name.
+    - `403` when the caller lacks root authority or the target is inactive.
     - `404`: user not found.
     - A user who has no role assigned currently gets `500` instead of a no-op success (known
       issue).
     """
+    require_root_authority(session_data.user_id)
     # Check if user exists (including inactive)
     user = get_user_by_hash(user_hash, include_inactive=True)
     if not user:
@@ -1407,9 +1381,6 @@ async def remove_role_from_user(
     
     # Get current role before removing
     current_role = global_roles.get_user_role(user.id)
-    _require_not_own_role(session_data, user)
-    _require_root_for_reserved(session_data, lambda: _role_grants_reserved(current_role), "remove a role granting reserved permissions")
-    
     success = global_roles.remove_role_from_user(user.id)
     if not success:
         raise InternalError(

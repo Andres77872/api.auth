@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Form, Path, Query
+from fastapi import APIRouter, Depends, Form, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
@@ -161,6 +161,7 @@ def _require_recent_reauth_for_user_api_key_mutation(current_user: dict, operati
     log_success=True,
 )
 async def user_create_api_key(
+    request: Request,
     project_hash: str = Form(
         ...,
         description="Hash of the project the key is scoped to; the caller must have access to it.",
@@ -257,6 +258,7 @@ async def user_create_api_key(
             error_code=ErrorCode.INTERNAL_ERROR,
         )
 
+    request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "message": "API key created successfully. Save this token — it will not be shown again.",
@@ -275,6 +277,7 @@ async def user_create_api_key(
     log_success=False,
 )
 async def user_list_api_keys(
+    request: Request,
     project_hash: Optional[str] = Query(
         None,
         description="Keep only keys for this project hash (applied to the fetched page).",
@@ -325,6 +328,8 @@ async def user_list_api_keys(
         keys = [k for k in keys if k.get("is_active")]
         total = len(keys)
 
+    if project_hash and keys:
+        request.state.audit_affected_project_id = project.id
     return {
         "success": True,
         "message": "API keys retrieved successfully",
@@ -348,6 +353,7 @@ async def user_list_api_keys(
     log_success=False,
 )
 async def user_get_api_key(
+    request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     current_user: dict = Depends(verify_session),
     log_context: LogContext = None,
@@ -373,6 +379,7 @@ async def user_get_api_key(
     # Assert ownership
     _assert_key_ownership(key_data, current_user_id)
 
+    request.state.audit_affected_project_id = key_data.get("project_id")
     return {
         "success": True,
         "message": "API key retrieved successfully",
@@ -394,6 +401,7 @@ async def user_get_api_key(
     log_success=True,
 )
 async def user_update_api_key(
+    request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     name: Optional[str] = Form(None, description="New label for the key."),
     description: Optional[str] = Form(None, description="New description."),
@@ -470,6 +478,7 @@ async def user_update_api_key(
             error_code=ErrorCode.API_KEY_NOT_FOUND,
         )
 
+    request.state.audit_affected_project_id = key_data.get("project_id")
     return {
         "success": True,
         "message": "API key updated successfully",
@@ -491,6 +500,7 @@ async def user_update_api_key(
     log_success=True,
 )
 async def user_revoke_api_key(
+    request: Request,
     key_id: Annotated[str, Path(description=_KEY_ID_DESCRIPTION)],
     current_user: dict = Depends(verify_session),
     log_context: LogContext = None,
@@ -539,6 +549,7 @@ async def user_revoke_api_key(
             error_code=ErrorCode.API_KEY_REVOKED,
         )
 
+    request.state.audit_affected_project_id = key_data.get("project_id")
     return {
         "success": True,
         "message": "API key revoked successfully",

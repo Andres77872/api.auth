@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Depends, Path
+from fastapi import APIRouter, Depends, Path, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.Models import (
@@ -20,13 +20,14 @@ from src.Util.security import HTTPBearerOrCookie
 from src.Util.decorators import log_and_handle_errors
 from src.Util.log_context_models import LogContext
 from src.Util.activity_logger import ActivityType
+from src.Util.admin_scope import require_root_authority, resolve_admin_scope
 from src.Util.error_handler import AuthenticationError, AuthorizationError, ErrorCode, mask_uuid
 from src.Util.db_error_wrapper import handle_db_operation
 from src.Util.cache_manager import cache_manager
 from src.Util.system_metrics import SystemMetrics
 from src.Util.db import (
     count_users, count_projects, count_user_groups,
-    count_project_groups, validate_session, is_root_user, get_user_type
+    count_project_groups, validate_session, is_root_user, check_database_health
 )
 
 # Configure logging
@@ -35,6 +36,12 @@ logger = logging.getLogger(__name__)
 # Initialize router and security
 router = APIRouter(prefix="/system", tags=["System Information"])
 security = HTTPBearerOrCookie()
+
+
+def _can_view_global_metrics(user_id: str) -> bool:
+    return handle_db_operation(
+        lambda: is_root_user(user_id), error_context="global metrics authorization", default_return=False,
+    )
 
 
 @router.get(
@@ -46,13 +53,13 @@ async def get_system_info(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> SystemInfoResponse:
     """
-    Return service identity, aggregate tenant counts, and the advertised feature list.
+    Return service identity and features. Root also receives platform-wide tenant counts.
 
     **Auth:** requires a valid access session: `Authorization: Bearer <access JWT>` or the
     `access_token` cookie. Any user type may call it; it is not a public endpoint.
 
     **Responses:** 200 with `system` (name, version, architecture, status), `statistics`
-    (total users, projects, user groups, project groups) and `features`. Each count
+    (authentication type for all callers, plus user, project and group counts for root) and `features`. Each count
     falls back to `0` if its query fails. Use `GET /system/ping` for an unauthenticated
     liveness probe.
     """
@@ -67,44 +74,17 @@ async def get_system_info(
             error_code=ErrorCode.SESSION_INVALID
         )
 
-    # Get basic system statistics (safely - all return 0 on error)
-    total_users = handle_db_operation(
-        lambda: count_users(),
-        error_context="count users for system info",
-        default_return=0
-    )
-    
-    total_projects = handle_db_operation(
-        lambda: count_projects(),
-        error_context="count projects for system info",
-        default_return=0
-    )
-    
-    total_user_groups = handle_db_operation(
-        lambda: count_user_groups(),
-        error_context="count user groups for system info",
-        default_return=0
-    )
-    
-    total_project_groups = handle_db_operation(
-        lambda: count_project_groups(),
-        error_context="count project groups for system info",
-        default_return=0
-    )
+    statistics = {"authentication_type": "group-based-jwt"}
+    if _can_view_global_metrics(session_data.user_id):
+        for name, counter in (("total_users", count_users), ("total_projects", count_projects),
+                              ("total_user_groups", count_user_groups), ("total_project_groups", count_project_groups)):
+            statistics[name] = handle_db_operation(counter, error_context=f"system info {name}", default_return=0)
 
     system_info = {
         "name": "Group-Based Multi-Project Authentication API",
         "version": "1.0.0",
         "architecture": "hierarchical-group-based",
         "status": "operational"
-    }
-
-    statistics = {
-        "total_users": total_users,
-        "total_projects": total_projects,
-        "total_user_groups": total_user_groups,
-        "total_project_groups": total_project_groups,
-        "authentication_type": "group-based-jwt"
     }
 
     features = [
@@ -136,14 +116,14 @@ async def system_health(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> HealthCheckResponse:
     """
-    Report per-component health (database, Redis, groups, email, Patreon, billing) and an overall status.
+    Report database and Redis readiness. Root also receives group, email, Patreon and billing diagnostics.
 
     **Auth:** requires a valid access session: `Authorization: Bearer <access JWT>` or the
     `access_token` cookie. Any user type may call it; it is not a public endpoint, so it
     cannot serve as a credential-less container/load-balancer probe (use `GET /system/ping`).
 
     **Responses:** a completed check returns 200 with `status` = `healthy` or `degraded`;
-    component problems never change the HTTP status. `status` becomes `degraded` when:
+    The status covers the components visible to the caller. Root receives a degraded status when:
     - the database or group-system query fails (that component reports `unhealthy`);
     - the Redis ping fails;
     - email delivery is enabled and the provider is not ready, the outbox is not
@@ -173,7 +153,7 @@ async def system_health(
     # Check database connectivity. default_return only applies when it is not None,
     # so the fallback is False: an outage must be reported, not raised as a 500.
     database_ok = handle_db_operation(
-        lambda: count_users() is not None,
+        lambda: check_database_health().get("status") == "healthy",
         error_context="database health check",
         default_return=False
     )
@@ -199,6 +179,9 @@ async def system_health(
     else:
         components["redis"] = {"status": "unhealthy", "message": "Redis connection failed"}
         status = "degraded"
+
+    if not _can_view_global_metrics(session_data.user_id):
+        return HealthCheckResponse(success=True, status=status, timestamp=timestamp, components=components)
 
     # Check group system
     def check_group_system():
@@ -322,15 +305,14 @@ async def get_cache_statistics(
     """
     Return Redis key counts per authentication-cache namespace and the configured cache TTLs.
 
-    **Auth:** any valid access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie); no user-type or permission check.
+    **Auth:** requires a root access token in the Bearer header or `access_token` cookie. Other callers receive 403.
 
     **Responses:** 200 with `cache_statistics` (key counts for sessions, access checks,
     permission checks, user types, role checks, API keys, and total keys) and a static
     `cache_configuration` TTL summary. No hit-rate metrics are collected; if Redis cannot
     be read, `cache_statistics` is `{}`.
     """
-    # Get cache statistics
+    require_root_authority(log_context.user_id)
     cache_stats = cache_manager.get_cache_stats()
 
     cache_config = {
@@ -348,7 +330,19 @@ async def get_cache_statistics(
     )
 
 
-@router.post("/cache/clear", response_model=ClearCacheResponse)
+def _require_root_for_cache_maintenance(user_id: str) -> None:
+    if not is_root_user(user_id):
+        raise AuthorizationError(
+            message="Root access required for global or account-wide maintenance",
+            error_code=ErrorCode.ACCESS_DENIED,
+        )
+
+
+@router.post(
+    "/cache/clear",
+    response_model=ClearCacheResponse,
+    responses={403: {"description": "Root access required."}},
+)
 @log_and_handle_errors(
     operation_name="clear_cache",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -359,10 +353,10 @@ async def clear_cache(
     log_context: LogContext = None
 ) -> ClearCacheResponse:
     """
-    Delete every authentication-cache and access-session key in Redis.
+    Clear the authentication cache and end all current access sessions.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie)
-    of a root or admin user; other users get 403.
+    of a current root user. Other callers with a valid session receive 403.
 
     **Effect:** removes all `session:*`, `access:*`, `role:*`, `permission:*`, `user_info:*`
     and `user_type:*` keys. Deleting `session:*` revokes every live access session,
@@ -371,15 +365,7 @@ async def clear_cache(
 
     **Responses:** 200 with a confirmation and warning; 500 if the Redis deletion fails.
     """
-    # Check if user has admin permissions
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin permission required to clear cache",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    _require_root_for_cache_maintenance(log_context.user_id)
 
     # Clear entire cache
     success = cache_manager.clear_all_cache()
@@ -401,7 +387,11 @@ async def clear_cache(
     )
 
 
-@router.post("/cache/invalidate/user/{user_hash}", response_model=InvalidateCacheResponse)
+@router.post(
+    "/cache/invalidate/user/{user_hash}",
+    response_model=InvalidateCacheResponse,
+    responses={403: {"description": "Root access required."}},
+)
 @log_and_handle_errors(
     operation_name="invalidate_user_cache",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -416,7 +406,7 @@ async def invalidate_user_cache(
     Drop one user's cached access, permission, user-type and user-info entries, plus their access sessions.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie)
-    of a root or admin user; other users get 403.
+    of a current root user. This also applies when targeting the caller's own account.
 
     **Effect:** the user's `session:*`/`session_full:*` records are deleted as well, so
     their current access tokens stop validating until they refresh or sign in again.
@@ -424,15 +414,7 @@ async def invalidate_user_cache(
     **Responses:** 200 with a confirmation; 404 if no user has that hash; 500 if the
     Redis operation fails.
     """
-    # Check admin permissions
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin permission required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    _require_root_for_cache_maintenance(log_context.user_id)
 
     # Get user ID from hash
     from src.Util.db import get_user_by_hash
@@ -461,17 +443,22 @@ async def invalidate_user_cache(
     )
 
 
-@router.post("/cache/invalidate/project/{project_id}", response_model=InvalidateCacheResponse)
+@router.post(
+    "/cache/invalidate/project/{project_id}",
+    response_model=InvalidateCacheResponse,
+    responses={403: {"description": "Root access or a current admin assignment to this project required."}},
+)
 @log_and_handle_errors(
     operation_name="invalidate_project_cache",
     activity_type=ActivityType.ADMIN_ACTION,
     log_success=True
 )
 async def invalidate_project_cache(
+        request: Request,
         project_id: Annotated[str, Path(
             description=(
-                "Project ID (`proj-...`) used to match cached `access:*`, `permission:*` and `role:*` keys. "
-                "Letters, digits, `-` and `_` only (so it cannot widen the key pattern); anything else is rejected with 400."
+                "Internal project ID (`proj-...`) whose cached authorization decisions should be cleared. "
+                "Use letters, digits, `-` and `_`."
             ),
             min_length=1,
             max_length=128,
@@ -481,26 +468,25 @@ async def invalidate_project_cache(
         log_context: LogContext = None
 ) -> InvalidateCacheResponse:
     """
-    Drop cached access, permission and role-check entries whose keys reference a project ID.
+    Clear cached authorization decisions for one project. Access sessions stay active.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie)
-    of a root or admin user; other users get 403.
+    of a root user or an admin currently assigned to the requested project. A project
+    admin clears access checks owned by that project. Root can also clear entries
+    matching the legacy access, permission and role key patterns.
 
-    **Responses:** 200 with a confirmation, even when no key matched (the project is not
-    looked up); 500 if the Redis operation fails.
+    **Responses:** 200 for an authorized cleanup, including when no keys match. Root can
+    clean up a removed project's keys. An admin receives 403 for any project outside
+    their current assignments. An invalid ID returns 400 and a Redis failure returns 500.
     """
-    # Check admin permissions
-    user_type = get_user_type(log_context.user_id)
-    is_root = is_root_user(log_context.user_id)
-    
-    if not is_root and user_type != 'admin':
+    scope = resolve_admin_scope(log_context.user_id)
+    if not scope.allows_project(project_id):
         raise AuthorizationError(
-            message="Admin permission required",
-            error_code=ErrorCode.ACCESS_DENIED
+            message="Administrative access to this project is required",
+            error_code=ErrorCode.ACCESS_DENIED,
         )
 
-    # Invalidate project cache
-    success = cache_manager.invalidate_project_cache(project_id)
+    success = cache_manager.invalidate_project_cache(project_id, include_legacy_patterns=scope.is_root)
 
     if not success:
         from src.Util.error_handler import InternalError
@@ -509,6 +495,7 @@ async def invalidate_project_cache(
             error_code=ErrorCode.INTERNAL_ERROR
         )
 
+    request.state.audit_affected_project_id = project_id
     return InvalidateCacheResponse(
         success=True,
         message=f"Cache invalidated for project: {project_id}",

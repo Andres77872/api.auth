@@ -108,6 +108,51 @@ END$$
 -- ===================================================================================
 -- GET AUDIT LOGS (With comprehensive filtering)
 -- ===================================================================================
+DROP PROCEDURE IF EXISTS sp_get_audit_logs_scoped$$
+CREATE PROCEDURE sp_get_audit_logs_scoped(
+    IN p_limit INT,
+    IN p_offset INT,
+    IN p_user_id VARCHAR(64),
+    IN p_project_id VARCHAR(64),
+    IN p_endpoint_path VARCHAR(512),
+    IN p_http_method VARCHAR(10),
+    IN p_status_code INT,
+    IN p_is_success BOOLEAN,
+    IN p_security_event BOOLEAN,
+    IN p_days INT,
+    IN p_allowed_projects JSON
+)
+BEGIN
+    SELECT 
+        a.id, a.request_id, a.http_method, a.endpoint_path, a.route_pattern,
+        a.user_id, a.user_type, a.session_id,
+        a.request_body, a.request_query, a.request_size_bytes,
+        a.response_status, a.response_body, a.response_size_bytes,
+        a.request_timestamp, a.response_timestamp, a.duration_ms,
+        a.client_ip, a.user_agent, a.referer,
+        a.is_success, a.error_code, a.error_message,
+        IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) AS project_id, a.target_resource_type, a.target_resource_id,
+        a.metadata, a.tags, a.security_event,
+        u.username, u.user_hash,
+        p.project_name, p.project_hash
+    FROM api_audit_log a
+    LEFT JOIN v_users u ON a.user_id = u.id
+    LEFT JOIN projects p ON IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) = p.id
+    WHERE (p_allowed_projects IS NULL OR a.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
+      AND (p_user_id IS NULL OR a.user_id = p_user_id)
+      AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) = p_project_id)
+      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
+      AND (p_http_method IS NULL OR a.http_method = p_http_method)
+      AND (p_status_code IS NULL OR a.response_status = p_status_code)
+      AND (p_is_success IS NULL OR a.is_success = p_is_success)
+      AND (p_security_event IS NULL OR a.security_event = p_security_event)
+    ORDER BY a.request_timestamp DESC, a.id
+    LIMIT p_limit OFFSET p_offset;
+END$$
+
 DROP PROCEDURE IF EXISTS sp_get_audit_logs$$
 CREATE PROCEDURE sp_get_audit_logs(
     IN p_limit INT,
@@ -122,36 +167,40 @@ CREATE PROCEDURE sp_get_audit_logs(
     IN p_days INT
 )
 BEGIN
-    SELECT 
-        a.id, a.request_id, a.http_method, a.endpoint_path, a.route_pattern,
-        a.user_id, a.user_type, a.session_id,
-        a.request_body, a.request_query, a.request_size_bytes,
-        a.response_status, a.response_body, a.response_size_bytes,
-        a.request_timestamp, a.response_timestamp, a.duration_ms,
-        a.client_ip, a.user_agent, a.referer,
-        a.is_success, a.error_code, a.error_message,
-        a.project_id, a.target_resource_type, a.target_resource_id,
-        a.metadata, a.tags, a.security_event,
-        u.username, u.user_hash,
-        p.project_name, p.project_hash
-    FROM api_audit_log a
-    LEFT JOIN v_users u ON a.user_id = u.id
-    LEFT JOIN projects p ON a.project_id = p.id
-    WHERE a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
-      AND (p_user_id IS NULL OR a.user_id = p_user_id)
-      AND (p_project_id IS NULL OR a.project_id = p_project_id)
-      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
-      AND (p_http_method IS NULL OR a.http_method = p_http_method)
-      AND (p_status_code IS NULL OR a.response_status = p_status_code)
-      AND (p_is_success IS NULL OR a.is_success = p_is_success)
-      AND (p_security_event IS NULL OR a.security_event = p_security_event)
-    ORDER BY a.request_timestamp DESC
-    LIMIT p_limit OFFSET p_offset;
+    CALL sp_get_audit_logs_scoped(p_limit, p_offset, p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, NULL);
 END$$
 
 -- ===================================================================================
 -- COUNT AUDIT LOGS
 -- ===================================================================================
+DROP PROCEDURE IF EXISTS sp_count_audit_logs_scoped$$
+CREATE PROCEDURE sp_count_audit_logs_scoped(
+    IN p_user_id VARCHAR(64),
+    IN p_project_id VARCHAR(64),
+    IN p_endpoint_path VARCHAR(512),
+    IN p_http_method VARCHAR(10),
+    IN p_status_code INT,
+    IN p_is_success BOOLEAN,
+    IN p_security_event BOOLEAN,
+    IN p_days INT,
+    IN p_allowed_projects JSON
+)
+BEGIN
+    SELECT COUNT(*) as total_count
+    FROM api_audit_log a
+    WHERE (p_allowed_projects IS NULL OR a.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
+      AND (p_user_id IS NULL OR a.user_id = p_user_id)
+      AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) = p_project_id)
+      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
+      AND (p_http_method IS NULL OR a.http_method = p_http_method)
+      AND (p_status_code IS NULL OR a.response_status = p_status_code)
+      AND (p_is_success IS NULL OR a.is_success = p_is_success)
+      AND (p_security_event IS NULL OR a.security_event = p_security_event);
+END$$
+
 DROP PROCEDURE IF EXISTS sp_count_audit_logs$$
 CREATE PROCEDURE sp_count_audit_logs(
     IN p_user_id VARCHAR(64),
@@ -164,23 +213,16 @@ CREATE PROCEDURE sp_count_audit_logs(
     IN p_days INT
 )
 BEGIN
-    SELECT COUNT(*) as total_count
-    FROM api_audit_log a
-    WHERE a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
-      AND (p_user_id IS NULL OR a.user_id = p_user_id)
-      AND (p_project_id IS NULL OR a.project_id = p_project_id)
-      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
-      AND (p_http_method IS NULL OR a.http_method = p_http_method)
-      AND (p_status_code IS NULL OR a.response_status = p_status_code)
-      AND (p_is_success IS NULL OR a.is_success = p_is_success)
-      AND (p_security_event IS NULL OR a.security_event = p_security_event);
+    CALL sp_count_audit_logs_scoped(p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, NULL);
 END$$
 
 -- ===================================================================================
 -- GET AUDIT STATISTICS
 -- ===================================================================================
-DROP PROCEDURE IF EXISTS sp_get_audit_statistics$$
-CREATE PROCEDURE sp_get_audit_statistics(IN p_days INT)
+DROP PROCEDURE IF EXISTS sp_get_audit_statistics_scoped$$
+CREATE PROCEDURE sp_get_audit_statistics_scoped(IN p_days INT,
+    IN p_allowed_projects JSON
+)
 BEGIN
     -- Request statistics
     SELECT 
@@ -192,7 +234,10 @@ BEGIN
         AVG(request_size_bytes) as avg_request_size,
         AVG(response_size_bytes) as avg_response_size
     FROM api_audit_log
-    WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY);
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY);
     
     -- Requests by method
     SELECT 
@@ -200,7 +245,10 @@ BEGIN
         COUNT(*) as request_count,
         AVG(duration_ms) as avg_duration_ms
     FROM api_audit_log
-    WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
     GROUP BY http_method
     ORDER BY request_count DESC;
     
@@ -212,7 +260,10 @@ BEGIN
         SUM(CASE WHEN is_success = TRUE THEN 1 ELSE 0 END) as success_count,
         SUM(CASE WHEN is_success = FALSE THEN 1 ELSE 0 END) as failure_count
     FROM api_audit_log
-    WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
     GROUP BY endpoint_path
     ORDER BY request_count DESC
     LIMIT 20;
@@ -222,19 +273,29 @@ BEGIN
         response_status,
         COUNT(*) as count
     FROM api_audit_log
-    WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 7) DAY)
     GROUP BY response_status
     ORDER BY count DESC;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_get_audit_statistics$$
+CREATE PROCEDURE sp_get_audit_statistics(IN p_days INT)
+BEGIN
+    CALL sp_get_audit_statistics_scoped(p_days, NULL);
 END$$
 
 -- ===================================================================================
 -- GET SECURITY EVENTS
 -- ===================================================================================
-DROP PROCEDURE IF EXISTS sp_get_security_events$$
-CREATE PROCEDURE sp_get_security_events(
+DROP PROCEDURE IF EXISTS sp_get_security_events_scoped$$
+CREATE PROCEDURE sp_get_security_events_scoped(
     IN p_limit INT,
     IN p_offset INT,
-    IN p_days INT
+    IN p_days INT,
+    IN p_allowed_projects JSON
 )
 BEGIN
     SELECT 
@@ -246,10 +307,23 @@ BEGIN
         u.username, u.user_hash
     FROM api_audit_log a
     LEFT JOIN v_users u ON a.user_id = u.id
-    WHERE a.security_event = TRUE
+    WHERE (p_allowed_projects IS NULL OR a.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND a.security_event = TRUE
       AND a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
-    ORDER BY a.request_timestamp DESC
+    ORDER BY a.request_timestamp DESC, a.id
     LIMIT p_limit OFFSET p_offset;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_get_security_events$$
+CREATE PROCEDURE sp_get_security_events(
+    IN p_limit INT,
+    IN p_offset INT,
+    IN p_days INT
+)
+BEGIN
+    CALL sp_get_security_events_scoped(p_limit, p_offset, p_days, NULL);
 END$$
 
 -- ===================================================================================
@@ -279,10 +353,11 @@ END$$
 -- ===================================================================================
 -- GET USER ACTIVITY SUMMARY
 -- ===================================================================================
-DROP PROCEDURE IF EXISTS sp_get_user_api_activity_summary$$
-CREATE PROCEDURE sp_get_user_api_activity_summary(
+DROP PROCEDURE IF EXISTS sp_get_user_api_activity_summary_scoped$$
+CREATE PROCEDURE sp_get_user_api_activity_summary_scoped(
     IN p_user_id VARCHAR(64),
-    IN p_days INT
+    IN p_days INT,
+    IN p_allowed_projects JSON
 )
 BEGIN
     SELECT 
@@ -294,7 +369,10 @@ BEGIN
         MAX(request_timestamp) as last_request,
         AVG(duration_ms) as avg_duration_ms
     FROM api_audit_log
-    WHERE user_id = p_user_id
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND user_id = p_user_id
       AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY);
     
     -- Recent activity by endpoint
@@ -304,11 +382,23 @@ BEGIN
         COUNT(*) as request_count,
         MAX(request_timestamp) as last_access
     FROM api_audit_log
-    WHERE user_id = p_user_id
+    WHERE (p_allowed_projects IS NULL OR affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND user_id = p_user_id
       AND request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
     GROUP BY endpoint_path, http_method
     ORDER BY last_access DESC
     LIMIT 20;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_get_user_api_activity_summary$$
+CREATE PROCEDURE sp_get_user_api_activity_summary(
+    IN p_user_id VARCHAR(64),
+    IN p_days INT
+)
+BEGIN
+    CALL sp_get_user_api_activity_summary_scoped(p_user_id, p_days, NULL);
 END$$
 
 DELIMITER ;

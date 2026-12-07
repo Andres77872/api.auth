@@ -44,7 +44,7 @@ USER -> USER_GROUP -> PROJECT_GROUP -> PROJECTS
 
 ### 👥 Groups, Roles, Permissions, and Projects
 - User groups, project groups, and groups-of-groups access control.
-- Global role definitions, role assignment, permission-group catalogs, and direct permission-group assignment.
+- Global role definitions, permission catalogs, and direct permission-group assignment. Only root can change an account’s global role, active status, or soft-delete it.
 - Project CRUD, member/group/activity/statistics reads, and project archive enforcement in downstream auth checks.
 - Project owner/archive API toggle routes exist but currently return 501.
 
@@ -79,7 +79,7 @@ USER -> USER_GROUP -> PROJECT_GROUP -> PROJECTS
 
 ### 🛡️ Security and Operations
 - UUID-style public identifiers such as `usr-{UUID4}` and `proj-{UUID4}`.
-- Audit trail, security-event views, CSV/JSON export, activity feed, and API audit middleware.
+- Audit feeds, statistics, and CSV/JSON exports use current admin assignments and verified project ownership. Root can read global and historical records.
 - Redis-backed session, refresh-family, validation-cache, rate-limit, and worker-heartbeat state.
 - Dedicated S2S bearer boundaries for internal billing and Patreon APIs.
 
@@ -456,7 +456,7 @@ Do not place real Google, Patreon, Stripe, Resend, OAuth init, S2S bearer, encry
 | Access denied | Check user group membership, project group access, and project archive state |
 | Permission denied | Verify the active guard first. Session/route enforcement is role-derived; user-group/direct assignments are visible through inspection APIs but are not part of the auth-time permission set. |
 | Database errors | Verify MySQL connection, schema, stored procedures, and triggers |
-| Cache/session issues | Check Redis connectivity first. `POST /system/cache/clear` (root/admin) deletes every cached access session, so every user, including the caller, must refresh or sign in again; prefer `/system/cache/invalidate/user/{user_hash}` for one user |
+| Cache/session issues | Check Redis connectivity first. Root can use `POST /system/cache/invalidate/user/{user_hash}` for one account or `POST /system/cache/clear` to end all current access sessions. Project admins can clear the authorization cache of their assigned projects. [Cache maintenance](docs/USAGE/admin-usage-cases.md#clear-the-whole-cache) |
 | Provider feature returns neutral/disabled response | Confirm the feature flag, provider credentials, S2S bearer, encryption/HMAC secrets, and per-group readiness |
 | OAuth provider button missing or failing | Call `GET /admin/oauth/projects/{project_hash}/readiness`; it names the failing layer (global flag, catalog, connection, credentials, binding, project, allow-lists, default group) |
 | `400` with `VAL_3001` | Read `error.details.validation_errors`; the request did not match the operation's documented parameters or body |
@@ -467,7 +467,7 @@ Detailed system diagnostics require a valid access session; `/ping` and
 `/system/ping` remain public and touch no database, Redis, or provider, so use
 them for container and load-balancer probes. `GET /system/health` answers `200`
 even when a component is degraded: read its `status` field (`healthy` or
-`degraded`) and per-component entries such as `email_worker`.
+`degraded`). Database and Redis readiness are visible with a valid session. Root also sees diagnostics such as `email_worker`.
 
 ```bash
 curl http://localhost:8000/system/health \

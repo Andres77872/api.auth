@@ -690,6 +690,8 @@ class APIAuditLogger:
         request_body: Optional[Any] = None,
         request_size_bytes: Optional[int] = None,
         request_metadata: Optional[Dict] = None,
+        affected_project_id: Optional[str] = None,
+        api_key_actor: Optional[Dict] = None,
     ) -> bool:
         """
         Update audit log with response details (called in background).
@@ -720,6 +722,17 @@ class APIAuditLogger:
                         "metadata = JSON_MERGE_PATCH(COALESCE(metadata, JSON_OBJECT()), %s) WHERE id = %s",
                         (json.dumps(filtered_request) if filtered_request is not None else None,
                          request_size_bytes, json.dumps(filtered_metadata), audit_id),
+                    )
+                if api_key_actor is not None:
+                    cursor.execute(
+                        "UPDATE api_audit_log SET user_id=%s, user_type=%s, session_id=%s, project_id=%s WHERE id=%s",
+                        (api_key_actor.get("user_id"), api_key_actor.get("user_type"), api_key_actor.get("key_id"),
+                         api_key_actor.get("project_id"), audit_id),
+                    )
+                if affected_project_id is not None:
+                    cursor.execute(
+                        "UPDATE api_audit_log SET affected_project_id = %s WHERE id = %s",
+                        (affected_project_id, audit_id),
                     )
                 cursor.callproc('sp_update_api_response', (
                     audit_id,

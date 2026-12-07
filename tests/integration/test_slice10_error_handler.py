@@ -101,7 +101,7 @@ async def test_403_forbidden_standardized_shape(client, fake_redis, patched_db_c
         patch("src.Util.decorators.get_user_by_hash", return_value=user),
         patch("src.routes.users.get_user_by_hash", return_value=user),
         patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.routes.users.get_user_type", return_value="consumer"),
+        patch("src.Util.db.get_user_type", return_value="consumer"),
     ):
         response = await client.get(
             "/users/list",

@@ -19,7 +19,7 @@ someone else returns `404` `NF_4010`.
 ## Admin endpoints
 
 Prefix `/api-keys`, dependency `verify_admin_access`. Root may act on any key. An admin must
-administer the key's project (`403` `AUTHZ_2001` otherwise).
+administer the key's project. Only root can create, inspect, update or revoke a root-owned key.
 
 | Path | Method | Recent auth | Input | Purpose |
 | --- | --- | --- | --- | --- |
@@ -65,6 +65,15 @@ seconds. The entry holds the key's `secret_hash`, never the secret, and a cache 
 after the presented secret matches it; a wrong secret, or an entry without a hash, goes through
 the full database check. Full walkthrough:
 [Authentication usage cases](../authentication-usage-cases.md#validate-an-api-key).
+
+### Updating an existing installation
+
+Apply `scripts/schema_sync.py --apply --verify` with the deployment's database configuration
+before starting the updated workers. The database records root authorization at issuance.
+Previously self-issued root keys continue to work. A root user must replace older keys issued
+on behalf of another root account because older records lack proof of the issuer's authority.
+New keys issued for a non-root account retain their original privilege boundary if the owner
+is later promoted to root.
 
 ## Request fields
 

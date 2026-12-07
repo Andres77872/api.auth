@@ -71,12 +71,12 @@ Returns `200` whether or not the group was assigned.
 
 ### Assign a group to a user
 
-`POST /permissions/users/{user_hash}/permission-groups` — admin, form fields
+`POST /permissions/users/{user_hash}/permission-groups` — root, form fields
 `permission_group_hash` and optional `notes`:
 
 ```bash
 curl -X POST "http://localhost:8000/permissions/users/$USER_HASH/permission-groups" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   --data-urlencode "permission_group_hash=$PG_HASH" \
   --data-urlencode "notes=Temporary Q3 reporting access"
 ```
@@ -91,14 +91,15 @@ curl "http://localhost:8000/permissions/users/$USER_HASH/permission-groups" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Returns `direct_permission_groups` (with `notes`) and `count`. Groups the user gets through their
+Root can read any active account. A project admin can read their own account and non-root users
+in their assigned projects. Returns `direct_permission_groups` (with `notes`) and `count`. Groups the user gets through their
 role or user groups are not included.
 
 ### Remove a direct assignment
 
 ```bash
 curl -X DELETE "http://localhost:8000/permissions/users/$USER_HASH/permission-groups/$PG_HASH" \
-  -H "Authorization: Bearer $TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 Returns `200` whether or not the group was directly assigned. Role and user-group paths are not
@@ -165,7 +166,8 @@ curl "http://localhost:8000/permissions/permissions/groups/$PG_HASH/users" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Admin. Returns `users_with_direct_assignment` (including `email`, `user_type`, and `notes`). Users
+Root sees all active assignments. Project admins receive only accounts in their administrative scope.
+Returns `users_with_direct_assignment` (including `email`, `user_type`, and `notes`). Users
 who get the group through a role or user group are not listed. No endpoint lists the roles that link
 a group; walk `GET /roles` and `GET /roles/{role_hash}/permission-groups` instead.
 

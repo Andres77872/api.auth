@@ -55,10 +55,10 @@ rejected (`401`). Every response carries `success: true`; writes add a `message`
 | Path | Method | Guard | Request | Success |
 | --- | --- | --- | --- | --- |
 | `/roles/users/me/role` | GET | Token | — | `200`, `user`, `role` |
-| `/roles/users/{user_hash}/role` | PUT | Admin, root if reserved, not own role | Form: `role_hash` | `200`, `user`, `role` |
-| `/roles/users/{user_hash}/role` | GET | Token | — | `200`, `user`, `role` |
-| `/roles/users/{user_hash}/role` | DELETE | Admin, root if reserved, not own role | — | `200`, `user`, `previous_role` |
-| `/admin/projects/{project_hash}/bulk-assign-roles` | POST | Session permissions include `admin`; root if reserved; caller not in list | Form: `user_hashes`, `role_names` | `200`, `summary`, `results`, `errors` |
+| `/roles/users/{user_hash}/role` | PUT | Root | Form: `role_hash` | `200`, `user`, `role` |
+| `/roles/users/{user_hash}/role` | GET | Owner, root, or admin with the target in an assigned project | — | `200`, `user`, `role` |
+| `/roles/users/{user_hash}/role` | DELETE | Root | — | `200`, `user`, `previous_role` |
+| `/admin/projects/{project_hash}/bulk-assign-roles` | POST | Root | Form: `user_hashes`, `role_names` | `200`, `summary`, `results`, `errors` |
 
 ### Project role catalog
 
@@ -147,9 +147,6 @@ Only a `root` caller (checked live) may:
 | `PUT`, `DELETE /roles/permission-groups/{group_hash}` | The group contains a reserved permission |
 | `POST`, `DELETE /roles/{role_hash}/permission-groups/{group_hash}` | The group contains a reserved permission |
 | `PUT`, `DELETE /roles/{role_hash}` | A group linked to the role contains a reserved permission |
-| `PUT /roles/users/{user_hash}/role` | The new role **or** the user's current role grants a reserved permission |
-| `DELETE /roles/users/{user_hash}/role` | The user's current role grants a reserved permission |
-| `POST /admin/projects/{project_hash}/bulk-assign-roles` | Any listed role grants a reserved permission, **or** a listed user's current role does |
 | `POST`, `DELETE /permissions/admin/user-groups/{group_hash}/permission-groups` (and `.../bulk`) | The permission group contains a reserved permission |
 | `POST`, `DELETE /permissions/users/{user_hash}/permission-groups` | The permission group contains a reserved permission |
 
@@ -157,8 +154,7 @@ The checks look only at **active** groups and permissions, which are exactly the
 grant from: a soft-deleted group or permission grants nothing, so the checks cannot miss it. See
 [Permission resolution](../permissions/resolution.md#soft-delete-effects).
 
-Non-root callers also cannot change their own role (`PUT` or `DELETE /roles/users/{user_hash}/role`
-on themselves, or listing themselves in a bulk assignment).
+Assigning, replacing or removing an account’s global role always requires root, including bulk assignments.
 
 ## Response objects
 
@@ -255,7 +251,7 @@ Envelope and catalog: [error reference](../errors.md). `error.details` is return
 | `400` | `VAL_3010` | Bulk: more than 100 `user_hashes` |
 | `401` | `AUTH_1003` | Missing, malformed, expired, or revoked access token; inactive caller; API key sent instead |
 | `403` | `AUTHZ_2002` | Not admin (message "Admin permission required"); non-root change involving a reserved name ("Only root users may ...") |
-| `403` | `AUTHZ_2009` | Deleting a system role ("Cannot delete system roles"); non-root caller changing its own role ("You cannot change your own role") |
+| `403` | `AUTHZ_2009` | Deleting a system role ("Cannot delete system roles") |
 | `403` | `AUTH_1005` | Target user of `/roles/users/{user_hash}/role` is inactive |
 | `404` | `NF_4007` | Role not found or soft-deleted; bulk: unknown or inactive role name |
 | `404` | `NF_4011` | Permission group not found or soft-deleted |

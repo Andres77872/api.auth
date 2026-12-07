@@ -263,6 +263,9 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
                     target_resource_id=resource_id,
                     tags=tags,
                     security_event=is_security,
+                    affected_project_id=getattr(request.state, "audit_affected_project_id", None)
+                    if 200 <= status_code < 300 else None,
+                    api_key_actor=getattr(request.state, "audit_api_key_actor", None),
                     **self._request_capture(body_state, captures_body, body_excluded),
                 )
             
@@ -329,6 +332,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
                     target_resource_id=resource_id,
                     tags=tags,
                     security_event=is_security,
+                    api_key_actor=getattr(request.state, "audit_api_key_actor", None),
                     **self._request_capture(body_state, captures_body, body_excluded),
                 )
             except Exception as log_error:

@@ -91,7 +91,7 @@ curl "http://localhost:8000/projects/$PROJECT_HASH/groups" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Both need admin scope over the project. The member list includes every active root user.
+Both need admin scope over the project. Root callers also see active root accounts in the member list.
 
 ## Read the activity feed
 
@@ -112,7 +112,7 @@ curl "http://localhost:8000/projects/$PROJECT_HASH/stats" \
 
 Returns the project summary, the same `statistics` object as the details route (`total_users`,
 `active_sessions`, `total_groups`, `total_project_groups`, `group_distribution`) and
-`generated_at`. `active_sessions` is always `null`. For a count that includes root users, use
+`generated_at`. `active_sessions` is always `null`. Root callers can get a count that includes root accounts using
 `pagination.total` from the members route.
 
 ## Give users access to a project

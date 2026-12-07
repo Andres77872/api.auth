@@ -79,15 +79,16 @@ END//
 -- =================== SP: GET ACTIVITY LOGS ===================
 -- Retrieve audit logs with filtering and pagination
 -- Joins with users, projects, groups, and catalog for enriched data
-DROP PROCEDURE IF EXISTS sp_get_activity_logs//
-CREATE PROCEDURE sp_get_activity_logs(
+DROP PROCEDURE IF EXISTS sp_get_activity_logs_scoped//
+CREATE PROCEDURE sp_get_activity_logs_scoped(
     IN p_limit INT,
     IN p_offset INT,
     IN p_user_id VARCHAR(64),
     IN p_project_id VARCHAR(64),
     IN p_activity_code VARCHAR(50),
     IN p_days INT,
-    IN p_search VARCHAR(255)
+    IN p_search VARCHAR(255),
+    IN p_allowed_projects JSON
 )
 BEGIN
     DECLARE v_date_filter DATETIME;
@@ -101,7 +102,7 @@ BEGIN
         al.user_id,
         al.activity_type,
         al.details,
-        al.project_id,
+        IF(p_allowed_projects IS NULL, al.project_id, al.affected_project_id) AS project_id,
         al.user_group_id,
         al.target_user_id,
         al.ip_address,
@@ -121,32 +122,49 @@ BEGIN
         ac.activity_description
     FROM activity_logs al
     LEFT JOIN v_users u ON al.user_id = u.id
-    LEFT JOIN projects p ON al.project_id = p.id
+    LEFT JOIN projects p ON IF(p_allowed_projects IS NULL, al.project_id, al.affected_project_id) = p.id
     LEFT JOIN v_users tu ON al.target_user_id = tu.id
     LEFT JOIN user_groups ug ON al.user_group_id = ug.id
     LEFT JOIN activity_catalog ac ON al.activity_catalog_id = ac.id
-    WHERE 
-        (p_user_id IS NULL OR al.user_id = p_user_id)
-        AND (p_project_id IS NULL OR al.project_id = p_project_id)
+    WHERE (p_allowed_projects IS NULL OR al.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND (p_user_id IS NULL OR al.user_id = p_user_id)
+        AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, al.project_id, al.affected_project_id) = p_project_id)
         AND (p_activity_code IS NULL OR al.activity_type = p_activity_code)
         AND al.created_at >= v_date_filter
         AND (p_search IS NULL
              OR al.activity_type LIKE CONCAT('%', p_search, '%')
              OR al.details LIKE CONCAT('%', p_search, '%')
              OR u.username LIKE CONCAT('%', p_search, '%'))
-    ORDER BY al.created_at DESC
+    ORDER BY al.created_at DESC, al.id
     LIMIT p_limit OFFSET p_offset;
 END//
 
--- =================== SP: COUNT ACTIVITY LOGS ===================
--- Count matching audit logs with filtering
-DROP PROCEDURE IF EXISTS sp_count_activity_logs//
-CREATE PROCEDURE sp_count_activity_logs(
+DROP PROCEDURE IF EXISTS sp_get_activity_logs//
+CREATE PROCEDURE sp_get_activity_logs(
+    IN p_limit INT,
+    IN p_offset INT,
     IN p_user_id VARCHAR(64),
     IN p_project_id VARCHAR(64),
     IN p_activity_code VARCHAR(50),
     IN p_days INT,
     IN p_search VARCHAR(255)
+)
+BEGIN
+    CALL sp_get_activity_logs_scoped(p_limit, p_offset, p_user_id, p_project_id, p_activity_code, p_days, p_search, NULL);
+END//
+
+-- =================== SP: COUNT ACTIVITY LOGS ===================
+-- Count matching audit logs with filtering
+DROP PROCEDURE IF EXISTS sp_count_activity_logs_scoped//
+CREATE PROCEDURE sp_count_activity_logs_scoped(
+    IN p_user_id VARCHAR(64),
+    IN p_project_id VARCHAR(64),
+    IN p_activity_code VARCHAR(50),
+    IN p_days INT,
+    IN p_search VARCHAR(255),
+    IN p_allowed_projects JSON
 )
 BEGIN
     DECLARE v_date_filter DATETIME;
@@ -158,15 +176,29 @@ BEGIN
     SELECT COUNT(*) as total_count
     FROM activity_logs al
     LEFT JOIN v_users u ON al.user_id = u.id
-    WHERE 
-        (p_user_id IS NULL OR al.user_id = p_user_id)
-        AND (p_project_id IS NULL OR al.project_id = p_project_id)
+    WHERE (p_allowed_projects IS NULL OR al.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND (p_user_id IS NULL OR al.user_id = p_user_id)
+        AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, al.project_id, al.affected_project_id) = p_project_id)
         AND (p_activity_code IS NULL OR al.activity_type = p_activity_code)
         AND al.created_at >= v_date_filter
         AND (p_search IS NULL
              OR al.activity_type LIKE CONCAT('%', p_search, '%')
              OR al.details LIKE CONCAT('%', p_search, '%')
              OR u.username LIKE CONCAT('%', p_search, '%'));
+END//
+
+DROP PROCEDURE IF EXISTS sp_count_activity_logs//
+CREATE PROCEDURE sp_count_activity_logs(
+    IN p_user_id VARCHAR(64),
+    IN p_project_id VARCHAR(64),
+    IN p_activity_code VARCHAR(50),
+    IN p_days INT,
+    IN p_search VARCHAR(255)
+)
+BEGIN
+    CALL sp_count_activity_logs_scoped(p_user_id, p_project_id, p_activity_code, p_days, p_search, NULL);
 END//
 
 -- =================== SP: GET ACTIVITY CATALOG ===================
@@ -302,10 +334,11 @@ END//
 
 -- =================== SP: GET RECENT SECURITY EVENTS ===================
 -- Get recent security-critical events for monitoring
-DROP PROCEDURE IF EXISTS sp_get_recent_security_events//
-CREATE PROCEDURE sp_get_recent_security_events(
+DROP PROCEDURE IF EXISTS sp_get_recent_security_events_scoped//
+CREATE PROCEDURE sp_get_recent_security_events_scoped(
     IN p_hours INT,
-    IN p_limit INT
+    IN p_limit INT,
+    IN p_allowed_projects JSON
 )
 BEGIN
     DECLARE v_date_filter DATETIME;
@@ -328,11 +361,22 @@ BEGIN
     FROM activity_logs al
     LEFT JOIN v_users u ON al.user_id = u.id
     LEFT JOIN activity_catalog ac ON al.activity_catalog_id = ac.id
-    WHERE 
-        al.severity_level IN ('warning', 'critical')
+    WHERE (p_allowed_projects IS NULL OR al.affected_project_id IN (
+        SELECT allowed.id FROM JSON_TABLE(IFNULL(p_allowed_projects, JSON_ARRAY()), '$[*]'
+            COLUMNS(id VARCHAR(64) PATH '$')) AS allowed))
+      AND al.severity_level IN ('warning', 'critical')
         AND al.created_at >= v_date_filter
-    ORDER BY al.created_at DESC
+    ORDER BY al.created_at DESC, al.id
     LIMIT p_limit;
+END//
+
+DROP PROCEDURE IF EXISTS sp_get_recent_security_events//
+CREATE PROCEDURE sp_get_recent_security_events(
+    IN p_hours INT,
+    IN p_limit INT
+)
+BEGIN
+    CALL sp_get_recent_security_events_scoped(p_hours, p_limit, NULL);
 END//
 
 -- =================== SP: GET USER ACTIVITY SUMMARY ===================

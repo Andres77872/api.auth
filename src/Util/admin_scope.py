@@ -13,6 +13,7 @@ cached session, so a demotion or an unassignment takes effect on the next reques
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
@@ -139,6 +140,32 @@ def resolve_admin_scope(user_id: Any) -> AdminScope:
     return AdminScope(user_id=user_id, user_type=user_type, project_ids=project_ids)
 
 
+def require_root_authority(user_id: str) -> AdminScope:
+    """Authorize an account-wide operation using the current database identity."""
+    from src.Util import db
+
+    if not user_id or db.get_user_type(str(user_id)) != ROOT_USER_TYPE:
+        raise AuthorizationError(
+            message="Root user access required",
+            error_code=ErrorCode.INSUFFICIENT_PERMISSIONS,
+        )
+    return AdminScope(str(user_id), ROOT_USER_TYPE)
+
+
+def audit_project_ids(user_id: str) -> Optional[frozenset[str]]:
+    """None grants global visibility. An empty set grants no project records."""
+    scope = require_admin_scope(resolve_admin_scope(user_id))
+    return None if scope.is_root else scope.project_ids
+
+
+def call_audit_reader(cursor, procedure: str, args: list, allowed_projects: Optional[frozenset[str]]) -> None:
+    """Select the scoped SQL procedure even when the caller has zero assignments."""
+    if allowed_projects is None:
+        cursor.callproc(procedure, args)
+    else:
+        cursor.callproc(procedure + "_scoped", [*args, json.dumps(sorted(allowed_projects))])
+
+
 def require_admin_scope(scope: AdminScope) -> AdminScope:
     """Reject callers that are neither root nor admin users."""
 
@@ -207,6 +234,9 @@ __all__ = [
     "role_grants_reserved_permission",
     "resolve_admin_scope",
     "require_admin_scope",
+    "require_root_authority",
+    "audit_project_ids",
+    "call_audit_reader",
     "require_project_in_scope",
     "require_user_in_scope",
     "user_in_scope",

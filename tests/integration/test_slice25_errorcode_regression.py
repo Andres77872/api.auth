@@ -43,7 +43,7 @@ def _make_user_group(group_id="ug-1", group_hash="grp-reg-001", group_name="Regr
 async def test_grant_ug_pg_missing_project_group_returns_404_not_500(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
     patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
+    patched_db_error_logger, root_group_contract,
 ):
     """
     Regression: POST /admin/user-groups/{hash}/project-groups with missing project group
@@ -81,7 +81,7 @@ async def test_grant_ug_pg_missing_project_group_returns_404_not_500(
 async def test_revoke_ug_pg_missing_project_group_returns_404_not_500(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
     patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
+    patched_db_error_logger, root_group_contract,
 ):
     """
     Regression: DELETE /admin/user-groups/{hash}/project-groups/{pg_hash} with missing

@@ -25,10 +25,10 @@ the [roles suite](../roles/README.md).
 | Family | Paths | Guard |
 | --- | --- | --- |
 | User-group assignments | `/permissions/admin/user-groups/{group_hash}/permission-groups[...]` (4 routes) | Admin |
-| Direct user assignments | `/permissions/users/{user_hash}/permission-groups[...]` (3 routes) | Admin |
+| Direct user assignments | `/permissions/users/{user_hash}/permission-groups[...]` (3 routes) | Root writes, scoped admin reads |
 | Self-inspection | `/permissions/users/me/...` (4 routes) | Any access token |
 | Project catalog | `/permissions/projects/{project_hash}/permission-group-catalog[...]` (3 routes), `/permissions/permissions/groups/{pg_hash}/project-catalog` | Admin to write, any access token to read |
-| Usage queries | `/permissions/permissions/groups/{pg_hash}/user-groups`, `.../users` | Admin |
+| Usage queries | `/permissions/permissions/groups/{pg_hash}/user-groups`, `.../users` | Admin for groups, scoped admin for users |
 
 "Admin" means: user type `root` or `admin`, or a consumer holding `manage_roles` from any of the three
 sources. The full endpoint list is in [Permissions reference](reference.md).
@@ -42,8 +42,9 @@ sources. The full endpoint list is in [Permissions reference](reference.md).
 - **Doubled prefix.** The `/permissions/permissions/groups/...` paths are real: the router prefix
   `/permissions` is joined to route paths that also start with `/permissions`.
 - **Envelope.** Responses from this router carry no `success` field (unlike `/roles`).
-- **Not scoped.** An `admin` user can assign to any user group or user, not only those in their
-  projects.
+- **Account scope.** Root manages direct user assignments. Project admins can inspect their own
+  account and non-root users reachable through their current assigned projects. The reverse user
+  lookup and its count apply the same rule. Other users can inspect their own assignments under `/me`.
 - **Reserved names are root-only.** As on `/roles`, only root may assign or remove a permission group
   that contains a [reserved name](../roles/reference.md#reserved-permission-names) such as
   `manage_roles`; other callers, `admin` users included, get `403` `AUTHZ_2002`.

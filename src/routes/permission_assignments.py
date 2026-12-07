@@ -17,6 +17,7 @@ Permission Assignment API Endpoints (router prefix ``/permissions``)
 - Reserved permission names (``admin_scope.RESERVED_PERMISSION_NAMES``) are root-only
   here as on ``/roles``: this router's guard trusts ``manage_roles`` from a group
   assignment, so only root may assign or remove a permission group containing one.
+- Direct account changes require root. Administrative account reads use live project assignments.
 - Project catalogs are METADATA ONLY (not used for authorization).
 - The ``/permissions/groups/...`` routes are declared under the ``/permissions``
   prefix, so they are served at ``/permissions/permissions/groups/...``.
@@ -55,7 +56,10 @@ from src.Util.db import (
     get_user_permission_sources
 )
 from src.Util.db import db_global_roles as global_roles
-from src.Util.admin_scope import RESERVED_PERMISSION_NAMES, group_grants_reserved_permission
+from src.Util.admin_scope import (
+    RESERVED_PERMISSION_NAMES, group_grants_reserved_permission, require_admin_scope,
+    require_root_authority, require_user_in_scope, resolve_admin_scope,
+)
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError,
     NotFoundError, ConflictError, InternalError, ErrorCode
@@ -83,6 +87,8 @@ _R403_ADMIN_RESERVED = {
                        "involves a permission group containing a reserved permission name."
     }
 }
+_R403_ROOT = {403: {"description": "Current root authority required."}}
+_R403_USER_SCOPE = {403: {"description": "Current administrative authority over the target required."}}
 _R404_USER_GROUP = {404: {"description": "User group not found or inactive."}}
 _R404_USER = {404: {"description": "User not found or inactive."}}
 _R404_PROJECT = {404: {"description": "Project not found or inactive."}}
@@ -465,7 +471,7 @@ async def bulk_assign_permission_groups_to_group(
 # =============================================================================
 
 @router.post("/users/{user_hash}/permission-groups", status_code=200, responses={
-    **_R401, **_R403_ADMIN_RESERVED, **_R404_USER,
+    **_R401, **_R403_ROOT, **_R404_USER,
 })
 async def assign_permission_group_to_user_direct(
     user_hash: str = Path(..., description="Target user hash"),
@@ -474,7 +480,7 @@ async def assign_permission_group_to_user_direct(
         "Reason for the direct assignment. Replaces any existing notes when re-assigning "
         "(omitting it clears them)."
     )),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     Assign a permission group directly to a user.
@@ -483,21 +489,18 @@ async def assign_permission_group_to_user_direct(
     up in the inspection endpoints but are **not** part of the user's auth-time permission set,
     which is role-derived.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` holding `manage_roles` from any
-    source (role, user group, or direct assignment). Only root may assign a permission group
-    containing a reserved permission name (see `POST /roles/permissions`). Other callers get `403`.
+    **Auth:** A current root account is required to change account-wide assignments.
 
     **Request:** form fields `permission_group_hash` and optional `notes`.
 
     **Responses:**
     - `200`: the user, the permission group, and `notes`.
-    - `403`: a non-root caller assigns a group containing a reserved permission name.
+    - `403`: root authority required.
     - `404`: user not found or inactive.
     - `404` (`NF_4011`): unknown or deleted `permission_group_hash`.
     """
-    admin_data = get_user_by_hash(session_data.user_hash)
-    
+    actor = require_root_authority(session_data.user_id)
+
     # Get target user
     target_user = get_user_by_hash(user_hash)
     if not target_user:
@@ -515,16 +518,12 @@ async def assign_permission_group_to_user_direct(
             error_code=ErrorCode.PERMISSION_GROUP_NOT_FOUND,
             details={"permission_group_hash": permission_group_hash}
         )
-    _require_root_for_reserved(
-        session_data, lambda: _group_grants_reserved(permission_group),
-        "assign a permission group granting reserved permissions"
-    )
-    
+
     # Assign permission group to user
     success = assign_permission_group_to_user(
         target_user.id,
         permission_group['id'],
-        admin_data.id,
+        actor.user_id,
         notes
     )
     
@@ -549,12 +548,12 @@ async def assign_permission_group_to_user_direct(
     }
     
 @router.delete("/users/{user_hash}/permission-groups/{pg_hash}", status_code=200, responses={
-    **_R401, **_R403_ADMIN_RESERVED, **_R404_USER,
+    **_R401, **_R403_ROOT, **_R404_USER,
 })
 async def remove_permission_group_from_user_direct(
     user_hash: str = Path(..., description="Target user hash"),
     pg_hash: str = Path(..., description="Permission group hash"),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     Remove a directly assigned permission group from a user.
@@ -562,19 +561,16 @@ async def remove_permission_group_from_user_direct(
     Idempotent: returns `200` even if the group was not directly assigned. Groups the user
     receives through their role or user groups are not affected.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` holding `manage_roles` from any
-    source (role, user group, or direct assignment). Only root may remove a permission group
-    containing a reserved permission name (see `POST /roles/permissions`). Other callers get `403`.
+    **Auth:** A current root account is required to change account-wide assignments.
 
     **Responses:**
     - `200`: removed (or was not assigned).
-    - `403`: a non-root caller removes a group containing a reserved permission name.
+    - `403`: root authority required.
     - `404`: user not found or inactive.
     - `404` (`NF_4011`): unknown or deleted `pg_hash`.
     """
-    admin_data = get_user_by_hash(session_data.user_hash)
-    
+    actor = require_root_authority(session_data.user_id)
+
     # Get target user
     target_user = get_user_by_hash(user_hash)
     if not target_user:
@@ -592,16 +588,12 @@ async def remove_permission_group_from_user_direct(
             error_code=ErrorCode.PERMISSION_GROUP_NOT_FOUND,
             details={"permission_group_hash": pg_hash}
         )
-    _require_root_for_reserved(
-        session_data, lambda: _group_grants_reserved(permission_group),
-        "remove a permission group granting reserved permissions"
-    )
-    
+
     # Remove permission group from user
     success = remove_permission_group_from_user(
         target_user.id,
         permission_group['id'],
-        admin_data.id
+        actor.user_id
     )
     
     if not success:
@@ -653,11 +645,11 @@ async def get_my_permission_groups(session_data=Depends(require_valid_session)):
 
 
 @router.get("/users/{user_hash}/permission-groups", status_code=200, responses={
-    **_R401, **_R403_ADMIN, **_R404_USER,
+    **_R401, **_R403_USER_SCOPE, **_R404_USER,
 })
 async def get_user_direct_permission_groups(
     user_hash: str = Path(..., description="Target user hash"),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     List the permission groups assigned directly to a user.
@@ -665,14 +657,14 @@ async def get_user_direct_permission_groups(
     Only direct assignments are returned; groups received through the user's role or user groups
     are not included.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` holding `manage_roles` from any
-    source (role, user group, or direct assignment); other callers get `403`.
+    **Auth:** Root can read all accounts. Project admins can read their own account
+    and non-root users within their current administrative assignments.
 
     **Responses:**
     - `200`: `user`, `direct_permission_groups`, and `count`.
     - `404`: user not found or inactive.
     """
+    scope = require_admin_scope(resolve_admin_scope(session_data.user_id))
     # Get user
     user = get_user_by_hash(user_hash)
     if not user:
@@ -683,6 +675,7 @@ async def get_user_direct_permission_groups(
         )
     
     # Get permission groups
+    require_user_in_scope(scope, user)
     permission_groups = get_user_permission_groups(user.id)
     
     return {
@@ -1089,10 +1082,10 @@ async def get_user_groups_using_permission_group(
         "count": len(user_groups)
     }
     
-@router.get("/permissions/groups/{pg_hash}/users", status_code=200, responses={**_R401, **_R403_ADMIN})
+@router.get("/permissions/groups/{pg_hash}/users", status_code=200, responses={**_R401, **_R403_USER_SCOPE})
 async def get_users_using_permission_group(
     pg_hash: str = Path(..., description="Permission group hash"),
-    session_data=Depends(require_admin)
+    session_data=Depends(require_valid_session)
 ):
     """
     List the active users that have a permission group assigned directly.
@@ -1101,14 +1094,14 @@ async def get_users_using_permission_group(
     user groups. Each entry includes the user's id, hash, username, email, user type, role id,
     and the assignment metadata.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
-    cookie). Caller must be `root` or `admin`, or a `consumer` holding `manage_roles` from any
-    source (role, user group, or direct assignment); other callers get `403`.
+    **Auth:** Root can read all accounts. Project admins can read their own account
+    and non-root users within their current administrative assignments.
 
     **Responses:**
     - `200`: `permission_group`, `users_with_direct_assignment`, and `count`.
     - `404` (`NF_4011`): unknown or deleted `pg_hash`.
     """
+    scope = require_admin_scope(resolve_admin_scope(session_data.user_id))
     # Get permission group
     permission_group = global_roles.get_permission_group_by_hash(pg_hash)
     if not permission_group:
@@ -1119,7 +1112,7 @@ async def get_users_using_permission_group(
         )
     
     # Get users
-    users = get_users_with_permission_group(permission_group['id'])
+    users = get_users_with_permission_group(permission_group['id'], scope=scope)
     
     return {
         "permission_group": {

@@ -200,6 +200,7 @@ class TestFetchExportData:
 
         assert result is rows
         get_audit_logs.assert_called_once_with(
+            allowed_projects=None,
             limit=87,
             offset=0,
             user_id="usr-1",
@@ -218,6 +219,7 @@ class TestFetchExportData:
 
         assert _fetch_export_data("api_audit", {}, limit=5) == []
         get_audit_logs.assert_called_once_with(
+            allowed_projects=None,
             limit=5,
             offset=0,
             user_id=None,
@@ -249,6 +251,7 @@ class TestFetchExportData:
 
         assert result is rows
         get_recent_activity.assert_called_once_with(
+            allowed_projects=None,
             limit=41,
             offset=0,
             user_id="usr-2",
@@ -263,6 +266,7 @@ class TestFetchExportData:
 
         assert _fetch_export_data("activity", {}, limit=3) == []
         get_recent_activity.assert_called_once_with(
+            allowed_projects=None,
             limit=3,
             offset=0,
             user_id=None,
@@ -315,6 +319,7 @@ class TestCheckExportCount:
 
         assert result == 23
         count_audit_logs.assert_called_once_with(
+            allowed_projects=None,
             user_id="usr-1",
             project_id="project-1",
             endpoint_path="/admin/audit",
@@ -331,6 +336,7 @@ class TestCheckExportCount:
 
         assert _check_export_count("api_audit", {}, limit=1) == 0
         count_audit_logs.assert_called_once_with(
+            allowed_projects=None,
             user_id=None,
             project_id=None,
             endpoint_path=None,
@@ -359,6 +365,7 @@ class TestCheckExportCount:
 
         assert result == 17
         count_activity_logs.assert_called_once_with(
+            allowed_projects=None,
             user_id="usr-2",
             project_id="project-2",
             activity_type="user_logout",
@@ -371,6 +378,7 @@ class TestCheckExportCount:
 
         assert _check_export_count("activity", {}, limit=1) == 0
         count_activity_logs.assert_called_once_with(
+            allowed_projects=None,
             user_id=None,
             project_id=None,
             activity_type=None,
@@ -411,7 +419,7 @@ class TestStreamCsvExport:
         )
 
         assert chunks == ["\r\n"]
-        fetch_export_data.assert_called_once_with("activity", filters, 10)
+        fetch_export_data.assert_called_once_with("activity", filters, 10, allowed_projects=None)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("source", ["api_audit"])
@@ -456,7 +464,7 @@ class TestStreamCsvExport:
         second = dict(zip(AUDIT_COLUMNS, records[2]))
         assert second["id"] == "audit-2"
         assert second["request_timestamp"] == ""
-        fetch_export_data.assert_called_once_with(source, filters, 2)
+        fetch_export_data.assert_called_once_with(source, filters, 2, allowed_projects=None)
 
     @pytest.mark.asyncio
     @patch("src.Util.audit_export._fetch_export_data")
@@ -488,7 +496,7 @@ class TestStreamCsvExport:
         assert row["activity_type"] == "user_login"
         assert json.loads(row["details"]) == {"method": "password"}
         assert row["created_at"] == "2026-07-25T09:15:00Z"
-        fetch_export_data.assert_called_once_with("activity", {}, 1)
+        fetch_export_data.assert_called_once_with("activity", {}, 1, allowed_projects=None)
 
 
 class TestStreamJsonExport:
@@ -506,7 +514,7 @@ class TestStreamJsonExport:
 
         assert chunks == ["[", "]"]
         assert json.loads("".join(chunks)) == []
-        fetch_export_data.assert_called_once_with("api_audit", filters, 50)
+        fetch_export_data.assert_called_once_with("api_audit", filters, 50, allowed_projects=None)
 
     @pytest.mark.asyncio
     @patch("src.Util.audit_export._fetch_export_data")
@@ -560,7 +568,7 @@ class TestStreamJsonExport:
         ]
         assert rows[0]["request_timestamp"] is requested_at
         assert rows[1]["response_timestamp"] is responded_at
-        fetch_export_data.assert_called_once_with("api_audit", filters, 2)
+        fetch_export_data.assert_called_once_with("api_audit", filters, 2, allowed_projects=None)
 
     @pytest.mark.asyncio
     async def test_audit_export_never_contains_access_token_material(self):

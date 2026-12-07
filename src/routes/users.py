@@ -14,15 +14,15 @@ Endpoints:
 - DELETE /me/emails/{email_id} - Remove one of the caller's email addresses
 - POST /me/emails/{email_id}/primary - Make an activated email the primary one
 - GET /{user_hash}/emails - Admin view of a user's email addresses (root/admin)
-- POST /{user_hash}/emails/{email_id}/resend - Admin activation resend (root/admin)
+- POST /{user_hash}/emails/{email_id}/resend - Admin activation resend (root only)
 - GET /search/query - Search users by username/email (root/admin)
 - GET /{user_hash} - Get user details
-- PUT /{user_hash}/status - Update user active status (root/admin)
-- POST /{user_hash}/reset-password - Queue a password reset link (root/admin)
-- DELETE /{user_hash} - Delete user (soft delete, root/admin)
+- PUT /{user_hash}/status - Update user active status (root only)
+- POST /{user_hash}/reset-password - Queue a password reset link (root only)
+- DELETE /{user_hash} - Delete user (soft delete, root only)
 - DELETE /{user_hash}/hard - Permanently hard delete a user (root only, deep clean)
 - PATCH /{user_hash}/type - Change user type (root only)
-- PUT /{user_hash} - Update user details (root/admin)
+- PUT /{user_hash} - Update user details (root only)
 
 Route order matters: literal paths (/profile, /list, /me/...) are registered
 before the /{user_hash} catch-alls, and main.py registers the /users/api-keys
@@ -30,10 +30,9 @@ router before this one.
 """
 
 import logging
-import json
 import secrets
 from datetime import datetime, timezone
-from typing import Annotated, Optional, Dict, Any, List
+from typing import Annotated, Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, Form, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
@@ -52,16 +51,16 @@ from src.Util.error_handler import (
     ErrorCode, mask_uuid, create_profile_password_rejection_error
 )
 from src.Util.db_error_wrapper import handle_db_operation
-from src.Util.admin_scope import AdminScope, require_user_in_scope, resolve_admin_scope, user_in_scope
+from src.Util.admin_group_scope import group_in_scope
+from src.Util.db.db_user_directory import directory_page
+from src.Util.admin_scope import AdminScope, require_root_authority, require_user_in_scope, resolve_admin_scope
 from src.Util.db import (
     db_email,
     get_user_by_hash, update_user, set_user_active_status,
     get_user_accessible_projects, get_user_groups_for_user,
-    list_users_with_access, count_users,
     is_root_user, get_user_groups_in_project_by_hash, get_user_permissions,
     get_user_group_membership, get_user_type_info,
-    get_user_type, get_project_by_hash, get_projects_for_user_group,
-    update_user_type, get_project_by_id
+    get_projects_for_user_group, update_user_type
 )
 from src.Util.auth_constants import EMAIL_RESEND_COOLDOWN_SECONDS
 from src.Util.auth_lifecycle import revoke_user_auth_state, revoke_user_auth_state_except_current
@@ -264,28 +263,20 @@ def _require_admin_or_root(current_user) -> AdminScope:
     return scope
 
 
-def _require_target_in_admin_projects(current_user, target_user) -> None:
-    """Refuse an admin caller a target outside its projects.
-
-    Admins manage non-root users who share at least one accessible project with them.
-    Root users are refused outright: they reach every project, so a shared-project
-    check alone would put them in every admin's scope.
-    """
-    if target_user.user_type == 'root':
-        raise AuthorizationError(
-            message="Access denied: root users are outside your administrative scope",
-            error_code=ErrorCode.ACCESS_DENIED,
-            details={"target_user": mask_uuid(target_user.user_hash)}
-        )
-
-    admin_project_hashes = {p.project_hash for p in get_user_accessible_projects(current_user.id) or []}
-    target_projects = get_user_accessible_projects(target_user.id) or []
-    if not any(p.project_hash in admin_project_hashes for p in target_projects):
-        raise AuthorizationError(
-            message="Access denied: User not in your projects",
-            error_code=ErrorCode.ACCESS_DENIED,
-            details={"target_user": mask_uuid(target_user.user_hash)}
-        )
+def _visible_type_info(user_id, scope, groups):
+    info = get_user_type_info(user_id) or {}
+    if scope is None or scope.is_root:
+        return info
+    result = {key: info[key] for key in ("user_id", "user_hash", "username", "user_type", "capabilities") if key in info}
+    for key in ("accessible_projects", "assigned_project_ids"):
+        if key in info:
+            result[key] = [pid for pid in info[key] if scope.allows_project(pid)]
+    if "accessible_projects_details" in info:
+        result["accessible_projects_details"] = [
+            row for row in info["accessible_projects_details"] if scope.allows_project(row["project_id"])
+        ]
+    result["user_groups"] = [group["group_name"] for group in groups]
+    return result
 
 
 def _owner_email_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -611,8 +602,8 @@ async def get_user_access_summary(
     log_success=False
 )
 async def list_all_users(
-        limit: Annotated[int, Query(description="Maximum number of users to fetch for this page.")] = 100,
-        offset: Annotated[int, Query(description="Number of users to skip.")] = 0,
+        limit: Annotated[int, Query(ge=1, description="Maximum number of users to fetch for this page.")] = 100,
+        offset: Annotated[int, Query(ge=0, description="Number of users to skip.")] = 0,
         sort_by: Annotated[str, Query(
             description="`username` (default), `created_at`, `email`, `user_type`, or `last_login`; other values sort by username.",
         )] = 'username',
@@ -631,16 +622,9 @@ async def list_all_users(
     """
     List users with filtering, sorting, and pagination.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie) of a root or admin user; consumers get `403`. Root
-    sees all users; admins see themselves plus users who share at least one
-    accessible project with them.
-
-    **Responses:** `200` with `users`, `pagination`, and the applied `filters`.
-    `pagination.total` counts only by `user_type_filter` and `include_inactive`
-    (not `search`, group/project filters, or admin scoping), and admin
-    scoping is applied after the page is fetched, so an admin's page can hold
-    fewer than `limit` users.
+    Root may list all users. Admins may list themselves and non-root users who reach an assigned project.
+    Rows and totals use the same search, group, project, and activity filters before pagination.
+    Group and project details follow the caller's administrative scope.
     """
     # Check if user has permission to list users (root or admin)
     current_user = handle_db_operation(
@@ -649,82 +633,21 @@ async def list_all_users(
         not_found_message=f"User not found: {mask_uuid(log_context.user_hash)}"
     )
 
-    # Only root users can see all users across projects
-    # Admin users can only see users in their assigned projects
-    is_root = is_root_user(current_user.id)
-    if not is_root:
-        user_type = get_user_type(current_user.id)
-        if user_type != 'admin':
-            raise AuthorizationError(
-                message="Access denied: Admin privileges required",
-                error_code=ErrorCode.ACCESS_DENIED
-            )
-        
-        # If admin, we'll filter users based on their assigned projects later
-        # For now, we get their assigned projects
-        admin_projects = get_user_accessible_projects(current_user.id)
-        admin_project_ids = [proj.id for proj in admin_projects] if admin_projects else []
-
-    # Fetch users using stored procedure with aggregated group/project data
-    all_users = handle_db_operation(
-        lambda: list_users_with_access(
-            limit=limit,
-            offset=offset,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            search=search,
-            user_type_filter=user_type_filter,
-            group_filter=group_filter,
-            project_filter=project_filter,
-            include_inactive=include_inactive
-        ),
-        error_context="user list retrieval"
+    scope = _require_admin_or_root(current_user)
+    all_users, total_count = directory_page(
+        scope, limit=limit, offset=offset, sort_by=sort_by, sort_order=sort_order,
+        search=search, user_type=user_type_filter, group_filter=group_filter, project_filter=project_filter,
+        include_inactive=include_inactive, groups=include_group_info, projects=include_project_access,
     )
-
-    # Total count (basic, does not yet include group/project filters)
-    total_count = handle_db_operation(
-        lambda: count_users(
-            user_type=user_type_filter,
-            search=search,
-            include_inactive=include_inactive
-        ),
-        error_context="user count"
-    )
-
-    users_list: List[Dict[str, Any]] = []
+    users_list = []
     for user in all_users:
-        user_id = user["id"]
-
-        # Skip root users and users not in admin's projects if current user is admin
-        if not is_root and user_id != current_user.id:
-            if user.get("user_type") == 'root':
-                continue
-            user_projects_check = get_user_accessible_projects(user_id)
-            user_project_ids = [proj.id for proj in user_projects_check] if user_projects_check else []
-            if not any(pid in admin_project_ids for pid in user_project_ids):
-                continue
-
-        user_type_info = get_user_type_info(user_id)
-
-        # Parse groups JSON returned from SP
-        parsed_groups = []
-        if include_group_info and user.get("groups_json"):
-            parsed_groups = json.loads(user["groups_json"]) if isinstance(user["groups_json"], str) else user["groups_json"]
-
-        # Parse projects JSON and add effective permissions if requested
-        parsed_projects = []
-        if include_project_access and user.get("projects_json"):
-            raw_projects = json.loads(user["projects_json"]) if isinstance(user["projects_json"], str) else user["projects_json"]
-            for proj in raw_projects:
-                # Get project_id from project_hash for permission check
-                project_data = get_project_by_hash(proj["project_hash"])
-                if project_data:
-                    effective_permissions = get_user_permissions(user_id)
-                    proj["permissions"] = effective_permissions if effective_permissions else []
-                else:
-                    proj["permissions"] = []
-                parsed_projects.append(proj)
-
+        parsed_groups = user.get("groups", [])
+        parsed_projects = user.get("projects", [])
+        user_type_info = _visible_type_info(user["id"], scope, parsed_groups)
+        # The global permission list belongs to the account. It is available to root and the owner.
+        permissions = get_user_permissions(user["id"]) if parsed_projects and (scope.is_root or scope.user_id == user["id"]) else []
+        for project in parsed_projects:
+            project["permissions"] = permissions or []
         users_list.append({
             "user_hash": user["user_hash"],
             "username": user["username"],
@@ -1154,17 +1077,14 @@ async def admin_resend_user_email_activation(
 ):
     """Resend the activation link for a user's pending email address, as an administrator.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie) of a root or admin user; others get `403`. Admins
-    may only act on themselves and users who reach one of the projects they are
-    assigned to administer; other users return `403`.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Request:** no body; `Idempotency-Key` is not supported on this route.
 
     **Responses:**
     - `202` — neutral body, also when `email_id` is unknown, belongs to
       another user, or is no longer pending; nothing is sent in those cases.
-    - `403` — not root/admin, or the user is outside the admin's projects.
+    - `403` — root access required.
     - `404` — unknown or inactive `user_hash`.
     - `429` — rate limited, or an activation email for this address was sent
       within the resend cooldown; `Retry-After` is set.
@@ -1172,14 +1092,13 @@ async def admin_resend_user_email_activation(
     - `503` — email-link origin configuration is unavailable (`INT_7003`).
     """
     current_user = _current_user_from_context(log_context)
-    scope = _require_admin_or_root(current_user)
+    require_root_authority(current_user.id)
     public_base_url(request)
     target_user = handle_db_operation(
         lambda: get_user_by_hash(user_hash),
         error_context="target user email resend lookup",
         not_found_message=f"User not found: {mask_uuid(user_hash)}",
     )
-    require_user_in_scope(scope, target_user)
 
     config = load_route_email_config()
     recipient_hash = hash_route_value(f"{target_user.id}:{email_id}", config)
@@ -1246,10 +1165,7 @@ async def get_user_details(
     """
     Get a user's account fields, type info, group memberships, and accessible projects.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie). Any user may read their own record. Root may read
-    any user; admins may read non-root users who share at least one accessible
-    project with them; everyone else gets `403`.
+    **Auth:** Users may read their own record. Root may read any record. Admins may read non-root users who reach an assigned project and see only the groups and projects in their administrative scope.
 
     **Responses:** `200` with `user`; `403` outside the caller's scope; `404`
     for an unknown or inactive `user_hash`.
@@ -1261,6 +1177,9 @@ async def get_user_details(
         not_found_message=f"Current user not found: {mask_uuid(log_context.user_hash)}"
     )
 
+    own_profile = current_user.user_hash == user_hash
+    scope = None if own_profile else _require_admin_or_root(current_user)
+
     # Get requested user
     target_user = handle_db_operation(
         lambda: get_user_by_hash(user_hash),
@@ -1268,30 +1187,14 @@ async def get_user_details(
         not_found_message=f"User not found: {mask_uuid(user_hash)}"
     )
 
-    # Check access permissions based on user type
-    is_root = is_root_user(current_user.id)
-    is_own_profile = current_user.user_hash == target_user.user_hash
-    
-    if not is_own_profile and not is_root:
-        # Admin users can only view users in their assigned projects
-        user_type = get_user_type(current_user.id)
-        if user_type != 'admin':
-            raise AuthorizationError(
-                message="Access denied",
-                error_code=ErrorCode.ACCESS_DENIED
-            )
-
-        # Check if target user is a non-root user in one of the admin's projects
-        _require_target_in_admin_projects(current_user, target_user)
-
-    # Get user type information with role assignments
-    user_type_info = get_user_type_info(target_user.id)
-    
-    # Get user's group memberships with hierarchical information if requested
+    if scope is not None:
+        require_user_in_scope(scope, target_user)
+    restricted = scope is not None and not scope.is_root
     user_groups = get_user_groups_for_user(target_user.id)
-
-    # Get user's accessible projects through group-based access
     accessible_projects = get_user_accessible_projects(target_user.id)
+    if restricted:
+        user_groups = [g for g in user_groups if group_in_scope(scope, "user", g.id)]
+        accessible_projects = [p for p in accessible_projects if scope.allows_project(p.id)]
 
     # Build user groups list with membership details
     group_list = []
@@ -1311,7 +1214,7 @@ async def get_user_details(
         if include_group_hierarchy:
             # Get projects accessible through this group
             group_projects = get_projects_for_user_group(group.id)
-            group_data["projects_count"] = len(group_projects) if group_projects else 0
+            group_data["projects_count"] = sum(1 for project in group_projects or [] if not restricted or scope.allows_project(project[0]))
             
             # If relevant, we could add parent/child group relationships here
             # This would require adding hierarchical group queries to the database module
@@ -1330,7 +1233,7 @@ async def get_user_details(
         # Get effective permissions for this project
         if include_permission_details:
             # Get user's effective permissions for this project
-            effective_permissions = get_user_permissions(target_user.id)
+            effective_permissions = [] if restricted else get_user_permissions(target_user.id)
             permission_names = effective_permissions if effective_permissions else []
             project_data["effective_permissions"] = permission_names
             
@@ -1340,6 +1243,8 @@ async def get_user_details(
             # Format project groups
             project_groups = []
             for pg in user_project_groups:
+                if restricted and not group_in_scope(scope, "user", pg.id):
+                    continue
                 project_groups.append({
                     "group_hash": pg.group_hash if hasattr(pg, 'group_hash') else '',
                     "group_name": pg.group_name,
@@ -1356,7 +1261,7 @@ async def get_user_details(
         "username": target_user.username,
         "email": target_user.email,
         "user_type": target_user.user_type,
-        "user_type_info": user_type_info,
+        "user_type_info": _visible_type_info(target_user.id, scope, group_list),
         "created_at": target_user.created_at,
         "updated_at": target_user.updated_at,
         "last_login": target_user.last_login,
@@ -1383,10 +1288,7 @@ async def update_user_status(
     """
     Activate or deactivate a user account.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie) of a root or admin user; consumers get `403`.
-    Admins may only change non-root users who share at least one accessible
-    project with them.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Request:** `is_active` is a required query parameter; there is no body.
 
@@ -1397,11 +1299,10 @@ async def update_user_status(
     **Responses:**
     - `200` — new status.
     - `400` — deactivating your own account.
-    - `403` — not root/admin, or an admin targeting a root user or a user
-      outside the admin's projects.
-    - `404` — unknown or inactive `user_hash`. Inactive users are not found, so
-      this endpoint cannot currently reactivate an account.
+    - `403` — root access required.
+    - `404` — unknown user.
     """
+    require_root_authority(log_context.user_id)
     # Get current user
     current_user = handle_db_operation(
         lambda: get_user_by_hash(log_context.user_hash),
@@ -1411,26 +1312,11 @@ async def update_user_status(
         
     # Get target user
     target_user = handle_db_operation(
-        lambda: get_user_by_hash(user_hash),
+        lambda: get_user_by_hash(user_hash, include_inactive=is_active),
         error_context="target user lookup",
         not_found_message=f"User not found: {mask_uuid(user_hash)}"
     )
         
-    # Check permissions based on user type and hierarchical access
-    is_root = is_root_user(current_user.id)
-    
-    if not is_root:
-        # Only admin users can change user status
-        user_type = get_user_type(current_user.id)
-        if user_type != 'admin':
-            raise AuthorizationError(
-                message="Access denied: Admin privileges required",
-                error_code=ErrorCode.ACCESS_DENIED
-            )
-            
-        # Admin users can only manage non-root users in their assigned projects
-        _require_target_in_admin_projects(current_user, target_user)
-
     # Prevent self-deactivation
     if current_user.user_hash == target_user.user_hash and not is_active:
         raise ValidationError(
@@ -1506,10 +1392,7 @@ async def reset_user_password(
     """
     Queue a password-reset link to a user's activated email address.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie) of a root or admin user; consumers get `403`.
-    Admins may only reset themselves and users who reach one of the projects
-    they are assigned to administer.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Request:** no body. No password is set or returned: the user finishes
     the reset by submitting the emailed token to `POST /auth/password/reset`.
@@ -1522,7 +1405,7 @@ async def reset_user_password(
       includes the token, link, or full address.
     - `400` — the target is a root user, or no trusted email-link origin (`VAL_3001`).
     - `503` — email-link origin configuration is unavailable (`INT_7003`).
-    - `403` — not root/admin, or the user is outside the admin's projects.
+    - `403` — root access required.
     - `404` — unknown or inactive `user_hash`.
     - `429` — rate limited; `Retry-After` is set.
     """
@@ -1533,13 +1416,7 @@ async def reset_user_password(
         not_found_message=f"Current user not found: {mask_uuid(log_context.user_hash)}"
     )
 
-    # Check admin permissions
-    scope = resolve_admin_scope(current_user.id)
-    if not scope.is_admin:
-        raise AuthorizationError(
-            message="Admin permission required to reset passwords",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(current_user.id)
 
     public_base_url(request)
 
@@ -1557,8 +1434,6 @@ async def reset_user_password(
             error_code=ErrorCode.INVALID_INPUT
         )
 
-    # Admin users only manage users in the projects they are assigned to
-    require_user_in_scope(scope, target_user)
 
     # The shared assert_password_policy(...) gate is enforced when this
     # admin_password_reset link is consumed by /auth/password/reset; this
@@ -1654,10 +1529,7 @@ async def delete_user_endpoint(
     """
     Soft-delete a user: deactivate the account and its group memberships.
 
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or the
-    `access_token` cookie) of a root or admin user; consumers get `403`.
-    Root may delete any other user. Admins may delete non-root users who share
-    at least one accessible project with them.
+    **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
     **Request:** no body. The user row is kept (see `DELETE /users/{user_hash}/hard`
     for permanent removal); sessions, refresh tokens, and cached auth state are
@@ -1666,8 +1538,7 @@ async def delete_user_endpoint(
     **Responses:**
     - `200` — deleted (`user_hash`, `username`, `deleted_at`).
     - `400` — deleting your own account.
-    - `403` — not root/admin, admin targeting a root user, or target outside
-      the admin's projects.
+    - `403` — root access required.
     - `404` — unknown or already inactive `user_hash`.
     """
     from src.Util.db import delete_user
@@ -1679,15 +1550,7 @@ async def delete_user_endpoint(
         not_found_message=f"Current user not found: {mask_uuid(log_context.user_hash)}"
     )
 
-    # Check admin permissions
-    is_root = is_root_user(current_user.id)
-    user_type = get_user_type(current_user.id)
-    
-    if not is_root and user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin permission required to delete users",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
+    require_root_authority(current_user.id)
 
     # Get target user
     target_user = handle_db_operation(
@@ -1702,17 +1565,6 @@ async def delete_user_endpoint(
             message="Cannot delete your own account",
             error_code=ErrorCode.INVALID_INPUT
         )
-
-    # Prevent deleting root users by non-root users
-    if target_user.user_type == 'root' and not is_root:
-        raise AuthorizationError(
-            message="Cannot delete root users",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
-
-    # Admin users can only delete users in their assigned projects
-    if not is_root:
-        _require_target_in_admin_projects(current_user, target_user)
 
     # Perform soft delete
     success = handle_db_operation(
@@ -1905,15 +1757,12 @@ async def search_users_endpoint(
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie) of a root or admin user; consumers get `403`. Root
     searches every user. Admins only get themselves and users who reach one of
-    the projects they are assigned to administer; that filter runs after the
-    `limit` is applied, so an admin can receive fewer than `limit` results.
+    their assigned projects. All filters apply before the limit.
 
     **Responses:** `200` with `users`, `search_term`, `total_results` (the
     number of users returned), and `filters`; `400` for an invalid
     `user_type_filter`.
     """
-    from src.Util.db import search_users
-    
     # Get current user
     current_user = handle_db_operation(
         lambda: get_user_by_hash(log_context.user_hash),
@@ -1942,25 +1791,17 @@ async def search_users_endpoint(
             error_code=ErrorCode.INVALID_INPUT
         )
 
-    # Perform search
-    users = handle_db_operation(
-        lambda: search_users(q, user_type=user_type_filter, limit=limit),
-        error_context="user search"
-    )
-
-    # Build response data; admin users only see users in their assigned projects
+    users, _ = directory_page(scope, search=q, user_type=user_type_filter, limit=limit)
     users_list = []
     for user in users:
-        if not scope.is_root and not user_in_scope(scope, user.id, user.user_type):
-            continue
         user_info = {
-            "user_hash": user.user_hash,
-            "username": user.username,
-            "email": user.email,
-            "user_type": user.user_type,
-            "created_at": user.created_at,
-            "last_login": user.last_login,
-            "is_active": user.is_active
+            "user_hash": user["user_hash"],
+            "username": user["username"],
+            "email": user["email"],
+            "user_type": user["user_type"],
+            "created_at": user["created_at"],
+            "last_login": user["last_login"],
+            "is_active": user["is_active"]
         }
         users_list.append(user_info)
 
@@ -2116,30 +1957,14 @@ async def update_user_details_endpoint(
         not_found_message=f"Current user not found: {mask_uuid(log_context.user_hash)}"
     )
     
-    # Check permissions
-    is_root = is_root_user(current_user.id)
-    current_user_type = get_user_type(current_user.id)
-    
-    if not is_root and current_user_type != 'admin':
-        raise AuthorizationError(
-            message="Admin or root access required",
-            error_code=ErrorCode.ACCESS_DENIED
-        )
-    
+    require_root_authority(current_user.id)
+
     # Get target user
     target_user = handle_db_operation(
         lambda: get_user_by_hash(user_hash),
         error_context="target user lookup",
         not_found_message=f"User not found: {mask_uuid(user_hash)}"
     )
-    
-    # Only root users can change user types
-    if user_type and not is_root:
-        raise AuthorizationError(
-            message="Root user access required to change user types",
-            error_code=ErrorCode.INSUFFICIENT_PERMISSIONS,
-            details={"required_user_type": "root"}
-        )
     
     # Validate user type if provided
     if user_type and user_type not in ['root', 'admin', 'consumer']:
@@ -2148,10 +1973,6 @@ async def update_user_details_endpoint(
             error_code=ErrorCode.INVALID_ENUM_VALUE,
             details={"field": "user_type", "allowed_values": ['root', 'admin', 'consumer']}
         )
-    
-    # Admin users can only update non-root users in their projects
-    if not is_root:
-        _require_target_in_admin_projects(current_user, target_user)
     
     # Check if at least one field is provided
     if not any([username, user_type]):

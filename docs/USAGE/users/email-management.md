@@ -9,8 +9,7 @@ primary email in API user summaries is derived from the activated primary row th
 Two route groups operate the lifecycle:
 
 - `/users/me/emails*`: any signed-in user, always acting on their own account.
-- `/users/{user_hash}/emails*`: root and admin operators, limited to users in their
-  [admin scope](reference.md#caller-rules).
+- Root and assigned admins may list masked addresses through `/users/{user_hash}/emails`. Staff activation resends require root.
 
 The endpoint inventory is in the [reference](reference.md#users-routes). The delivery pipeline (outbox,
 worker, provider webhooks) is covered by the [email suite](../email/README.md) and
@@ -275,7 +274,7 @@ peppered hash). Removed addresses are included and sorted last.
 
 ```bash
 curl -X POST "http://localhost:8000/users/$USER_HASH/emails/$EMAIL_ID/resend" \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 Same behavior as the owner resend (generic `202`, rate limits, cooldown), except that the caller

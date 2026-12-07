@@ -79,7 +79,7 @@ Each row is labelled `admin_access` (root and admin users) or `group_access`.
    - `PUT`: `sp_update_project` (`COALESCE` keeps omitted fields).
    - `DELETE`: `sp_delete_project` deactivates the project, its `project_group_members` rows and
      its project-group memberships.
-   - `/members`: `sp_get_project_members_paginated` over `v_user_project_access`, then each
+   - `/members`: `sp_get_project_members_paginated_scoped` over `v_user_project_access`, then each
      consumer's user groups.
    - `/groups`: `sp_get_user_groups_for_project`, sliced in Python.
    - `/owner`: look up `new_owner_hash` (`404` `NF_4001`), then raise `501`.

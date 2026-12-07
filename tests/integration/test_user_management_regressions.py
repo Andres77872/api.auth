@@ -74,7 +74,7 @@ async def test_status_route_deactivates_through_the_real_status_setter():
         (f"{USERS_ROUTES}.revoke_user_auth_state", revoke),
         (f"{USERS_ROUTES}.log_operation_details", MagicMock()),
     ]
-    with _db(cursor), directory(session_for(ADMIN), extra=extra):
+    with _db(cursor), directory(session_for(ROOT), extra=extra):
         async with router_client(USERS_ROUTES) as client:
             response = await client.put(
                 f"/users/{MEMBER_A.user_hash}/status", params={"is_active": "false"}, headers=AUTH,
@@ -146,19 +146,9 @@ async def test_admin_cannot_read_rename_or_deactivate_a_root_user():
 
 @pytest.mark.asyncio
 async def test_admin_user_list_and_search_leave_out_root_users():
-    rows = [
-        {"id": user.id, "user_hash": user.user_hash, "username": user.username, "email": user.email,
-         "user_type": user.user_type, "created_at": None, "last_login": None, "is_active": True,
-         "groups_json": None, "projects_json": None}
-        for user in (ROOT, ADMIN, MEMBER_A, MEMBER_B)
-    ]
-    extra = [
-        *_root_reaches_every_project(),
-        (f"{USERS_ROUTES}.list_users_with_access", MagicMock(return_value=rows)),
-        (f"{USERS_ROUTES}.count_users", MagicMock(return_value=len(rows))),
-        (f"{USERS_ROUTES}.get_user_type_info", MagicMock(return_value={})),
-        ("src.Util.db.search_users", MagicMock(return_value=[ROOT, ADMIN, MEMBER_A, MEMBER_B])),
-    ]
+    rows = [vars(u) for u in (ADMIN, MEMBER_A)]
+    query = MagicMock(return_value=(rows, len(rows)))
+    extra = [(f"{USERS_ROUTES}.directory_page", query), (f"{USERS_ROUTES}.get_user_type_info", MagicMock(return_value={}))]
     with directory(session_for(ADMIN), extra=extra):
         async with router_client(USERS_ROUTES) as client:
             listed = await client.get("/users/list", headers=AUTH)
@@ -168,6 +158,7 @@ async def test_admin_user_list_and_search_leave_out_root_users():
     assert found.status_code == 200, found.text
     assert {user["user_hash"] for user in listed.json()["users"]} == {ADMIN.user_hash, MEMBER_A.user_hash}
     assert {user["user_hash"] for user in found.json()["users"]} == {ADMIN.user_hash, MEMBER_A.user_hash}
+    assert all(call.args[0].project_ids == frozenset({PROJECT_A.id}) for call in query.call_args_list)
 
 
 @contextmanager
@@ -203,20 +194,16 @@ TARGETS = [ROOT.user_hash, ADMIN.user_hash, MEMBER_B.user_hash, MEMBER_A.user_ha
 
 
 @pytest.mark.asyncio
-async def test_admin_bulk_deactivation_skips_root_self_and_foreign_users():
+async def test_admin_bulk_deactivation_denies_all_targets_before_writing():
     with _bulk(ADMIN) as seams:
         async with router_client(BULK) as client:
             response = await client.post(
                 "/admin/users/bulk-update", data={"user_hashes": TARGETS, "is_active": "false"}, headers=AUTH,
             )
 
-    assert response.status_code == 200, response.text
-    results = _results(response)
-    assert results[MEMBER_A.user_hash]["success"] is True
-    assert results[ROOT.user_hash]["error"] == "Root users are outside your administrative scope"
-    assert results[ADMIN.user_hash]["error"] == "Cannot deactivate your own account"
-    assert results[MEMBER_B.user_hash]["error"] == "User not in your administrative scope"
-    seams.set_status.assert_called_once_with(MEMBER_A.id, False)
+    assert response.status_code == 403, response.text
+    seams.set_status.assert_not_called()
+    seams.revoke.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -238,11 +225,11 @@ async def test_consumer_holding_manage_users_cannot_run_bulk_user_operations():
 
 
 @pytest.mark.asyncio
-async def test_admin_bulk_delete_is_scoped_revokes_sessions_and_reports_revocation_failures():
-    with _bulk(ADMIN, revoke=MagicMock(side_effect=RuntimeError("redis down"))) as seams:
+async def test_root_bulk_delete_preserves_protections_and_reports_revocation_failures():
+    with _bulk(ROOT, revoke=MagicMock(side_effect=RuntimeError("redis down"))) as seams:
         async with router_client(BULK) as client:
             response = await client.post(
-                "/admin/users/bulk-delete", data={"user_hashes": TARGETS, "confirm_deletion": "true"}, headers=AUTH,
+                "/admin/users/bulk-delete", data={"user_hashes": [ROOT.user_hash, MEMBER_A.user_hash], "confirm_deletion": "true"}, headers=AUTH,
             )
 
     assert response.status_code == 200, response.text
@@ -250,10 +237,8 @@ async def test_admin_bulk_delete_is_scoped_revokes_sessions_and_reports_revocati
     results = _results(response)
     assert results[MEMBER_A.user_hash]["success"] is True
     assert results[ROOT.user_hash]["error"] == "Cannot bulk delete root users"
-    assert results[ADMIN.user_hash]["error"] == "Cannot delete your own account"
-    assert results[MEMBER_B.user_hash]["error"] == "User not in your administrative scope"
     assert body["summary"]["protected_count"] == 1
-    seams.delete_user.assert_called_once_with(MEMBER_A.id, deleted_by=ADMIN.id)
+    seams.delete_user.assert_called_once_with(MEMBER_A.id, deleted_by=ROOT.id)
     seams.revoke.assert_called_once_with(MEMBER_A.id, reason="bulk_user_deleted")
     assert body["warnings"] == [{"user": MEMBER_A.user_hash, "warning": "Deleted, but session revocation failed"}]
 
@@ -290,8 +275,7 @@ async def test_user_type_routes_report_admin_project_assignments():
     extra = [
         (f"{USER_TYPES}.get_user_type_info", MagicMock(side_effect=_type_info)),
         (f"{USER_TYPES}.update_user_type", MagicMock(return_value=True)),
-        (f"{USER_TYPES}.list_users", MagicMock(return_value=[ADMIN])),
-        (f"{USER_TYPES}.count_users", MagicMock(return_value=1)),
+        (f"{USER_TYPES}.directory_page", MagicMock(return_value=([vars(ADMIN)], 1))),
     ]
     with directory(session_for(ROOT), extra=extra):
         async with router_client(USER_TYPES) as client:

@@ -43,7 +43,8 @@ from src.Util.Models import (
 )
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.db import validate_session, get_user_by_hash, create_root_user, create_admin_user, get_user_type, get_admin_project_assignments_with_details, update_user_type, is_root_user, is_admin_user, get_user_type_info, list_users, count_users, get_project_by_id, add_admin_to_project, remove_admin_from_project
-from src.Util.admin_scope import resolve_admin_scope, user_in_scope
+from src.Util.admin_scope import require_admin_scope, resolve_admin_scope, user_in_scope
+from src.Util.db.db_user_directory import directory_page, directory_type_counts
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError,
     NotFoundError, ConflictError, InternalError, ErrorCode
@@ -64,7 +65,7 @@ _ADMIN_HASH_DESCRIPTION = "Hash of the target user; must currently be an `admin`
 _PROJECT_ID_DESCRIPTION = "Internal project ID (the project's `id`, e.g. `proj-...`), not its hash."
 
 
-def _user_type_info_model(target_user, default_user_type: str = "consumer") -> UserTypeInfo:
+def _user_type_info_model(target_user, default_user_type: str = "consumer", *, scope=None) -> UserTypeInfo:
     """A user's type info; admin targets also get their project assignments (first = primary)."""
     info = get_user_type_info(target_user.id) or {}
     user_type = info.get("user_type") or default_user_type
@@ -72,6 +73,8 @@ def _user_type_info_model(target_user, default_user_type: str = "consumer") -> U
     assigned_projects = None
     if user_type == "admin":
         assigned_projects = get_admin_project_assignments_with_details(target_user.id) or []
+        if scope is not None and str(target_user.id) != scope.user_id:
+            assigned_projects = [row for row in assigned_projects if scope.allows_project(row["project_id"])]
 
     return UserTypeInfo(
         user_id=info.get("user_id", target_user.id),
@@ -345,7 +348,8 @@ async def get_user_type_information(
 
     # Access control: root reads anyone; admin users read themselves and non-root users
     # who reach one of their assigned projects.
-    if not user_in_scope(resolve_admin_scope(current_user.id), target_user.id, target_user.user_type):
+    scope = resolve_admin_scope(current_user.id)
+    if not user_in_scope(scope, target_user.id, target_user.user_type):
         raise AuthorizationError(
             message="Access denied to user outside your project",
             error_code=ErrorCode.ACCESS_DENIED,
@@ -354,7 +358,7 @@ async def get_user_type_information(
 
     return UserTypeInfoResponse(
         success=True,
-        user_type_info=_user_type_info_model(target_user)
+        user_type_info=_user_type_info_model(target_user, scope=scope)
     )
 
 
@@ -453,27 +457,11 @@ async def update_user_type_endpoint(
     )
 
 
-def _users_of_type_in_projects(user_type: str, project_hashes: List[str]) -> list:
-    """Active users of ``user_type`` reaching any of ``project_hashes``, deduplicated, by username."""
-    page_size = 500
-    found = {}
-    for project_hash in project_hashes:
-        offset = 0
-        while True:
-            page = list_users(limit=page_size, offset=offset, user_type_filter=user_type, project_filter=project_hash)
-            for user in page:
-                found.setdefault(user.user_hash, user)
-            if len(page) < page_size:
-                break
-            offset += page_size
-    return sorted(found.values(), key=lambda user: (user.username or "").lower())
-
-
 @router.get("/users/{user_type}", response_model=ListUsersByTypeResponse)
 async def list_users_by_type(
         user_type: Annotated[str, Path(description="User type to list: `root`, `admin`, or `consumer`.")],
-        limit: Annotated[int, Query(description="Page size; values above 100 are capped to 100.")] = 50,
-        offset: Annotated[int, Query(description="Number of users to skip.")] = 0,
+        limit: Annotated[int, Query(ge=1, description="Page size; values above 100 are capped to 100.")] = 50,
+        offset: Annotated[int, Query(ge=0, description="Number of users to skip.")] = 0,
         current_user=Depends(require_root_or_admin_user)
 ) -> ListUsersByTypeResponse:
     """
@@ -491,7 +479,7 @@ async def list_users_by_type(
     restricted to (`null` for root), and `pagination.total` / `has_more` use the
     restricted count; for root they use the global count for the type. Admin
     results are sorted by username. Admin users with at least one project
-    assignment carry `assigned_projects` (all assignments). `400` for an
+    assignment carry `assigned_projects` (assignments visible to the caller). `400` for an
     unknown `user_type` (`VAL_3012`).
     """
     # Validate user type
@@ -506,54 +494,24 @@ async def list_users_by_type(
     if limit > 100:
         limit = 100
 
-    # Access control for admin users
+    scope = require_admin_scope(resolve_admin_scope(current_user.id))
+    if not scope.is_root and user_type == "root":
+        raise AuthorizationError("Root access required to list root users", ErrorCode.INSUFFICIENT_PERMISSIONS)
     project_filter = None
-    if not is_root_user(current_user.id) and is_admin_user(current_user.id):
-        if user_type == 'root':
-            raise AuthorizationError(
-                message="Admin users cannot list root users",
-                error_code=ErrorCode.INSUFFICIENT_PERMISSIONS,
-                details={"required_user_type": "root"}
-            )
-
-        # Admin users only see users who reach one of their assigned projects. The list
-        # procedure filters on a project name or hash (not an id), one project at a time.
-        project_filter = [
-            assignment["project_hash"]
-            for assignment in get_admin_project_assignments_with_details(current_user.id) or []
-            if assignment.get("project_hash")
-        ]
-        scoped_users = _users_of_type_in_projects(user_type, project_filter)
-        users = scoped_users[offset:offset + limit]
-        total_count = len(scoped_users)
-    else:
-        users = list_users(limit=limit, offset=offset, user_type_filter=user_type)
-        total_count = count_users(user_type=user_type)
-
-    # Build response data
+    if not scope.is_root:
+        project_filter = [r["project_hash"] for r in get_admin_project_assignments_with_details(current_user.id) or []
+                          if scope.allows_project(r["project_id"])]
+    users, total_count = directory_page(scope, user_type=user_type, limit=limit, offset=offset, include_self=False)
     user_list = []
     for user in users:
-        user_info = {
-            "user_hash": user.user_hash,
-            "username": user.username,
-            "email": user.email,
-            "user_type": user.user_type,
-            "created_at": user.created_at,
-            "is_active": user.is_active
-        }
-
-        if user.user_type == 'admin':
-            assignments = get_admin_project_assignments_with_details(user.id) or []
-            user_info["assigned_projects"] = [
-                {
-                    "project_id": str(assignment["project_id"]),
-                    "project_hash": assignment["project_hash"],
-                    "project_name": assignment["project_name"],
-                }
-                for assignment in assignments
+        item = {key: user[key] for key in ("user_hash", "username", "email", "user_type", "created_at", "is_active")}
+        if user["user_type"] == "admin":
+            item["assigned_projects"] = [
+                {key: row[key] for key in ("project_id", "project_hash", "project_name")}
+                for row in get_admin_project_assignments_with_details(user["id"]) or []
+                if scope.allows_project(row["project_id"])
             ]
-
-        user_list.append(user_info)
+        user_list.append(item)
 
     pagination = PaginationInfo(
         limit=limit,
@@ -587,16 +545,14 @@ async def get_user_type_statistics(
     (`AUTHZ_2002`).
 
     **Responses:** `200` with `statistics`: `total_users`, per-type `count`
-    and `percentage`, static `system_info`, and `scope`. Counts are always
-    system-wide, also for admins; for admin callers `scope` only names their
-    primary assigned project (`type: project_admin`), for root it is
-    `global_root`.
+    and `percentage`, static `system_info`, and `scope`. Root receives global counts. Admins receive counts of distinct users reachable through their current assigned projects.
     """
-    # Get basic counts
-    total_users = count_users()
-    root_count = count_users(user_type='root')
-    admin_count = count_users(user_type='admin')
-    consumer_count = count_users(user_type='consumer')
+    scope = require_admin_scope(resolve_admin_scope(current_user.id))
+    counts = directory_type_counts(scope)
+    root_count = counts.get("root", 0)
+    admin_count = counts.get("admin", 0)
+    consumer_count = counts.get("consumer", 0)
+    total_users = sum(counts.values())
 
     stats = {
         "total_users": total_users,
@@ -626,7 +582,7 @@ async def get_user_type_statistics(
     }
 
     # Add project scope info for admin users
-    if not is_root_user(current_user.id) and is_admin_user(current_user.id):
+    if not scope.is_root:
         assignments = get_admin_project_assignments_with_details(current_user.id)
         stats["scope"] = {"type": "project_admin", "assigned_projects": assignments}
     else:

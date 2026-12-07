@@ -87,7 +87,7 @@ confirms. Building a team from scratch, contractor access and multi-domain teams
 Goal: explain every user who can access a project.
 
 ```bash
-# 1. Every user with access (root users included)
+# 1. Members visible to the caller (root accounts are visible to root)
 curl "http://localhost:8000/projects/$PROJECT_HASH/members?limit=100" \
   -H "Authorization: Bearer $TOKEN"
 

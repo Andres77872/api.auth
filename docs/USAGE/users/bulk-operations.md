@@ -8,22 +8,9 @@ change roles and group membership and are covered in
 
 ## Authorization
 
-Both routes take an access token of a **root or admin user** whose session permissions include
-`admin` or `manage_users`; otherwise they return `403` (`AUTHZ_2002`). Root and admin sessions carry
-these permissions. A consumer is refused even when their global role carries one of these names.
-
-Each target is then checked on its own, and a refused target fails in `results` without being
-changed:
-
-- Nobody may deactivate or delete their own account (`Cannot deactivate your own account`,
-  `Cannot delete your own account`).
-- Admins may only touch non-root users who reach one of the projects they are assigned to
-  administer (`Root users are outside your administrative scope`,
-  `User not in your administrative scope`). This is the same assigned-scope model as search and
-  reset-password ([Caller rules](reference.md#caller-rules)).
-- Root may change any other user, including other root users, in bulk update.
-
-Changing `user_type` in bulk additionally requires a root caller (`403`, `AUTHZ_2002`).
+Both routes require a live root account. Other callers receive `403` before any target is changed.
+Root may update other accounts, including other root accounts. The caller cannot deactivate or
+delete itself, and bulk deletion protects every root account.
 
 ## Request format
 
@@ -36,21 +23,20 @@ repeating them: `user_hashes=usr-a&user_hashes=usr-b`.
 
 ```bash
 curl -X POST "http://localhost:8000/admin/users/bulk-update" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "user_hashes=$USER_A&user_hashes=$USER_B&is_active=false"
 ```
 
 | Field | Required | Notes |
 | --- | --- | --- |
 | `user_hashes` | Yes | 1 to 100 user hashes; repeat the field |
-| `is_active` | One of the two | `false` deactivates. `true` cannot reactivate anyone (see below) |
+| `is_active` | One of the two | `false` deactivates. `true` reactivates an existing account |
 | `user_type` | One of the two | `root`, `admin` or `consumer`; root callers only. No admin project is assigned |
 | `force_password_reset` | No | Not supported: any value returns `400`. Use `POST /users/{user_hash}/reset-password` or `POST /auth/password/change` |
 
 Per-user behavior:
 
-- Targets are looked up among **active** users only. An unknown or inactive hash is reported as
-  `User not found`, so `is_active=true` cannot reactivate a deactivated account.
+- Reactivation includes inactive users in the lookup. Unknown hashes are reported as `User not found`.
 - A user deactivated here has their sessions and refresh tokens revoked. Group memberships are left
   as they are.
 - `user_type` changes only the type, like `PATCH /users/{user_hash}/type`: a new admin gets no
@@ -66,7 +52,7 @@ Per-user behavior:
 
 ```bash
 curl -X POST "http://localhost:8000/admin/users/bulk-delete" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   -d "user_hashes=$USER_A&user_hashes=$USER_B&confirm_deletion=true"
 ```
 
@@ -138,19 +124,19 @@ user failed. Read `summary` and `results`.
 | `400` | `VAL_3002` | Update with neither `is_active` nor `user_type` |
 | `400` | `VAL_3001` | Delete without `confirm_deletion=true`; update with `force_password_reset` (field not supported) |
 | `401` | `AUTH_1003` | Missing, invalid or expired access token |
-| `403` | `AUTHZ_2002` | Caller is not a root or admin user, session lacks `admin`/`manage_users`, or a non-root caller sent `user_type` |
+| `403` | `AUTHZ_2002` | Root required |
 | `422` | `VAL_3001` | `user_hashes` missing |
 
 ## Bulk versus single-user routes
 
 | Check | Single-user routes | Bulk routes |
 | --- | --- | --- |
-| Admin project scoping | Overlap (projects the admin reaches) | Assigned scope (projects the admin administers) |
+| Caller | Root | Root |
 | Refuses the caller's own account | Yes (status, delete) | Yes (deactivation, delete) |
 | Protects root users from admins | Yes | Yes |
 | Protects root users from root | No | Delete only |
 | Revokes sessions | Immediately | Immediately |
-| Can reactivate | No | No |
+| Can reactivate | Yes | Yes |
 
 A refused target makes a single-user route answer `400` or `403`; in bulk it is one failed entry in
 `results` while the rest of the batch proceeds.

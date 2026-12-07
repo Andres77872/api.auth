@@ -41,7 +41,7 @@ permission group to the user's user group or directly to the user will not work.
 
 ## Delegate the `/permissions` admin routes to a team
 
-**Goal:** let a support team manage user-group and direct assignments without giving it `/roles`
+**Goal:** let a support team manage user-group assignments without giving it `/roles`
 write access.
 
 The `/permissions` admin guard accepts `manage_roles` from any source, while the `/roles` guard and
@@ -72,7 +72,7 @@ session-based guards accept it only from the role.
      -H "Authorization: Bearer $USER_TOKEN"
    ```
 
-The member can now call every `/permissions` admin route. `POST /roles` and
+The member can now manage ordinary assignments to user groups. Direct account changes require root. `POST /roles` and
 `/admin/project-groups` still return `403`.
 
 Team members cannot widen or narrow the delegation themselves: assigning or removing
@@ -86,17 +86,17 @@ Team members cannot widen or narrow the delegation themselves: assigning or remo
 ```bash
 # 1. Assign with a reason
 curl -X POST "http://localhost:8000/permissions/users/$USER_HASH/permission-groups" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $ROOT_TOKEN" \
   --data-urlencode "permission_group_hash=$REPORTING_PG_HASH" \
   --data-urlencode "notes=Q3 audit, remove after close"
 
 # 2. Confirm it and read the notes back
 curl "http://localhost:8000/permissions/users/$USER_HASH/permission-groups" \
-  -H "Authorization: Bearer $TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 3. Remove it
 curl -X DELETE "http://localhost:8000/permissions/users/$USER_HASH/permission-groups/$REPORTING_PG_HASH" \
-  -H "Authorization: Bearer $TOKEN"
+  -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
 A direct assignment does not change the user's auth-time permissions. Use it for records that

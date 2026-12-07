@@ -8,7 +8,9 @@ from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone
 
 import pytest
+import pymysql
 
+from src.Util.error_handler import DatabaseError
 from src.Util.db.db_audit_analytics import (
     get_audit_logs,
     count_audit_logs,
@@ -40,6 +42,17 @@ def _make_mock_connection(cursor):
 # ─── get_audit_logs ─────────────────────────────────────────────────────────
 
 class TestGetAuditLogs:
+    @pytest.mark.parametrize("projects", [frozenset(), frozenset({"assigned"})])
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_missing_scoped_procedure_does_not_retry_globally(self, get_connection, projects):
+        cur = _make_mock_cursor()
+        cur.callproc.side_effect = pymysql.OperationalError(1305, "Missing scoped procedure")
+        get_connection.return_value = _make_mock_connection(cur)
+        with pytest.raises(DatabaseError):
+            get_audit_logs(allowed_projects=projects)
+        cur.callproc.assert_called_once()
+        assert cur.callproc.call_args.args[0] == "sp_get_audit_logs_scoped"
+
     @patch("src.Util.db.db_audit_analytics.get_connection")
     def test_calls_sp_with_correct_args(self, mock_get_conn):
         cur = _make_mock_cursor(fetchall_rows=[])

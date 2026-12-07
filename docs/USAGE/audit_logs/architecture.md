@@ -26,7 +26,7 @@ IP and user agent in a context variable for activity logging. It is not register
 | Table | Key columns | Notes |
 | --- | --- | --- |
 | `api_audit_log` | `id` (`audit-{uuid}`), `request_id`, `http_method`, `endpoint_path`, `user_id`, `user_type`, `session_id`, `auth_method`, request and response bodies, headers and sizes, timestamps, `duration_ms`, `client_ip`, `is_success`, `error_code`, `project_id`, `tags`, `security_event` | Defined in `schemas/tables/02_create_tables.sql`. Indexed by time, user, endpoint, status, success, project, request ID and security flag. `auth_method` (`session`, `api_key`, `anonymous`, `email_link`, `webhook`, `oauth`) and headers are stored but no read route returns them. |
-| `activity_logs` | `id`, `user_id`, `activity_type` (`VARCHAR(50)`), `activity_catalog_id`, `details` (text), `project_id`, `user_group_id`, `target_user_id`, `ip_address`, `user_agent`, `metadata`, `severity_level` (`info`, `warning`, `critical`), `created_at` | Defined in `schemas/tables/08_activity_logging_tables.sql`. Application rows use `act-{32 hex}` IDs; trigger rows use `act-log-{uuid}`. |
+| `activity_logs` | `id`, `user_id`, `activity_type` (`VARCHAR(50)`), `activity_catalog_id`, `details` (text), `project_id`, `affected_project_id`, `user_group_id`, `target_user_id`, `ip_address`, `user_agent`, `metadata`, `severity_level` (`info`, `warning`, `critical`), `created_at` | Defined in `schemas/tables/08_activity_logging_tables.sql`. Application rows use `act-{32 hex}` IDs; trigger rows use `act-log-{uuid}`. |
 | `activity_catalog` | `id` (`act-cat-NNN`), `activity_code`, `activity_name`, `activity_category`, `severity_level`, `requires_audit`, `is_active` | 111 seeded rows; the source of each type's severity |
 | `permission_audit_log` | Permission change history | Written only by `sp_log_permission_change`, which the application does not call |
 | `email_messages` | Outbox ledger | Owned by the [email suite](../email/architecture.md); read here through `GET /admin/email/logs` |
@@ -49,11 +49,20 @@ Two different notions exist:
 
 ## Access model
 
-Every audit route calls a user-type check (`_check_admin_access` in `src/routes/audit_logs.py`,
-an inline copy in `src/routes/admin_dashboard.py`): root or admin user type, otherwise `403`
-`AUTHZ_2001`. There is no project filter on any query, so admins see all projects. The routes do
-not use `verify_admin_access`, so a consumer holding an `admin` permission through a global role
-is refused here, unlike on some other admin routes.
+Audit routes resolve the caller's current identity and assigned projects in MySQL. Both log
+tables carry a nullable `affected_project_id`. Project operations, API-key operations, project cache cleanup and project OAuth binding changes
+record the verified resource's project. Cross-project, platform and unverified events retain a null owner and
+are visible only to root. API request rows retain the session's `project_id` independently.
+
+Apply `python scripts/schema_sync.py --apply --verify` to an existing installation.
+The migration adds the ownership columns, timestamp indexes, scoped procedures and triggers.
+Existing records retain null ownership. Each scoped reader filters in SQL before counting,
+sorting or limiting results. The email delivery ledger and global dashboard require root.
+
+Session routes use the authenticated session for actor attribution, including when a caller also
+supplies an API key. Key-authenticated routes record the validated key owner. A database read
+failure returns a server error. Exports read their bounded result before sending attachment
+headers, so clients can distinguish an unavailable history from a successful empty export.
 
 ## Design decisions and limits
 

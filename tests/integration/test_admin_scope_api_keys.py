@@ -33,6 +33,7 @@ KEYS = [
     _key("k2", MEMBER_A, PROJECT_B),
     _key("k3", MEMBER_B, PROJECT_B),
     _key("k4", CONSUMER_ADMIN, PROJECT_A),
+    _key("k5", ROOT, PROJECT_A),
 ]
 
 
@@ -43,8 +44,8 @@ def _page(rows, limit, offset):
 def _seams():
     by_user = MagicMock(side_effect=lambda owner_user_id, limit=50, offset=0: _page(
         [k for k in KEYS if k["owner_user_id"] == owner_user_id], limit, offset))
-    by_project = MagicMock(side_effect=lambda project_id, limit=50, offset=0, active_only=False: _page(
-        [k for k in KEYS if k["project_id"] == project_id], limit, offset))
+    by_project = MagicMock(side_effect=lambda project_id, limit=50, offset=0, active_only=False, include_root=True: _page(
+        [k for k in KEYS if k["project_id"] == project_id and (include_root or k["owner_user_id"] != ROOT.id)], limit, offset))
     return [(f"{API_KEYS}.list_user_api_keys", by_user), (f"{API_KEYS}.list_project_api_keys", by_project)]
 
 
@@ -121,3 +122,28 @@ async def test_user_key_listing_route_is_scoped_too():
     assert admin.status_code == 200, admin.text
     assert _ids(admin) == ["k1"]
     assert admin.json()["data"]["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_cannot_issue_or_manage_root_owned_credentials():
+    record = {**_key("k5", ROOT, PROJECT_A), "owner_user_type": "root"}
+    writers = {name: MagicMock() for name in ("create_api_key", "update_api_key", "revoke_api_key_with_cache_invalidation")}
+    seams = [
+        (f"{API_KEYS}._require_recent_reauth_for_admin_api_key_mutation", MagicMock()),
+        (f"{API_KEYS}.get_api_key_by_public_id", MagicMock(return_value=record)),
+        *((f"{API_KEYS}.{name}", writer) for name, writer in writers.items()),
+    ]
+    with directory(session_for(ADMIN), extra=seams):
+        async with router_client(API_KEYS) as client:
+            for method, path, data in [
+                ("POST", "/api-keys", {"user_hash": ROOT.user_hash, "project_hash": PROJECT_A.project_hash}),
+                ("GET", "/api-keys/k5", None),
+                ("PUT", "/api-keys/k5", {"name": "renamed"}),
+                ("DELETE", "/api-keys/k5", None),
+            ]:
+                response = await client.request(method, path, data=data, headers=AUTH)
+                assert response.status_code == 403, (method, response.text)
+    for writer in writers.values():
+        writer.assert_not_called()
+    response = await _list(ADMIN, user_hash=ROOT.user_hash, project_hash=PROJECT_A.project_hash)
+    assert response.status_code == 403

@@ -289,7 +289,7 @@ for provisioning and backup requirements.
 | `sp_get_user_groups_for_project` | Get all user groups with project access |
 | `sp_get_projects_for_user_group` | Get all projects accessible by user group |
 
-### Projects (`03_projects.sql`) - 19 Procedures
+### Projects (`03_projects.sql`) - 20 Procedures
 
 | Procedure | Description |
 |-----------|-------------|
@@ -306,6 +306,7 @@ for provisioning and backup requirements.
 | `sp_get_recent_projects_count` | Count recent projects |
 | `sp_get_project_statistics` | Detailed project statistics |
 | `sp_get_project_members` | Get all users with project access |
+| `sp_get_project_members_paginated_scoped` | Filter roster rows and totals by root visibility before pagination |
 | `sp_get_admin_assigned_projects` | Get admin's accessible projects |
 | `sp_check_admin_multi_project_access` | Check admin project access |
 | `sp_get_admin_project_assignments_with_details` | Get admin assignments with access path |
@@ -484,7 +485,7 @@ definition. Additional authoritative procedure families are:
 
 | File | Procedures | Domain |
 |------|-----------:|--------|
-| `13_api_keys.sql` | 8 | API-key lifecycle and validation |
+| `13_api_keys.sql` | 9 | API-key lifecycle and validation |
 | `15_external_accounts.sql` | 5 | External identity linking |
 | `16_patreon_entitlements.sql` | 21 | Patreon link/entitlement facts |
 | `17_billing_provider_facts.sql` | 17 | Provider-neutral billing facts |
@@ -736,7 +737,7 @@ as a known schema/runtime gap before enabling billing activity persistence.
 - **Collation**: utf8mb4_unicode_ci
 - **Tables**: 84 CREATE TABLE declarations (the coordination table is declared in core and catch-up setup)
 - **Indexes**: 77 explicit `CREATE INDEX` / `CREATE UNIQUE INDEX` statements
-- **Stored Procedures**: 322
+- **Stored Procedures**: 332
 - **Functions**: 1
 - **Views**: 18
 - **Triggers**: 143 total, including 19 group-scope coordination triggers

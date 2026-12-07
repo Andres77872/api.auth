@@ -24,6 +24,8 @@ PYTEST_PLUGIN_ARGS=(
 )
 
 declare -A REAL_DB_ONLY_TARGETS=(
+  ["tests/integration/test_admin_scope_boundaries_real_db.py"]=1
+  ["tests/integration/test_admin_visibility_real_db.py"]=1
   ["tests/integration/test_assistant_mysql_real_db.py"]=1
   ["tests/integration/test_slice22_real_access_resolution.py"]=1
   ["tests/integration/test_slice23_soft_delete_cascades.py"]=1

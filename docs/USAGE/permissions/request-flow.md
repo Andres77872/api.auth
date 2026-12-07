@@ -44,7 +44,8 @@ request ─► middleware ─► HTTPBearerOrCookie ─► validate_session
    assignments, following only active roles, user groups, permission groups, links, and permissions.
    `false`, or an error during the check: `403` `AUTHZ_2002`.
 
-The guard is a FastAPI dependency, so it runs before any path lookup.
+This guard applies to user-group and catalog management. Direct account writes check current
+root authority. Direct account reads and reverse user listings use current administrative scope.
 
 ## Assigning a permission group
 
@@ -66,7 +67,7 @@ Example: `POST /permissions/admin/user-groups/{group_hash}/permission-groups`.
 
 No cache is invalidated: the assignment is not part of any auth-time set.
 
-The direct-user variant resolves the target with `get_user_by_hash` (active users only, `404`
+The direct-user variant checks live root authority before it resolves the target with `get_user_by_hash` (active users only, `404`
 `NF_4001`) and calls `sp_assign_permission_group_to_user`, which also overwrites `notes`. Removals call
 `sp_remove_permission_group_from_user_group` or `sp_remove_permission_group_from_user`, which set
 `is_active = FALSE`, `removed_at`, and `removed_by` on an active row; the route answers `200` whether

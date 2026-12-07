@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import FastAPI, Form, Request
 from fastapi.testclient import TestClient
 import pytest
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from src.middleware.api_audit import APIAuditMiddleware
 from src.middleware.auth_context import AuthContextMiddleware
@@ -31,6 +31,11 @@ def body_client():
     @app.post("/form")
     async def form(value: str = Form(...)):
         return {"value": value}
+
+    @app.post("/verified-project/{status}")
+    async def verified_project(request: Request, status: int):
+        request.state.audit_affected_project_id = "server-resolved-project"
+        return JSONResponse({}, status_code=status)
 
     @app.post("/export")
     async def export(request: Request):
@@ -58,6 +63,17 @@ def body_client():
          patch("src.middleware.request_validation.logger", new=AsyncMock()):
         with TestClient(app) as client:
             yield client, start, finish, events, states
+
+
+@pytest.mark.parametrize(("path", "owner"), [
+    ("/consume", None),
+    ("/verified-project/200", "server-resolved-project"),
+    ("/verified-project/403", None),
+])
+def test_only_successful_server_resolved_resources_own_request_audits(body_client, path, owner):
+    client, _, finish, _, _ = body_client
+    client.post(path, json={"affected_project_id": "client-project"}, params={"project_id": "client-project"})
+    assert finish.call_args.kwargs["affected_project_id"] == owner
 
 
 def test_small_json_is_redacted_on_completion_without_delaying_audit_start(body_client):
