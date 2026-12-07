@@ -106,7 +106,7 @@ class ExternalIdentity:
     email_verified: bool = False
     email_trust: str = EMAIL_TRUST_UNVERIFIED
     display_name: str | None = field(default=None, repr=False)
-    attributes: Mapping[str, str] = field(default_factory=dict)
+    attributes: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)

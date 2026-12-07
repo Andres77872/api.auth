@@ -114,7 +114,13 @@ def test_registry_is_explicit_and_unknown_types_fail_closed():
 
 
 def test_identity_and_secret_objects_never_expose_sensitive_values_in_repr():
-    identity = ExternalIdentity(provider_type="google", identity_namespace="google", subject="sub-SENTINEL", email="e-SENTINEL@x.test")
+    identity = ExternalIdentity(
+        provider_type="google",
+        identity_namespace="google",
+        subject="sub-SENTINEL",
+        email="e-SENTINEL@x.test",
+        attributes={"hd": "hd-SENTINEL.test"},
+    )
     assert "SENTINEL" not in repr(identity)
     assert "SENTINEL" not in repr(ConnectionSecrets(client_secret="cs-SENTINEL", signing_key="sk-SENTINEL"))
     assert "SENTINEL" not in repr(TokenResponse({"access_token": "at-SENTINEL", "id_token": "it-SENTINEL"}))
@@ -136,9 +142,53 @@ def test_identity_namespaces_follow_the_subject_scope_of_each_provider():
 def test_google_connection_validation():
     adapter = GoogleAdapter()
     assert adapter.validate_connection(_connection("google")) == []
+    assert adapter.validate_connection(_connection("google", restrictions={"hosted_domains": []})) == []
+    assert adapter.validate_connection(_connection("google", restrictions={"hosted_domains": ["*"]})) == []
+    assert adapter.validate_connection(_connection("google", restrictions={"hosted_domains": ["Acme.Test", "sub.acme.test"]})) == []
     assert adapter.validate_connection(_connection("google", scopes="openid email profile"))
     assert adapter.validate_connection(_connection("google", client_id=""))
-    assert adapter.validate_connection(_connection("google", restrictions={"hosted_domains": ["bad domain/x"]}))
+    for bad_domains in (
+        ["bad domain/x"],
+        ["*.acme.test"],
+        ["@acme.test"],
+        ["acme.test."],
+        ["acme.test", "*"],
+        [""],
+        [123],
+        123,
+        {"domain": "acme.test"},
+    ):
+        assert adapter.validate_connection(_connection("google", restrictions={"hosted_domains": bad_domains}))
+
+
+def test_google_enforce_restrictions_requires_verified_hd_when_restricted_and_preserves_public_connections():
+    adapter = GoogleAdapter()
+    public_default = _connection("google")
+    public_wildcard = _connection("google", restrictions={"hosted_domains": ["*"]})
+    restricted = _connection("google", restrictions={"hosted_domains": ["Acme.Test", "subsidiary.test"]})
+
+    eligible = adapter.identity_from_claims(restricted, {"sub": "s1", "email": "a@acme.test", "email_verified": True, "hd": "ACME.test"})
+    other_workspace = adapter.identity_from_claims(restricted, {"sub": "s2", "email": "b@other.test", "email_verified": True, "hd": "other.test"})
+    consumer = adapter.identity_from_claims(restricted, {"sub": "s3", "email": "c@gmail.com", "email_verified": True})
+    consumer_with_corp_email = adapter.identity_from_claims(restricted, {"sub": "s4", "email": "d@acme.test", "email_verified": True})
+
+    # Public connections allow both Workspace and consumer accounts.
+    for public_conn in (public_default, public_wildcard):
+        for identity in (eligible, other_workspace, consumer, consumer_with_corp_email):
+            adapter.enforce_restrictions(public_conn, identity)
+
+    # Restricted connections allow only matching verified Workspace hd claims.
+    adapter.enforce_restrictions(restricted, eligible)
+    for ineligible in (other_workspace, consumer, consumer_with_corp_email):
+        with pytest.raises(OAuthIdentityError) as excinfo:
+            adapter.enforce_restrictions(restricted, ineligible)
+        assert excinfo.value.failure == OAuthFailure.RESTRICTION_DENIED
+
+    # Malformed runtime restrictions fail closed as misconfigured instead of opening access.
+    for broken in ({"hosted_domains": ["acme.test", "*"]}, {"hosted_domains": 123}, {"hosted_domains": [""]}):
+        with pytest.raises(OAuthIdentityError) as excinfo:
+            adapter.enforce_restrictions(_connection("google", restrictions=broken), eligible)
+        assert excinfo.value.failure == OAuthFailure.PROVIDER_MISCONFIGURED
 
 
 # ──────────────────────────────────────────────────────────────────── microsoft

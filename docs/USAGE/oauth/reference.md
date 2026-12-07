@@ -372,7 +372,7 @@ compiled in except for `oidc`.
 
 | Type | Subject | Identity namespace | Default scopes | Scope rule | Options | E-mail |
 | --- | --- | --- | --- | --- | --- | --- |
-| `google` | `sub` | `google` | `openid email` | Exactly `openid email` | `restrictions.hosted_domains` (Workspace `hd` allow-list; empty or `*` allows every account); `provider_params.google_auth_cross_check` (default `true`) | Verified |
+| `google` | `sub` | `google` | `openid email` | Exactly `openid email` | `restrictions.hosted_domains` (Workspace `hd` allow-list; empty or sole `*` allows every account; explicit domains require a verified matching `hd` claim and reject accounts without one); `provider_params.google_auth_cross_check` (default `true`) | Verified |
 | `github` | Numeric account `id` | `github` | `read:user user:email` | Must include `read:user` and `user:email`; `read:org` when `restrictions.orgs` is set | `restrictions.orgs` (organization logins) | Verified: primary and verified address only |
 | `discord` | `id` | `discord` | `identify email` | Must include `identify` | — | Verified when Discord marks it verified |
 | `microsoft` | `oid` | `microsoft:<tid>` | `openid profile email` | Must include `openid` and `profile` | `provider_params.tenant` (tenant GUID, `common`, `organizations` or `consumers`; default `common`); `restrictions.tenant_ids` | Administrator-controlled, never trusted |

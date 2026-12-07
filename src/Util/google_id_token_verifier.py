@@ -20,12 +20,24 @@ import email.utils
 import hashlib
 import hmac
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 
 MAX_JWKS_CACHE_TTL_SECONDS = 3600
+_HOSTED_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+@dataclass(frozen=True)
+class HostedDomainPolicy:
+    """Normalized Google Workspace hosted-domain restriction policy."""
+
+    restricted: bool
+    allowed_domains: frozenset[str] = frozenset()
 
 
 class GoogleIDTokenValidationError(RuntimeError):
@@ -93,19 +105,78 @@ def resolve_jwks_cache_ttl_seconds(headers: Mapping[str, Any] | None, *, default
     return max(1, min(int(default_seconds), MAX_JWKS_CACHE_TTL_SECONDS))
 
 
-def _hosted_domain_allowed(hd: str, allowed_hosted_domains: Sequence[str]) -> bool:
-    """Whether a Google Workspace hosted-domain (``hd``) claim may sign in.
+def parse_hosted_domains_policy(raw_domains: Any) -> tuple[HostedDomainPolicy | None, list[str]]:
+    """Parse and validate a Google ``hosted_domains`` policy.
 
-    Open by default: an empty allow-list permits any ``hd`` so the general public
-    (including Workspace accounts) can log in. A non-empty allow-list *restricts*
-    sign-in to those domains — ``"*"`` permits any ``hd``; otherwise the ``hd`` must
-    match a configured domain (case-insensitive), and non-matching domains are
-    rejected with a propagated ``OAUTH_WORKSPACE_DENIED``.
+    Open by default: ``None``, an empty collection, an empty string, or the sole
+    wildcard ``"*"`` configures public sign-in (allowing both consumer Google
+    accounts without an ``hd`` claim and Workspace accounts from any domain).
+    Any non-empty set of explicit domain names restricts access to identities
+    carrying a verified matching ``hd`` claim.
+
+    Malformed configurations (unsupported types, blank entries, invalid domain
+    syntax, or combining ``"*"`` with specific domains) return problems and a
+    ``None`` policy so callers fail closed.
     """
-    allowed = {str(d).strip().lower() for d in allowed_hosted_domains if str(d).strip()}
-    if not allowed:
+
+    if raw_domains is None:
+        return HostedDomainPolicy(restricted=False), []
+
+    if isinstance(raw_domains, str):
+        if raw_domains == "":
+            return HostedDomainPolicy(restricted=False), []
+        items: list[Any] = raw_domains.split(",")
+    elif isinstance(raw_domains, (list, tuple, set, frozenset)):
+        items = list(raw_domains)
+        if not items:
+            return HostedDomainPolicy(restricted=False), []
+    else:
+        return None, ["hosted_domains must be a list of domain strings"]
+
+    problems: list[str] = []
+    normalized: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            problems.append("hosted_domains entries must be strings")
+            continue
+        candidate = item.strip().lower()
+        if not candidate:
+            problems.append("hosted_domains contains an empty domain entry")
+            continue
+        if candidate == "*":
+            normalized.add("*")
+            continue
+        if len(candidate) > 253 or not _HOSTED_DOMAIN_RE.fullmatch(candidate):
+            problems.append(f"hosted domain is malformed: {item.strip()}")
+            continue
+        normalized.add(candidate)
+
+    if "*" in normalized and len(normalized) > 1:
+        problems.append("hosted_domains cannot combine '*' with specific domains")
+
+    if problems:
+        return None, problems
+    if normalized == {"*"}:
+        return HostedDomainPolicy(restricted=False, allowed_domains=frozenset({"*"})), []
+    return HostedDomainPolicy(restricted=True, allowed_domains=frozenset(normalized)), []
+
+
+def _hosted_domain_allowed(hd: Any, allowed_hosted_domains: Any) -> bool:
+    """Whether a Google ID token's ``hd`` claim satisfies ``allowed_hosted_domains``.
+
+    Open by default: an empty allow-list or sole ``"*"`` permits any account
+    (including Workspace accounts and consumer accounts without ``hd``). A
+    restricted allow-list requires a verified non-empty string ``hd`` claim
+    matching one of the configured domains (case-insensitive).
+    """
+    policy, problems = parse_hosted_domains_policy(allowed_hosted_domains)
+    if problems or policy is None:
+        return False
+    if not policy.restricted:
         return True
-    return "*" in allowed or str(hd).strip().lower() in allowed
+    if not isinstance(hd, str) or not hd or hd != hd.strip():
+        return False
+    return hd.lower() in policy.allowed_domains
 
 
 def _audience_matches(actual: Any, expected: str) -> bool:
@@ -153,9 +224,21 @@ def validate_google_claims(
         raise GoogleIDTokenValidationError("Google ID token issued in the future", failure="token_expired")
     if not hmac.compare_digest(str(normalized.get("nonce") or ""), str(expected_nonce or "")):
         raise GoogleIDTokenValidationError("Google ID token nonce mismatch", failure="nonce_mismatch")
-    hd = normalized.get("hd")
-    if hd and not _hosted_domain_allowed(str(hd), allowed_hosted_domains):
-        raise GoogleIDTokenValidationError("Workspace hosted-domain accounts are not allowed", failure="restriction_denied")
+    policy, policy_problems = parse_hosted_domains_policy(allowed_hosted_domains)
+    if policy_problems or policy is None:
+        raise GoogleIDTokenValidationError(
+            "Google hosted-domain restriction is misconfigured",
+            failure="provider_misconfigured",
+        )
+    raw_hd = normalized.get("hd")
+    if raw_hd is not None and not isinstance(raw_hd, str):
+        raise GoogleIDTokenValidationError("Google ID token hd claim must be a string", failure="id_token_invalid")
+    if policy.restricted:
+        if not raw_hd or raw_hd != raw_hd.strip() or raw_hd.lower() not in policy.allowed_domains:
+            raise GoogleIDTokenValidationError(
+                "Workspace hosted-domain policy is not satisfied",
+                failure="restriction_denied",
+            )
     if not normalized.get("sub"):
         raise GoogleIDTokenValidationError("Google ID token subject is missing", failure="subject_missing")
     if "email_verified" in normalized and not isinstance(normalized.get("email_verified"), bool):
@@ -167,7 +250,7 @@ def assert_google_auth_claims_agree(
     local_claims: Mapping[str, Any],
     google_auth_claims: Mapping[str, Any],
     *,
-    critical_claims: Sequence[str] = ("iss", "aud", "sub", "nonce", "exp"),
+    critical_claims: Sequence[str] = ("iss", "aud", "sub", "nonce", "exp", "hd"),
 ) -> None:
     """Ensure google-auth cross-check agrees on critical local claims."""
 
@@ -182,7 +265,7 @@ def sanitize_google_claims(claims: Mapping[str, Any]) -> dict[str, Any]:
     """Return only approved, non-token Google identity fields."""
 
     source = dict(claims or {})
-    return {
+    sanitized: dict[str, Any] = {
         "provider": "google",
         "sub": source.get("sub"),
         "email": source.get("email"),
@@ -191,6 +274,10 @@ def sanitize_google_claims(claims: Mapping[str, Any]) -> dict[str, Any]:
         "aud": source.get("aud"),
         "nonce": source.get("nonce"),
     }
+    raw_hd = source.get("hd")
+    if isinstance(raw_hd, str) and raw_hd and raw_hd == raw_hd.strip():
+        sanitized["hd"] = raw_hd.lower()
+    return sanitized
 
 
 def _default_google_auth_verify(id_token_value: str, *, audience: str, clock_skew_in_seconds: int) -> Mapping[str, Any]:
@@ -324,7 +411,7 @@ class GoogleIDTokenVerifier:
             issuers=tuple(self.issuers),
             now=now,
             leeway_seconds=int(self.leeway_seconds),
-            allowed_hosted_domains=tuple(self.allowed_hosted_domains),
+            allowed_hosted_domains=self.allowed_hosted_domains,
         )
         google_claims = dict(self._google_auth_claims(id_token_value))
         assert_google_auth_claims_agree(local_claims, google_claims)
@@ -334,7 +421,9 @@ class GoogleIDTokenVerifier:
 __all__ = [
     "GoogleIDTokenValidationError",
     "GoogleIDTokenVerifier",
+    "HostedDomainPolicy",
     "assert_google_auth_claims_agree",
+    "parse_hosted_domains_policy",
     "resolve_jwks_cache_ttl_seconds",
     "sanitize_google_claims",
     "validate_google_claims",

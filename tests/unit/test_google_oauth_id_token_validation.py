@@ -200,10 +200,13 @@ def test_claim_validation_enforces_issuer_audience_azp_time_and_nonce(
         )
 
 
-def _validate_with_hd(module, *, hd: str, allowed_hosted_domains):
-    """Run validate_google_claims for a token carrying a Workspace ``hd`` claim."""
+def _validate_with_hd(module, *, hd: Any = "budly.ai", allowed_hosted_domains=(), **extra_claims: Any):
+    """Run validate_google_claims for a token carrying an optional Workspace ``hd`` claim."""
+    overrides = dict(extra_claims)
+    if hd is not _OMIT:
+        overrides["hd"] = hd
     return module.validate_google_claims(
-        _valid_claims(hd=hd),
+        _valid_claims(**overrides),
         expected_nonce=EXPECTED_NONCE,
         client_id=CLIENT_ID,
         issuers=("https://accounts.google.com", "accounts.google.com"),
@@ -213,20 +216,71 @@ def _validate_with_hd(module, *, hd: str, allowed_hosted_domains):
     )
 
 
+_OMIT = object()
+
+
 def test_workspace_hd_is_open_by_default_and_restrictable_via_allow_list():
     module = _future_verifier_module()
     error_type = _validation_error(module)
 
-    # Open by default (no allow-list) — the public, including Workspace, can log in.
+    # Open by default (no allow-list) — the public, including Workspace and consumer accounts, can log in.
     claims = _validate_with_hd(module, hd="budly.ai", allowed_hosted_domains=())
     assert claims.get("hd") == "budly.ai"
-    # Explicit "*" is an allow-all synonym.
+    assert "hd" not in _validate_with_hd(module, hd=_OMIT, allowed_hosted_domains=())
+    # Explicit "*" is an allow-all synonym for public sign-in.
     assert _validate_with_hd(module, hd="budly.ai", allowed_hosted_domains=("*",)).get("hd") == "budly.ai"
-    # A matching restriction permits that domain (case-insensitive).
+    assert "hd" not in _validate_with_hd(module, hd=_OMIT, allowed_hosted_domains=("*",))
+    # A matching restriction permits that domain (case-insensitive) and multi-domain allow-lists.
     assert _validate_with_hd(module, hd="budly.ai", allowed_hosted_domains=("BUDLY.ai",)).get("hd") == "budly.ai"
+    assert _validate_with_hd(module, hd="BUDLY.AI", allowed_hosted_domains=("other.test", "budly.ai")).get("hd") == "BUDLY.AI"
     # A non-matching restriction rejects with a propagated Workspace error.
-    with pytest.raises(error_type, match="Workspace|hosted"):
+    with pytest.raises(error_type, match="Workspace|hosted") as excinfo:
         _validate_with_hd(module, hd="budly.ai", allowed_hosted_domains=("other.test",))
+    assert excinfo.value.failure == "restriction_denied"
+
+
+@pytest.mark.parametrize(
+    ("hd_value", "extra_claims"),
+    [
+        (_OMIT, {"email": "personal@gmail.com"}),
+        (_OMIT, {"email": "spoof@budly.ai"}),
+        (None, {"email": "personal@gmail.com"}),
+        ("", {"email": "personal@gmail.com"}),
+        ("   ", {"email": "personal@gmail.com"}),
+        (" budly.ai ", {"email": "user@budly.ai"}),
+        ("sub.budly.ai", {"email": "user@sub.budly.ai"}),
+        ("notbudly.ai", {"email": "user@notbudly.ai"}),
+        ("other.test", {"email": "user@other.test"}),
+    ],
+)
+def test_restricted_workspace_policy_rejects_missing_empty_or_unmatched_hd(hd_value, extra_claims):
+    module = _future_verifier_module()
+    error_type = _validation_error(module)
+
+    with pytest.raises(error_type, match="Workspace|hosted") as excinfo:
+        _validate_with_hd(module, hd=hd_value, allowed_hosted_domains=("budly.ai",), **extra_claims)
+    assert excinfo.value.failure == "restriction_denied"
+
+
+@pytest.mark.parametrize("bad_hd", [123, True, ["budly.ai"], {"domain": "budly.ai"}])
+def test_non_string_hd_claim_is_rejected_as_invalid_id_token(bad_hd):
+    module = _future_verifier_module()
+    error_type = _validation_error(module)
+
+    for allowed in ((), ("budly.ai",)):
+        with pytest.raises(error_type, match="hd") as excinfo:
+            _validate_with_hd(module, hd=bad_hd, allowed_hosted_domains=allowed)
+        assert excinfo.value.failure == "id_token_invalid"
+
+
+@pytest.mark.parametrize("bad_policy", [("budly.ai", "*"), ("",), ("*.budly.ai",), ("bad domain/x",), 123])
+def test_misconfigured_hosted_domains_policy_fails_closed(bad_policy):
+    module = _future_verifier_module()
+    error_type = _validation_error(module)
+
+    with pytest.raises(error_type, match="misconfigured") as excinfo:
+        _validate_with_hd(module, hd="budly.ai", allowed_hosted_domains=bad_policy)
+    assert excinfo.value.failure == "provider_misconfigured"
 
 
 def test_google_auth_cross_check_must_agree_on_critical_claims():
@@ -240,6 +294,13 @@ def test_google_auth_cross_check_must_agree_on_critical_claims():
 
     with pytest.raises(error_type, match="google-auth|claim"):
         agreement_checker(local_claims, google_auth_claims, critical_claims=("iss", "aud", "sub", "nonce"))
+
+    # Default critical_claims must also enforce agreement on Workspace hd.
+    with pytest.raises(error_type, match="hd"):
+        agreement_checker(_valid_claims(hd="budly.ai"), _valid_claims())
+    with pytest.raises(error_type, match="hd"):
+        agreement_checker(_valid_claims(hd="budly.ai"), _valid_claims(hd="other.test"))
+    agreement_checker(_valid_claims(hd="budly.ai"), _valid_claims(hd="budly.ai"))
 
 
 def test_sanitized_claim_output_discards_raw_token_and_unapproved_google_claims():
@@ -264,3 +325,54 @@ def test_sanitized_claim_output_discards_raw_token_and_unapproved_google_claims(
     assert "refresh_token" not in sanitized
     assert "picture" not in sanitized
     assert "profile" not in sanitized
+
+    with_hd = sanitizer(_valid_claims(hd="BUDLY.AI", picture="https://profiles.example.test/avatar.png"))
+    assert with_hd["hd"] == "budly.ai"
+    assert "picture" not in with_hd
+
+
+def test_google_verifier_end_to_end_enforces_workspace_hd_and_preserves_verified_hd():
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    module = _future_verifier_module()
+    error_type = _validation_error(module)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "k-google", "alg": "RS256", "use": "sig"})
+    jwks = {"keys": [jwk]}
+
+    def _signed(claims: Mapping[str, Any]) -> str:
+        return jwt.encode(dict(claims), private_key, algorithm="RS256", headers={"kid": "k-google"})
+
+    workspace_claims = _valid_claims(hd="Acme.Example")
+    consumer_claims = _valid_claims(email="personal@gmail.com")
+
+    restricted = module.GoogleIDTokenVerifier(
+        client_id=CLIENT_ID,
+        jwks_fetcher=FakeJWKSFetcher(jwks),
+        google_auth_verifier=FakeGoogleAuthVerifier(workspace_claims),
+        allowed_hosted_domains=("acme.example",),
+    )
+    sanitized = restricted.verify(_signed(workspace_claims), expected_nonce=EXPECTED_NONCE, now=NOW)
+    assert sanitized["hd"] == "acme.example"
+
+    restricted_consumer = module.GoogleIDTokenVerifier(
+        client_id=CLIENT_ID,
+        jwks_fetcher=FakeJWKSFetcher(jwks),
+        google_auth_verifier=FakeGoogleAuthVerifier(consumer_claims),
+        allowed_hosted_domains=("acme.example",),
+    )
+    with pytest.raises(error_type, match="Workspace|hosted") as excinfo:
+        restricted_consumer.verify(_signed(consumer_claims), expected_nonce=EXPECTED_NONCE, now=NOW)
+    assert excinfo.value.failure == "restriction_denied"
+
+    mismatched_cross_check = module.GoogleIDTokenVerifier(
+        client_id=CLIENT_ID,
+        jwks_fetcher=FakeJWKSFetcher(jwks),
+        google_auth_verifier=FakeGoogleAuthVerifier(_valid_claims()),
+        allowed_hosted_domains=("acme.example",),
+    )
+    with pytest.raises(error_type, match="hd"):
+        mismatched_cross_check.verify(_signed(workspace_claims), expected_nonce=EXPECTED_NONCE, now=NOW)

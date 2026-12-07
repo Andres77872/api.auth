@@ -11,7 +11,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Mapping
 
-from src.Util.google_id_token_verifier import GoogleIDTokenValidationError, GoogleIDTokenVerifier
+from src.Util.google_id_token_verifier import (
+    GoogleIDTokenValidationError,
+    GoogleIDTokenVerifier,
+    HostedDomainPolicy,
+    parse_hosted_domains_policy,
+)
 from src.Util.oauth.adapters.oidc import GenericOIDCAdapter
 from src.Util.oauth.provider import (
     EMAIL_TRUST_VERIFIED,
@@ -51,15 +56,31 @@ class GoogleAdapter(GenericOIDCAdapter):
     def identity_namespace(self, connection: ConnectionConfig) -> str:
         return GOOGLE_NAMESPACE
 
+    def _raw_hosted_domains(self, connection: ConnectionConfig) -> Any:
+        restrictions = connection.restrictions
+        if restrictions is None:
+            return None
+        if not isinstance(restrictions, Mapping):
+            return restrictions
+        return restrictions.get("hosted_domains")
+
+    def _hosted_domains_policy(self, connection: ConnectionConfig) -> HostedDomainPolicy:
+        policy, problems = parse_hosted_domains_policy(self._raw_hosted_domains(connection))
+        if problems or policy is None:
+            raise OAuthIdentityError(
+                OAuthFailure.PROVIDER_MISCONFIGURED,
+                "Google hosted_domains restriction is misconfigured",
+            )
+        return policy
+
     def validate_connection(self, connection: ConnectionConfig) -> list[str]:
         problems: list[str] = []
         if not connection.client_id:
             problems.append("client_id is required")
         if set(connection.scopes.split()) != {"openid", "email"}:
             problems.append("scopes must be exactly 'openid email'")
-        for domain in connection.restriction_list("hosted_domains"):
-            if "/" in domain or " " in domain:
-                problems.append(f"hosted domain is malformed: {domain}")
+        _, hd_problems = parse_hosted_domains_policy(self._raw_hosted_domains(connection))
+        problems.extend(hd_problems)
         return problems
 
     def _endpoint(self, connection: ConnectionConfig, attribute: str, discovery_key: str) -> str:
@@ -77,13 +98,14 @@ class GoogleAdapter(GenericOIDCAdapter):
         return bool(params.get("google_auth_cross_check", True))
 
     def verify_id_token(self, connection: ConnectionConfig, tx: OAuthTransaction, id_token: str) -> dict[str, Any]:
+        policy = self._hosted_domains_policy(connection)
         verifier = GoogleIDTokenVerifier(
             client_id=connection.client_id,
             jwks_uri=self._endpoint(connection, "jwks_uri", "jwks_uri"),
             issuers=self._issuers(connection),
             leeway_seconds=connection.leeway_seconds,
             jwks_cache_ttl_seconds=connection.jwks_cache_ttl_seconds,
-            allowed_hosted_domains=connection.restriction_list("hosted_domains"),
+            allowed_hosted_domains=tuple(sorted(policy.allowed_domains)),
             google_auth_verifier=None if self.cross_check_enabled(connection) else (lambda token, **_: _unverified(token)),
         )
         try:
@@ -93,8 +115,26 @@ class GoogleAdapter(GenericOIDCAdapter):
             raise OAuthIdentityError(failure, str(exc)) from exc
 
     def identity_attributes(self, connection: ConnectionConfig, claims: Mapping[str, Any]) -> dict[str, str]:
-        hosted_domain = str(claims.get("hd") or "").strip().lower()
-        return {"hd": hosted_domain} if hosted_domain else {}
+        raw_hd = claims.get("hd")
+        if not isinstance(raw_hd, str) or not raw_hd or raw_hd != raw_hd.strip():
+            return {}
+        return {"hd": raw_hd.lower()}
+
+    def enforce_restrictions(self, connection: ConnectionConfig, identity: ExternalIdentity) -> None:
+        policy = self._hosted_domains_policy(connection)
+        if not policy.restricted:
+            return
+        raw_hd = identity.attributes.get("hd") if isinstance(identity.attributes, Mapping) else None
+        if not isinstance(raw_hd, str) or not raw_hd or raw_hd != raw_hd.strip():
+            raise OAuthIdentityError(
+                OAuthFailure.RESTRICTION_DENIED,
+                "Workspace hosted-domain policy is not satisfied",
+            )
+        if raw_hd.lower() not in policy.allowed_domains:
+            raise OAuthIdentityError(
+                OAuthFailure.RESTRICTION_DENIED,
+                "Workspace hosted-domain policy is not satisfied",
+            )
 
     def claims_namespace(self, connection: ConnectionConfig, claims: Mapping[str, Any]) -> str:
         return GOOGLE_NAMESPACE

@@ -357,6 +357,10 @@ async def test_retired_redeem_bridge_is_absent_even_for_root(client, oauth_db):
         {"token_endpoint": "https://evil.example/token"},   # built-in type: endpoints are compiled in
         {"issuer": "https://evil.example"},
         {"scopes": "openid email profile"},                 # google is exactly "openid email"
+        {"restrictions": {"hosted_domains": ["acme.test", "*"]}},
+        {"restrictions": {"hosted_domains": ["*.acme.test"]}},
+        {"restrictions": {"hosted_domains": [""]}},
+        {"restrictions": {"hosted_domains": 123}},
         {"provider_type": "patreon"},                       # not an OAuth connection type
         {"provider_type": "facebook"},                      # no such type
         {"client_secret": SECRET},                          # secrets never travel in the create body
@@ -367,6 +371,15 @@ async def test_invalid_connections_are_rejected(client, oauth_db, overrides):
         response = await _create(client, **overrides)
     assert response.status_code in {400, 422}
     assert oauth_db.connections == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosted_domains", [["acme.test"], ["acme.test", "sub.acme.test"], ["*"], []])
+async def test_valid_google_hosted_domains_restrictions_are_accepted(client, oauth_db, hosted_domains):
+    with _as(oauth_db, root=True):
+        response = await _create(client, restrictions={"hosted_domains": hosted_domains})
+    assert response.status_code == 200, response.text
+    assert response.json()["connection"]["restrictions"] == {"hosted_domains": hosted_domains}
 
 
 @pytest.mark.asyncio
