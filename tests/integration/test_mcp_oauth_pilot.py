@@ -959,12 +959,13 @@ async def test_external_service_can_accept_any_authenticated_project(pilot):
     assert 'action="/auth/login"' in sign_in.text and "another-realm" in sign_in.text
 
 
-async def test_project_picker_requires_bound_browser_and_valid_credentials(pilot, monkeypatch):
+@pytest.mark.parametrize("allowed", [None, ("project-a", "project-b")])
+async def test_project_picker_requires_bound_browser_and_valid_credentials(pilot, monkeypatch, allowed):
     from unittest.mock import AsyncMock
 
     from src.Util.error_handler import AuthenticationError, ErrorCode
 
-    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=None)
+    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=allowed)
     http = pilot.http
     http.cookies.clear()
     page = await http.get("/oauth/authorize", params=authorization()[0])
@@ -972,6 +973,8 @@ async def test_project_picker_requires_bound_browser_and_valid_credentials(pilot
         "Consultar mis proyectos" in page.text
         and "Project A" not in page.text
         and "Project B" not in page.text
+        and "project-a" not in page.text
+        and "project-b" not in page.text
     )
     ticket_value = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
     form = {"ticket": ticket_value, "username": "reader", "password": "fixture-password"}
@@ -1050,6 +1053,64 @@ async def test_root_platform_session_selects_among_all_current_projects(pilot, m
     )
     consent = await pilot.http.get("/oauth/authorize", params=query | {"login_project": "project-a"})
     assert "Autorizar conexión" in consent.text
+
+
+async def test_login_views_escape_names_and_keep_local_assets_under_csp(pilot):
+    pilot.resources[INTERNAL_RESOURCE] = replace(
+        pilot.resources[INTERNAL_RESOURCE], project_hashes=None, display_name="A & B"
+    )
+    pilot.clients["codex-cli"] = replace(
+        pilot.clients["codex-cli"], display_name='<script>alert("client")</script>'
+    )
+    sign_in_as_root(pilot)
+    pilot.catalog.login_projects.side_effect = lambda *_: {
+        "project-a": "<img src=x>",
+        "project-b": "Second project",
+    }
+    query, _ = authorization()
+    reply = await pilot.http.get("/oauth/authorize", params=query)
+    assert reply.status_code == 200 and 'aria-current="step"' in reply.text
+    assert "&lt;script&gt;" in reply.text and "<script>alert" not in reply.text
+    assert "&lt;img src=x&gt;" in reply.text and "<img src=x>" not in reply.text
+    assert "A &amp; B" in reply.text and "Magic Auth" in reply.text
+    assert "googleapis.com" not in reply.text and "fonts.gstatic.com" not in reply.text
+    assert reply.headers["cache-control"] == "no-store" and reply.headers["x-frame-options"] == "DENY"
+    policy = reply.headers["content-security-policy"]
+    nonce = re.search(r"script-src 'nonce-([^']+)'", policy)[1]
+    assert "font-src 'self'" in policy and "frame-ancestors 'none'" in policy
+    assert f'<style nonce="{nonce}">' in reply.text and f'<script nonce="{nonce}">' in reply.text
+    assert nonce not in (await pilot.http.get("/oauth/authorize", params=query)).text
+    font = await pilot.http.get("/oauth/assets/geist-latin.woff2")
+    assert font.status_code == 200 and font.headers["content-type"] == "font/woff2"
+    assert font.content.startswith(b"wOF2")
+
+
+async def test_expired_consent_shows_recovery_for_browser_only(pilot):
+    form = {"ticket": "expired-test-ticket", "decision": "allow"}
+    reply = await pilot.http.post("/oauth/consent", data=form, headers={"Accept": "text/html"})
+    assert reply.status_code == 403 and reply.headers["content-type"].startswith("text/html")
+    assert "Conexión no disponible" in reply.text and form["ticket"] not in reply.text
+    assert reply.headers["Cache-Control"] == "no-store"
+    json_reply = await pilot.http.post("/oauth/consent", data=form, headers={"Accept": "application/json"})
+    assert json_reply.status_code == 403 and json_reply.json() == {"error": "access_denied"}
+    token = await pilot.http.post(
+        "/oauth/token", data={"grant_type": "invalid"}, headers={"Accept": "text/html"}
+    )
+    assert token.headers["content-type"].startswith("application/json")
+
+
+async def test_consent_explains_project_and_optional_root_scopes(pilot):
+    sign_in_as_root(pilot)
+    pilot.catalog.settings.return_value["mutations_enabled"] = True
+    params, _ = authorization(scope=f"{PROJECT_SCOPE} {TOOLS_READ} {TOOLS_WRITE} {OFFLINE_SCOPE}")
+    reply = await pilot.http.get("/oauth/authorize", params=params)
+    assert reply.status_code == 200
+    assert "Mantener la conexión" in reply.text and "todos los proyectos" in reply.text
+    assert "Permisos opcionales" in reply.text and "Detalles de la conexión" in reply.text
+    assert CALLBACK in reply.text and RESOURCE in reply.text
+    for name in ("allow_reads", "allow_changes"):
+        field = re.search(rf'<input[^>]*name="{name}"[^>]*>', reply.text)[0]
+        assert 'type="checkbox"' in field and "checked" not in field
 
 
 def sign_in_as_root(pilot):

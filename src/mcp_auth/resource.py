@@ -27,6 +27,7 @@ from src.assistant.catalog import build_catalog
 from src.assistant.tools import MAX_ARGUMENT_BYTES, AssistantToolExecutor
 from src.mcp_auth import protocol_access_log_filter
 from src.mcp_auth.approvals import ApprovalQueue
+from src.mcp_auth.browser import browser_view, font
 from src.mcp_auth.catalog import PROJECT_DESCRIPTION, PROJECT_TOOL, Catalog
 from src.mcp_auth.config import (
     INTERNAL_RESOURCE,
@@ -307,14 +308,17 @@ def install(application, settings, redis, catalog=None):
     routes = [
         Route("/.well-known/oauth-authorization-server", endpoints.metadata),
         Route(PRM_PATH, resource.metadata),
-        Route("/oauth/authorize", endpoints.handle, methods=["GET"]),
+        Route("/oauth/assets/geist-latin.woff2", font),
+        Route("/oauth/authorize", browser_view(endpoints.handle), methods=["GET"]),
         Route("/oauth/login/projects", endpoints.login_projects, methods=["POST"]),
-        Route("/oauth/consent", endpoints.handle, methods=["POST"]),
+        Route("/oauth/consent", browser_view(endpoints.handle), methods=["POST"]),
         Route("/oauth/token", endpoints.handle, methods=["POST"]),
         Route("/oauth/revoke", endpoints.handle, methods=["POST"]),
         Route("/oauth/introspect", endpoints.handle, methods=["POST"]),
-        Route("/oauth/federation/start", endpoints.federated_start, methods=["POST"]),
-        Route("/oauth/federation/callback", endpoints.federated_callback, methods=["GET", "POST"]),
+        Route("/oauth/federation/start", browser_view(endpoints.federated_start), methods=["POST"]),
+        Route(
+            "/oauth/federation/callback", browser_view(endpoints.federated_callback), methods=["GET", "POST"]
+        ),
         Route("/mcp", resource, methods=["GET", "POST", "DELETE"]),
     ]
     application.router.routes.extend(routes)

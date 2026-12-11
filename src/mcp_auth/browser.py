@@ -1,213 +1,378 @@
+"""Same-origin login and consent views for the Magic Auth OAuth issuer."""
+
 import secrets
+from functools import wraps
 from html import escape
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from starlette.responses import HTMLResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
-from src.mcp_auth.config import TOOLS_READ, TOOLS_WRITE
+from src.mcp_auth.config import OFFLINE_SCOPE, PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE
 from src.mcp_auth.issuer import NO_STORE
 
+_UI = Path(__file__).with_name("ui")
+_STYLES = (_UI / "auth.css").read_text(encoding="utf-8")
+_SCRIPT = (_UI / "auth.js").read_text(encoding="utf-8")
+_ICONS = (_UI / "lucide.svg").read_text(encoding="utf-8")
 
-def page(title, content, *, script="", callback_origin=""):
+
+async def font(request):
+    return FileResponse(
+        _UI / "geist-latin.woff2",
+        media_type="font/woff2",
+        headers={"Cache-Control": "public, max-age=86400", "Cross-Origin-Resource-Policy": "same-origin"},
+    )
+
+
+def icon(name, extra=""):
+    return f'<svg class="icon {extra}" aria-hidden="true"><use href="#icon-{name}"></use></svg>'
+
+
+def _steps(current):
+    items = (
+        ("user-round", "Cuenta", "Inicia sesión en Magic Auth."),
+        ("folder-kanban", "Proyecto", "Elige el proyecto para esta conexión."),
+        ("shield-check", "Permisos", "Revisa y autoriza el acceso."),
+    )
+    rows = []
+    for index, (symbol, title, hint) in enumerate(items, 1):
+        active = ' aria-current="step"' if current == index else ""
+        done = " complete" if current > index else ""
+        rows.append(
+            f'<li data-step="{index}" class="step{done}"{active}>'
+            f'<span class="tile">{icon(symbol, "step-icon")}{icon("check", "done-icon")}</span>'
+            f"<div><strong>{title}</strong><small>{hint}</small></div></li>"
+        )
+    return '<ol aria-label="Progreso de la conexión">' + "".join(rows) + "</ol>"
+
+
+def page(title, content, *, client="", service="", step=1, callback_origin="", footer="", status=200):
     nonce = secrets.token_urlsafe(24)
     policy = (
         f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-        f"connect-src 'self'; form-action 'self' {callback_origin}; frame-ancestors 'none'; base-uri 'none'"
+        f"font-src 'self'; connect-src 'self'; form-action 'self' {callback_origin}; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    )
+    brand = f'<div class="brand"><span class="mark">{icon("shield-check")}</span>Magic Auth</div>'
+    caption = (
+        f"Conecta <bdi>{escape(client)}</bdi> con <bdi>{escape(service)}</bdi>"
+        if client
+        else "Conexión con Magic Auth"
+    )
+    mobile = (
+        f'<div class="mobile-context"><p class="kicker mobile-step" id="mobile-step">Paso {step} de 3</p>{caption}</div>'
+        if step
+        else ""
     )
     return HTMLResponse(
-        f"""<!doctype html><html lang="es"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · api.auth</title>
-<style nonce="{nonce}">body{{font:1rem/1.5 Inter,Roboto,system-ui,sans-serif;color:#172a35;max-width:34rem;margin:3vh auto;padding:1.5rem;overflow-wrap:anywhere}}
-[hidden]{{display:none!important}}label,input{{display:block}}input,button,select{{font:inherit;padding:.5rem;max-width:100%;box-sizing:border-box}}
-input{{margin-bottom:1rem}}button,.choice{{cursor:pointer}}dt{{font-weight:600}}dd{{margin:0 0 .6rem}}
-.choice{{display:flex;gap:.75rem;margin:1rem 0;padding:.75rem;border:1px solid #c6d4de;border-radius:.5rem}}
-.choice input{{flex:none;width:1.15rem;height:1.15rem;margin:.2rem 0}}.choice code{{display:block;color:#465866}}
-button{{background:#fff;border:1px solid #8198a6;border-radius:.45rem;padding:.55rem .9rem}}
-button[value="allow"]{{background:#134967;color:white;border-color:#134967}}</style>
-<main><h1>{title}</h1>{content}</main><script nonce="{nonce}">{script}</script></html>""",
-        # A native form under no-referrer sends Origin: null even on the same origin.
-        # Preserve only the origin so consent can verify it without leaking the OAuth query.
+        f"""<!doctype html>
+<html lang="es"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escape(title)} · Magic Auth</title>
+<style nonce="{nonce}">{_STYLES}</style>
+<script nonce="{nonce}">{_SCRIPT}</script>
+</head>
+<body>
+{_ICONS}
+<aside aria-label="Conexión MCP">
+  {brand}
+  <div class="context">
+    <p class="kicker">Conexión MCP</p>
+    <h2>{caption}</h2>
+    {_steps(step) if step else ""}
+  </div>
+  <div class="trust">{icon("lock-keyhole")} Acceso seguro con OAuth</div>
+</aside>
+<main>
+  <header>
+    {brand}
+    <button type="button" class="theme" id="theme">
+      {icon("sun", "if-dark")}<span class="if-dark">Tema claro</span>
+      {icon("moon", "if-light")}<span class="if-light">Tema oscuro</span>
+    </button>
+  </header>
+  <div class="stage">
+    <div class="panel{" wide" if step == 3 else ""}">{mobile}{content}</div>
+  </div>
+  <p class="footnote">{footer}</p>
+</main></body></html>""",
+        status_code=status,
         headers={
             **NO_STORE,
+            # Preserve Origin on same-origin POSTs without forwarding the OAuth query.
             "Referrer-Policy": "strict-origin",
             "Content-Security-Policy": policy,
             "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
 
-def project_links(choices):
-    if len(choices) < 2:
-        return ""
+def browser_view(handler):
+    """Format local errors on top-level browser visits. Keep protocol redirects and JSON intact."""
+
+    @wraps(handler)
+    async def view(request):
+        response = await handler(request)
+        if not (
+            isinstance(response, JSONResponse)
+            and response.status_code >= 400
+            and "text/html" in request.headers.get("accept", "").lower()
+        ):
+            return response
+        title, detail = {
+            400: ("Solicitud no válida", "Inicia una nueva conexión desde la aplicación."),
+            403: (
+                "Conexión no disponible",
+                "La solicitud pudo vencer o tu cuenta no tiene acceso al proyecto.",
+            ),
+            429: ("Demasiados intentos", "Espera unos minutos antes de volver a intentarlo."),
+            503: ("Servicio no disponible", "Magic Auth no pudo completar la conexión. Inténtalo más tarde."),
+        }.get(response.status_code, ("No se pudo conectar", "Inicia otra conexión desde la aplicación."))
+        result = page(
+            title,
+            f'{icon("circle-alert", "caution")}<h1>{title}</h1><p class="intro">{detail}</p>'
+            "<p>Puedes cerrar esta pestaña y volver a la aplicación que solicitó el acceso.</p>",
+            step=0,
+            status=response.status_code,
+        )
+        if "retry-after" in response.headers:
+            result.headers["Retry-After"] = response.headers["retry-after"]
+        return result
+
+    return view
+
+
+def _project_row(name="", url=None):
+    tag = "a" if url else "button"
+    action = f'href="{escape(url)}"' if url else 'type="button"'
     return (
-        '<nav aria-label="Elegir proyecto">Proyecto: '
-        + " · ".join(f'<a href="{escape(url)}">{escape(name)}</a>' for name, url in choices)
-        + "</nav>"
+        f'<{tag} class="project" {action}><span class="tile">{icon("folder-kanban")}</span>'
+        f'<bdi class="project-name">{escape(name)}</bdi>{icon("chevron-right", "end")}</{tag}>'
     )
 
 
-RESUME_SESSION_JS = """
-document.getElementById("resume").addEventListener("click", async (event) => {
-  const status = document.getElementById("status");
-  const target = event.currentTarget.dataset.project;
-  try {
-    const result = await fetch(target ? "/auth/switch-project" : "/auth/refresh", {
-      method: "POST", credentials: "same-origin",
-      body: target ? new URLSearchParams({project_hash: target}) : undefined
-    });
-    if (result.ok) { location.reload(); return; }
-    status.textContent = "Inicia sesión con una cuenta de este proyecto.";
-  } catch {
-    status.textContent = "El servicio no está disponible.";
-  }
-});
-"""
+def _projects(choices):
+    rows = "".join(_project_row(name, url) for name, url in choices)
+    scroll = len(choices) > 5
+    return f"""
+<div class="control search"{"" if scroll else " hidden"}>
+  {icon("search")}<input id="search" type="search" placeholder="Buscar proyecto" aria-label="Buscar proyecto" autocomplete="off">
+</div>
+<div id="projects" class="projects{" scroll" if scroll else ""}" role="group" aria-label="Proyectos disponibles">{rows}</div>
+<p class="empty" id="empty" role="status" hidden>No hay proyectos que coincidan.</p>"""
 
 
-def signed_project_page(service, choices):
-    return page("Elige tu proyecto", f"<p>Conectar a {escape(service)}.</p>{project_links(choices)}")
+def _selected_project(name, choices):
+    selection = (
+        f'<span class="tile">{icon("folder-kanban")}</span>'
+        f"<span><small>Proyecto</small><bdi>{escape(name)}</bdi></span>"
+    )
+    if len(choices) < 2:
+        return f'<div class="selected">{selection}</div>'
+    return f"""<details class="changer">
+<summary class="selected">{selection}
+  <span class="change-label">Cambiar proyecto{icon("chevrons-up-down")}</span>
+</summary>{_projects(choices)}</details>"""
 
 
-def choose_project_page(service, params, ticket):
+def _chooser(choices, username):
+    return f"""
+<h1 id="choose-title" tabindex="-1">Elige tu proyecto</h1>
+<p class="intro">Selecciona el proyecto que quieres usar. Después podrás revisar los permisos.</p>
+<div class="user">{icon("user-round")}<bdi id="signed-user">{escape(username)}</bdi></div>
+{_projects(choices)}"""
+
+
+def signed_project_page(client, service, choices, username):
+    return page(
+        "Elige tu proyecto",
+        _chooser(choices, username),
+        client=client,
+        service=service,
+        step=2,
+        footer="Para cambiar de proyecto más adelante, vuelve a conectar la aplicación.",
+    )
+
+
+def _credentials(submit):
+    return f"""
+<div class="field">
+  <label for="username">Usuario o correo</label>
+  <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+</div>
+<div class="field">
+  <label for="password">Contraseña</label>
+  <div class="control">
+    <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Escribe tu contraseña" required>
+    <button type="button" id="reveal" class="reveal" aria-label="Mostrar contraseña" aria-pressed="false">
+      {icon("eye", "show-icon")}{icon("eye-off", "hide-icon")}
+    </button>
+  </div>
+</div>
+<button class="action primary" type="submit" id="submit" disabled>{submit}{icon("arrow-right")}</button>"""
+
+
+def _resume(project=None):
+    if project:
+        return (
+            f'<button class="action primary" type="button" id="resume" data-project="{escape(project)}">'
+            f"{icon('refresh-cw')}Cambiar mi sesión a este proyecto</button>"
+        )
+    return (
+        f'<button class="action" type="button" id="resume">{icon("user-round")}'
+        "Continuar con mi sesión de api.auth</button>"
+    )
+
+
+_FEEDBACK = """<div id="status" role="alert" class="message" tabindex="-1"></div>
+<noscript><p class="message">Activa JavaScript para iniciar sesión con tu contraseña.</p></noscript>"""
+_LOGIN_FOOTER = "Tu contraseña se verifica en Magic Auth y no se comparte con la aplicación."
+
+
+def choose_project_page(client, service, params, ticket):
     fields = "".join(
         f'<input type="hidden" name="{escape(key)}" value="{escape(value)}">' for key, value in params.items()
     )
     return page(
-        "Inicia sesión en api.auth",
+        "Inicia sesión",
         f"""
-<p>Elige con qué proyecto conectar a {escape(service)}.</p>
-<button type="button" id="resume">Continuar con mi sesión de api.auth</button>
-<form id="picker" action="/oauth/login/projects" method="post">
-<input type="hidden" name="ticket" value="{escape(ticket)}">
-<label>Usuario o correo<input name="username" autocomplete="username" required></label>
-<label>Contraseña<input name="password" type="password" autocomplete="current-password" required></label>
-<label hidden id="choices">Proyecto<select name="project_hash"></select></label>
-<button>Consultar mis proyectos</button></form><p role="status" id="status"></p>
-<details><summary>Entrar con el proveedor de mi proyecto</summary>
-<form method="get" action="/oauth/authorize">{fields}
-<label>Identificador de tu proyecto<input name="login_project" maxlength="255" required></label>
-<button>Continuar</button></form></details>""",
-        script=RESUME_SESSION_JS
-        + """
-const form = document.getElementById("picker");
-const fields = form.elements;
-const choices = document.getElementById("choices");
-const status = document.getElementById("status");
-const button = form.querySelector("button");
-function clearChoices() {
-  fields.project_hash.replaceChildren();
-  choices.hidden = true;
-  button.textContent = "Consultar mis proyectos";
-  status.textContent = "";
-}
-fields.username.addEventListener("input", clearChoices);
-fields.password.addEventListener("input", clearChoices);
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  button.disabled = true;
-  const lookup = choices.hidden;
-  const body = new URLSearchParams({username: fields.username.value, password: fields.password.value});
-  if (lookup) { body.set("ticket", fields.ticket.value); }
-  else { body.set("project_hash", fields.project_hash.value); }
-  try {
-    const result = await fetch(lookup ? form.action : "/auth/login", {method:"POST", body});
-    if (!result.ok) {
-      status.textContent = result.status === 429 ? "Espera un momento y vuelve a intentarlo."
-        : result.status === 401 ? "Usuario o contraseña incorrectos."
-        : "No se pudo continuar. Recarga la página para volver a intentarlo.";
-      return;
-    }
-    if (lookup) {
-      const { projects } = await result.json();
-      if (!projects.length) { status.textContent = "Tu cuenta no tiene proyectos disponibles para este servicio."; return; }
-      for (const project of projects) { fields.project_hash.add(new Option(project.name, project.id)); }
-      choices.hidden = false;
-      button.textContent = "Iniciar sesión";
-      status.textContent = "";
-    } else {
-      fields.password.value = "";
-      const address = new URL(location.href);
-      address.searchParams.set("login_project", fields.project_hash.value);
-      location.replace(address.href);
-    }
-  } catch { status.textContent = "El servicio no está disponible."; }
-  finally { button.disabled = false; }
-});""",
+<section id="account">
+  <h1>Inicia sesión</h1>
+  <p class="intro">Usa tu cuenta de Magic Auth para ver los proyectos a los que tienes acceso.</p>
+  <form class="stack" id="picker" action="/oauth/login/projects" method="post">
+    <input type="hidden" name="ticket" value="{escape(ticket)}">
+    {_credentials("Consultar mis proyectos")}
+    <div class="or">o</div>{_resume()}
+  </form>
+  <details class="provider">
+    <summary>Entrar con el proveedor de mi proyecto{icon("chevron-right")}</summary>
+    <form class="stack" method="get" action="/oauth/authorize">{fields}
+      <div class="field">
+        <label for="login-project">Identificador de tu proyecto</label>
+        <input id="login-project" name="login_project" maxlength="255" required>
+      </div>
+      <button class="action" type="submit">Continuar{icon("arrow-right")}</button>
+    </form>
+  </details>
+</section>
+<section id="chooser" hidden>
+  {_chooser([], "")}
+  <template id="project-template">{_project_row()}</template>
+  <button type="button" class="back" id="back">{icon("arrow-left")}Usar otra cuenta</button>
+</section>{_FEEDBACK}""",
+        client=client,
+        service=service,
+        footer=_LOGIN_FOOTER,
     )
 
 
-def login_page(project, choices, providers, ticket, *, switch_session=False):
-    resume = (
-        f'<button type="button" id="resume" data-project="{escape(project)}">Cambiar mi sesión a este proyecto</button>'
-        if switch_session
-        else '<button type="button" id="resume">Continuar con mi sesión de api.auth</button>'
-    )
+def login_page(
+    client, service, project, choices, providers, ticket, *, switch_session=False, project_name=None
+):
     buttons = "".join(
-        f'<button name="connection" value="{escape(key)}">{escape(label)}</button>'
+        f'<button type="submit" class="action" name="connection" value="{escape(key)}">'
+        f"Continuar con {escape(label)}{icon('arrow-up-right')}</button>"
         for key, label in providers
     )
     federation = (
-        (
-            f'<form action="/oauth/federation/start" method="post"><input type="hidden" name="ticket" '
-            f'value="{escape(ticket)}">{buttons}</form>'
-        )
+        f'<form class="stack" action="/oauth/federation/start" method="post">'
+        f'<input type="hidden" name="ticket" value="{escape(ticket)}">{buttons}</form>'
         if buttons
         else ""
     )
     return page(
-        "Inicia sesión en api.auth",
+        "Inicia sesión",
         f"""
-{project_links(choices)}
-<p>Accede al proyecto <strong>{escape(project)}</strong> para revisar la solicitud.</p>
-<p>{resume}</p>
-<form id="login" action="/auth/login" method="post">
-<input type="hidden" name="project_hash" value="{escape(project)}">
-<label>Usuario o correo<input name="username" autocomplete="username" required></label>
-<label>Contraseña<input name="password" type="password" autocomplete="current-password" required></label>
-<button>Iniciar sesión</button></form><p role="status" id="status"></p>{federation}""",
-        callback_origin="https:",
-        script=RESUME_SESSION_JS
-        + """
-const form = document.getElementById("login");
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = form.querySelector("button");
-  button.disabled = true;
-  try {
-    const result = await fetch(form.action, {method: "POST", body: new URLSearchParams(new FormData(form))});
-    if (result.ok) { location.reload(); return; }
-    document.getElementById("status").textContent = "No se pudo iniciar sesión en este proyecto (" + result.status + ").";
-  } catch {
-    document.getElementById("status").textContent = "El servicio no está disponible.";
-  }
-  button.disabled = false;
-});""",
+<h1>Inicia sesión</h1><p class="intro">Accede a tu cuenta para revisar la solicitud.</p>
+<div class="stack">
+  {_selected_project(project_name or project, choices)}
+  {_resume(project) + '<div class="or">o usa otra cuenta</div>' if switch_session else ""}
+  <form class="stack" id="login" action="/auth/login" method="post">
+    <input type="hidden" name="project_hash" value="{escape(project)}">
+    {_credentials("Iniciar sesión")}
+  </form>
+  {"" if switch_session else '<div class="or">o</div>' + _resume()}
+  {federation}
+</div>{_FEEDBACK}""",
+        client=client,
+        service=service,
+        callback_origin="https:" if providers else "",
+        footer=_LOGIN_FOOTER,
     )
 
 
-def consent_page(client, redirect_uri, resource, project, username, ticket, scopes, choices):
+def _permission(symbol, title, description):
+    return (
+        f'<div class="permission">{icon(symbol)}'
+        f"<div><strong>{title}</strong><small>{description}</small></div></div>"
+    )
+
+
+def _admin_choice(name, title, description):
+    return f"""<label class="choice">
+<input type="checkbox" name="{name}" value="yes">
+<span><strong>{title}</strong><small>{description}</small></span></label>"""
+
+
+def consent_page(client, redirect_uri, resource, project, project_name, username, ticket, scopes, choices):
     callback = urlsplit(redirect_uri)
-    admin_choices = ""
+    name = client.display_name or client.client_id
+    permissions = (
+        _permission(
+            "folder-kanban", "Consultar el proyecto", "Ver el nombre y el identificador del proyecto elegido."
+        )
+        if PROJECT_SCOPE in scopes
+        else _permission(
+            "user-round",
+            "Identificar tu cuenta",
+            "Compartir tu identificador de usuario y el proyecto con el servicio.",
+        )
+    )
+    if OFFLINE_SCOPE in scopes:
+        permissions += _permission(
+            "refresh-cw", "Mantener la conexión", "Renovar el acceso mientras tu sesión siga vigente."
+        )
+    options = ""
     if TOOLS_READ in scopes:
-        admin_choices += f"""<label class="choice"><input type="checkbox" name="allow_reads" value="yes">
-<span>Permitir las consultas administrativas habilitadas de api.auth. Pueden incluir datos de todos los proyectos y usuarios.
-<code>{TOOLS_READ}</code></span></label>"""
+        options += _admin_choice(
+            "allow_reads",
+            "Permitir consultas administrativas",
+            "Incluye datos de usuarios y de todos los proyectos de api.auth.",
+        )
     if TOOLS_WRITE in scopes:
-        admin_choices += f"""<label class="choice"><input type="checkbox" name="allow_changes" value="yes">
-<span>Permitir solicitar cambios administrativos en api.auth. Cada acción requiere mi aprobación en el dashboard.
-<code>{TOOLS_WRITE}</code></span></label>"""
-    scope = " ".join(sorted(scopes - {TOOLS_READ, TOOLS_WRITE}))
+        options += _admin_choice(
+            "allow_changes",
+            "Permitir solicitar cambios administrativos",
+            "Cada acción requiere tu aprobación en el dashboard.",
+        )
+    optional = f"<h2>Permisos opcionales</h2>{options}" if options else ""
     return page(
-        "Autorizar acceso al proyecto",
+        "Autorizar conexión",
         f"""
-{project_links(choices)}
-<p><strong>{escape(client.display_name or client.client_id)}</strong> solicita conectarse como <strong>{escape(username)}</strong>.</p>
-<dl><dt>Proyecto</dt><dd>{escape(project)}</dd><dt>Servicio MCP</dt><dd>{escape(resource.display_name)} · {escape(resource.audience)}</dd>
-<dt>Acceso solicitado</dt><dd>{escape(scope)}</dd>
-<dt>Retorno al cliente</dt><dd>{escape(redirect_uri)}</dd></dl>
+<h1>Revisa el acceso</h1>
+<p class="intro"><strong><bdi>{escape(name)}</bdi></strong> solicita conectarse a
+<strong><bdi>{escape(resource.display_name)}</bdi></strong> con tu cuenta <strong><bdi>{escape(username)}</bdi></strong>.</p>
+{_selected_project(project_name or project, choices)}
 <form action="/oauth/consent" method="post"><input name="ticket" type="hidden" value="{escape(ticket)}">
-{admin_choices}
-<button name="decision" value="allow">Autorizar conexión</button>
-<button name="decision" value="deny">Denegar</button></form>""",
+  <section class="permissions"><h2>Acceso solicitado</h2>{permissions}</section>
+  {f'<section class="permissions">{optional}</section>' if optional else ""}
+  <details class="technical"><summary>{icon("chevron-right")}Detalles de la conexión</summary>
+    <dl><dt>Identificador del proyecto</dt><dd>{escape(project)}</dd>
+    <dt>Servicio MCP</dt><dd>{escape(resource.audience)}</dd>
+    <dt>Cliente OAuth</dt><dd>{escape(client.client_id)}</dd>
+    <dt>Permisos solicitados</dt><dd>{escape(" ".join(sorted(scopes)))}</dd>
+    <dt>Retorno al cliente</dt><dd>{escape(redirect_uri)}</dd></dl>
+  </details>
+  <div class="actions">
+    <button class="action" name="decision" value="deny">Denegar</button>
+    <button class="action primary" name="decision" value="allow">Autorizar conexión{icon("arrow-right")}</button>
+  </div>
+</form>
+<p class="return">Volverás a <bdi>{escape(callback.netloc)}</bdi></p>""",
+        client=name,
+        service=resource.display_name,
+        step=3,
         callback_origin=f"{callback.scheme}://{callback.netloc}",
     )

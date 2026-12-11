@@ -211,6 +211,7 @@ class Endpoints:
     def authorize(self, request, params):
         grant = self.validated_grant(params)
         resource = grant.request.resource
+        client_name = grant.client.display_name or grant.client.client_id
         session = self.browser_session(request)
         saved = {key: value for key, value in params.items() if key in AUTHORIZATION_FIELDS}
         browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(32)
@@ -221,12 +222,16 @@ class Endpoints:
             if not available or (project is not None and project not in available):
                 return error("access_denied", 403)
         else:
-            available = {key: key for key in resource.project_hashes or ()}
+            # An audience allowlist is not a public directory. Ask for credentials
+            # before rendering a list, even for an explicit multi-project service.
+            available = {}
+            if project is None and resource.project_hashes and len(resource.project_hashes) == 1:
+                project = resource.project_hashes[0]
         choices = [
             (name, "/oauth/authorize?" + urlencode({**saved, "login_project": key}))
             for key, name in available.items()
         ]
-        if project is None and not session and resource.project_hashes is None:
+        if project is None and not session:
             lookup = secrets.token_urlsafe(32)
             self.issuer.store(
                 "project-picker",
@@ -238,13 +243,15 @@ class Endpoints:
                 },
                 CONSENT_TTL,
             )
-            response = choose_project_page(resource.display_name, saved, lookup)
+            response = choose_project_page(client_name, resource.display_name, saved, lookup)
             response.set_cookie(BROWSER_COOKIE, browser, secure=True, httponly=True, samesite="lax", path="/")
             return response
         if project is None:
             current = session[0].project_hash if session else None
             if session and current not in available and len(available) > 1:
-                return signed_project_page(resource.display_name, choices)
+                return signed_project_page(
+                    client_name, resource.display_name, choices, login.username or login.user_hash
+                )
             project = current if current in available else next(iter(available), None)
         if not resource.accepts_project(project):
             return error("access_denied", 403)
@@ -266,7 +273,8 @@ class Endpoints:
                 grant.client,
                 grant.redirect_uri,
                 resource,
-                f"{project_name or ''} ({project})",
+                project,
+                project_name,
                 login.username or login.user_hash,
                 ticket,
                 scopes,
@@ -277,10 +285,13 @@ class Endpoints:
             if bindings:
                 self.issuer.store("login", ticket, record, CONSENT_TTL)
             response = login_page(
+                client_name,
+                resource.display_name,
                 project,
                 choices,
                 [(k, v.config.display_name or k) for k, v in bindings.items()],
                 ticket,
+                project_name=available.get(project),
                 switch_session=bool(
                     session and session[0].scope == "project" and session[0].project_hash != project
                 ),
@@ -309,10 +320,7 @@ class Endpoints:
                 return error("access_denied", 403)
             grant = await run_in_threadpool(self.validated_grant, pending["params"])
             resource = grant.request.resource
-            if (
-                pending["revisions"] != [grant.client.revision, resource.revision]
-                or resource.project_hashes is not None
-            ):
+            if pending["revisions"] != [grant.client.revision, resource.revision]:
                 return error("access_denied", 403)
             if not data.get("username") or not data.get("password"):
                 return error("invalid_request", 400)

@@ -7,6 +7,7 @@ PROTOCOL_PATHS = frozenset(
         "/mcp",
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-protected-resource/mcp",
+        "/oauth/assets/geist-latin.woff2",
         "/oauth/authorize",
         "/oauth/login/projects",
         "/oauth/token",
