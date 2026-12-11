@@ -14,7 +14,7 @@ short guide with curl examples that links back to this document.
 
 ## MCP OAuth
 
-The issuer authenticates users for registered services. Root operators manage applications, protected resources and the built-in tools under the MCP administration tag. Users can list and revoke their own grants under MCP connections. HTTP discovery and client setup are documented in the [integration guide](/documentation/oauth/integracion.md).
+The OAuth issuer uses the HTTPS origin in `PUBLIC_API_BASE_URL`. Register clients and configure access in the dashboard. Root operators manage applications, protected resources and the built-in tools under the MCP administration tag. Users can list and revoke their own grants under MCP connections. HTTP discovery and client setup are documented in the [integration guide](/documentation/oauth/integracion.md).
 
 ## Credentials
 

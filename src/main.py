@@ -9,6 +9,7 @@ from enum import Enum
 import asyncio
 import gzip
 import os
+import logging
 
 from src.middleware.error_handler import register_exception_handlers
 from src.middleware.auth_context import AuthContextMiddleware
@@ -117,7 +118,15 @@ app.include_router(assistant.router)
 app.include_router(mcp_admin.router)
 app.include_router(mcp_admin.connections_router)
 
-mcp_settings = MCPSettings.from_env()
+# An older deployment may use an HTTP or path-prefixed URL for documentation.
+# Keep the ordinary API running, but never use that value as an OAuth issuer.
+try:
+    mcp_settings = MCPSettings.from_env()
+except ValueError:
+    logging.getLogger(__name__).warning(
+        "OAuth for MCP is disabled. PUBLIC_API_BASE_URL must be an HTTPS origin without a path."
+    )
+    mcp_settings = None
 if mcp_settings:
     from src.Util.db_config import redis_client
     from src.mcp_auth.resource import install

@@ -61,7 +61,7 @@ async def pilot(monkeypatch):
         name: OAuthClient(name, ("http://127.0.0.1/callback",), resource_ids=(INTERNAL_RESOURCE, "external"))
         for name in ("codex-cli", "other")
     }
-    settings = Settings(ORIGIN, project.project_hash, clients, "fixture-introspection")
+    settings = Settings(ORIGIN)
     local = Resource(
         INTERNAL_RESOURCE, RESOURCE, "api.auth", ("project-a",), True, 1, digest("fixture-introspection")
     )
@@ -380,20 +380,40 @@ async def test_credentials_expire_in_redis(pilot):
     assert (await call_tool(http, token)).status_code == 401
 
 
-def test_pilot_configuration_and_access_log_redaction(monkeypatch):
-    monkeypatch.delenv("MCP_OAUTH_ISSUER", raising=False)
+def test_public_api_origin_is_the_only_issuer_configuration(monkeypatch):
+    monkeypatch.delenv("PUBLIC_API_BASE_URL", raising=False)
     assert Settings.from_env() is None
-    monkeypatch.setenv("MCP_OAUTH_ISSUER", ORIGIN)
-    monkeypatch.setenv("MCP_PILOT_PROJECT_HASH", "project-a")
-    monkeypatch.delenv("MCP_OAUTH_PUBLIC_CLIENTS", raising=False)
-    settings = Settings.from_env()
-    assert settings.clients["codex-cli"].check_redirect_uri(CALLBACK)
-    assert not settings.clients["codex-cli"].check_redirect_uri(CALLBACK + "/other")
-    assert not settings.clients["claude-code"].check_redirect_uri("http://localhost:8412/callback")
-    for issuer in ("http://example.org", ORIGIN + "/path", ORIGIN + "?q=1"):
-        monkeypatch.setenv("MCP_OAUTH_ISSUER", issuer)
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", " ")
+    assert Settings.from_env() is None
+    for origin in (ORIGIN, ORIGIN + "/", ORIGIN + ":443", "  https://ISSUER.example/  "):
+        monkeypatch.setenv("PUBLIC_API_BASE_URL", origin)
+        settings = Settings.from_env()
+        assert settings == Settings(ORIGIN)
+        assert settings.resource == RESOURCE
+        assert settings.allowed_hosts == ("issuer.example", "issuer.example:443")
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://localhost:8443/")
+    assert Settings.from_env().allowed_hosts == ("localhost:8443",)
+    for issuer in (
+        "http://example.org",
+        ORIGIN + "/path",
+        ORIGIN + "?q=1",
+        ORIGIN + "#frag",
+        "https://user@issuer.example",
+        ORIGIN + ":0",
+        ORIGIN + ":65536",
+        ORIGIN + "//",
+    ):
+        monkeypatch.setenv("PUBLIC_API_BASE_URL", issuer)
         with pytest.raises(ValueError):
             Settings.from_env()
+
+
+def test_dashboard_loopback_clients_and_access_log_redaction():
+    codex = OAuthClient("codex-cli", ("http://127.0.0.1/callback",))
+    claude = OAuthClient("claude-code", ("http://localhost:8411/callback",))
+    assert codex.check_redirect_uri(CALLBACK)
+    assert not codex.check_redirect_uri(CALLBACK + "/other")
+    assert not claude.check_redirect_uri("http://localhost:8412/callback")
     args = ("127.0.0.1", "GET", "/oauth/authorize?state=private", "1.1", 200)
     record = logging.makeLogRecord({"args": args})
     assert protocol_access_log_filter.filter(record) and record.args[2] == "/oauth/authorize"
@@ -632,14 +652,35 @@ def test_catalog_persists_write_only_credentials_and_optimistic_versions(
     db.close = Mock()
     monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: db)
     catalog = Catalog(build_catalog(app))
-    settings = Settings(ORIGIN, "", {"codex-cli": OAuthClient("codex-cli", (CALLBACK,))})
+    settings = Settings(ORIGIN)
     catalog.bootstrap(settings)
-    assert len(catalog.overview()["tools"]) == len(build_catalog(app)) + 1
+    initial = catalog.overview()
+    assert len(initial["tools"]) == len(build_catalog(app)) + 1
+    assert initial["clients"] == []
+    assert len(initial["resources"]) == 1
+    assert not initial["resources"][0]["enabled"] and not initial["resources"][0]["has_secret"]
+    assert not initial["internal"]["client_ids"]
+    with pytest.raises(ValueError, match="PUBLIC_API_BASE_URL"):
+        catalog.bootstrap(Settings("https://unrelated.example"))
+    assert catalog.resource_by_id(INTERNAL_RESOURCE).audience == RESOURCE
+    registered = catalog.save_client(
+        admin.ClientCreate(
+            display_name="Local CLI",
+            redirect_uris=["http://127.0.0.1/callback"],
+            resource_ids=[INTERNAL_RESOURCE],
+            enabled=True,
+        )
+    )
+    cli_id = registered["id"]
+    assert catalog.client(cli_id).check_redirect_uri(CALLBACK)
     state = catalog.settings()
-    assert state["client_ids"] == ["codex-cli"] and not state["mutations_enabled"]
-    saved = admin.InternalSettingsUpdate(**(state | {"enabled_skills": ["users"]}))
+    assert state["client_ids"] == [] and not state["mutations_enabled"]
+    saved = admin.InternalSettingsUpdate(**(state | {"enabled_skills": ["users"], "client_ids": [cli_id]}))
     catalog.save_settings(saved)
+    password = catalog.rotate("resource", INTERNAL_RESOURCE, 1)["secret"]
     catalog.bootstrap(settings)
+    assert catalog.resource_by_id(INTERNAL_RESOURCE).secret_digest == digest(password)
+    assert catalog.settings()["client_ids"] == [cli_id]
     assert catalog.settings()["enabled_skills"] == ["users"]
     with pytest.raises(CatalogConflict):
         catalog.save_settings(saved)
@@ -665,12 +706,12 @@ def test_catalog_persists_write_only_credentials_and_optimistic_versions(
                 admin.InternalSettingsUpdate(**(catalog.settings() | {"client_ids": [client["id"]]}))
             )
         original = catalog.settings()
-        catalog.save_client(admin.ClientUpdate(**app_fields, revision=1), "codex-cli")
+        catalog.save_client(admin.ClientUpdate(**app_fields, revision=1), cli_id)
         assert catalog.settings()["client_ids"] == []
         assert catalog.settings()["revision"] == original["revision"] + 1
         catalog.save_client(
             admin.ClientUpdate(**(app_fields | {"resource_ids": [INTERNAL_RESOURCE]}), revision=2),
-            "codex-cli",
+            cli_id,
         )
         catalog.bootstrap(settings)
         assert catalog.settings()["client_ids"] == []
@@ -1219,7 +1260,7 @@ def test_mcp_uses_the_entire_reviewed_assistant_catalog(app):
     from src.mcp_auth.resource import ProjectResource
 
     operations = build_catalog(app)
-    issuer = Issuer(Settings(ORIGIN, "", {}), fakeredis.FakeRedis(), Catalog(operations))
+    issuer = Issuer(Settings(ORIGIN), fakeredis.FakeRedis(), Catalog(operations))
     server = ProjectResource(app, issuer, operations)
     assert set(server.tools) == set(operations) | {"get_current_project"}
     for name, tool in operations.items():

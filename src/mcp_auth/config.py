@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -17,10 +16,6 @@ INTERNAL_SCOPES = (PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE)
 ACCESS_SCOPE = "mcp.access"
 OFFLINE_SCOPE = "offline_access"
 INTERNAL_RESOURCE = "api-auth-mcp"
-DEFAULT_CLIENTS = {
-    "claude-code": ["http://localhost:8411/callback"],
-    "codex-cli": ["http://127.0.0.1/callback"],
-}
 
 
 @dataclass(frozen=True)
@@ -100,9 +95,6 @@ def check_callback(url: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     issuer: str
-    project_hash: str
-    clients: dict[str, OAuthClient]
-    introspection_secret: str = field(default="", repr=False)
 
     @property
     def resource(self) -> str:
@@ -115,32 +107,20 @@ class Settings:
 
     @classmethod
     def from_env(cls):
-        issuer = os.getenv("MCP_OAUTH_ISSUER", "").strip()
-        if not issuer:
+        public_url = os.getenv("PUBLIC_API_BASE_URL", "").strip()
+        if not public_url:
             return None
-        parsed = urlsplit(validate_origin(issuer))
+
+        # Trust only the configured public origin. A request's Host and
+        # forwarded headers must never select an issuer or token audience.
+        origin = public_url.removesuffix("/")
+        parsed = urlsplit(validate_origin(origin))
         if (
             parsed.username is not None
-            or issuer != "https://" + parsed.netloc
-            or any(ch.isspace() or ch == "\\" for ch in issuer)
+            or origin != "https://" + parsed.netloc
+            or any(ch.isspace() or ch == "\\" for ch in origin)
+            or parsed.port == 0
+            or parsed.netloc.endswith(":")
         ):
-            raise ValueError("MCP_OAUTH_ISSUER must be an HTTPS origin without a trailing slash")
-        # Accessing port validates the configured port number, including its allowed range.
-        if parsed.port == 0:
-            raise ValueError("Invalid MCP issuer port")
-        issuer = str(AnyHttpUrl(issuer)).removesuffix("/")
-        project = os.getenv("MCP_PILOT_PROJECT_HASH", "").strip()
-        configured_clients = os.getenv("MCP_OAUTH_PUBLIC_CLIENTS")
-        raw = json.loads(configured_clients) if configured_clients is not None else DEFAULT_CLIENTS
-        if not isinstance(raw, dict):
-            raise TypeError("MCP_OAUTH_PUBLIC_CLIENTS must map client IDs to callback lists")
-        clients = {}
-        for name, callbacks in raw.items():
-            if (
-                not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name)
-                or not isinstance(callbacks, list)
-                or not callbacks
-            ):
-                raise ValueError("Invalid MCP OAuth public client")
-            clients[name] = OAuthClient(name, tuple(check_callback(url) for url in callbacks))
-        return cls(issuer, project, clients, os.getenv("MCP_OAUTH_INTROSPECTION_SECRET", ""))
+            raise ValueError("PUBLIC_API_BASE_URL must be an HTTPS origin for OAuth")
+        return cls(str(AnyHttpUrl(origin)).removesuffix("/"))

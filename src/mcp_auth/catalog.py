@@ -10,7 +10,6 @@ import pymysql
 from src.assistant.catalog import SKILLS, ToolSpec
 from src.mcp_auth.config import (
     ACCESS_SCOPE,
-    DEFAULT_CLIENTS,
     INTERNAL_RESOURCE,
     PROJECT_SCOPE,
     OAuthClient,
@@ -84,39 +83,19 @@ class Catalog:
             db.close()
 
     def bootstrap(self, config):
-        """Import pilot settings once. Insertions never overwrite dashboard changes."""
-        projects = [config.project_hash] if config.project_hash else []
+        """Initialize the built-in service without granting access or creating clients."""
         with self.cursor() as cur:
             cur.execute(
                 """INSERT INTO mcp_oauth_resources
-                (resource_id,audience,audience_digest,display_name,project_hashes,secret_digest,enabled)
-                VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,%s,%s,%s)
+                (resource_id,audience,audience_digest,display_name,project_hashes,enabled)
+                VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,JSON_ARRAY(),FALSE)
                 ON DUPLICATE KEY UPDATE resource_id=resource_id""",
-                (
-                    INTERNAL_RESOURCE,
-                    config.resource,
-                    config.resource,
-                    "api.auth",
-                    json.dumps(projects),
-                    digest(config.introspection_secret) if config.introspection_secret else None,
-                    bool(projects),
-                ),
+                (INTERNAL_RESOURCE, config.resource, config.resource, "api.auth"),
             )
             cur.execute("SELECT audience FROM mcp_oauth_resources WHERE resource_id=%s", (INTERNAL_RESOURCE,))
             row = cur.fetchone()
             if not row or row["audience"] != config.resource:
-                raise ValueError("The configured issuer does not match the registered api.auth audience")
-            for client in config.clients.values():
-                cur.execute(
-                    """INSERT INTO mcp_oauth_clients (client_id,display_name,redirect_uris,resource_ids)
-                    VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE client_id=client_id""",
-                    (
-                        client.client_id,
-                        client.client_id,
-                        json.dumps(client.redirect_uris),
-                        json.dumps([INTERNAL_RESOURCE]),
-                    ),
-                )
+                raise ValueError("The registered api.auth MCP audience must match PUBLIC_API_BASE_URL + /mcp")
             defaults = [(PROJECT_TOOL, True)]
             defaults.extend((tool.id, not tool.mutates) for tool in self.operations.values())
             cur.executemany(
@@ -124,18 +103,10 @@ class Catalog:
                 VALUES (%s,%s,JSON_ARRAY()) ON DUPLICATE KEY UPDATE tool_name=tool_name""",
                 defaults,
             )
-            # A previous registration may have been unlinked before this migration.
-            cur.execute(
-                """SELECT client_id FROM mcp_oauth_clients
-                WHERE JSON_CONTAINS(resource_ids, JSON_QUOTE(%s))""",
-                (INTERNAL_RESOURCE,),
-            )
-            linked = {row["client_id"] for row in cur.fetchall()}
-            native_clients = [name for name in DEFAULT_CLIENTS if name in config.clients and name in linked]
             cur.execute(
                 """INSERT INTO mcp_internal_settings (singleton,client_ids,enabled_skills)
-                VALUES (1,%s,%s) ON DUPLICATE KEY UPDATE singleton=singleton""",
-                (json.dumps(native_clients), json.dumps(list(SKILLS))),
+                VALUES (1,JSON_ARRAY(),%s) ON DUPLICATE KEY UPDATE singleton=singleton""",
+                (json.dumps(list(SKILLS)),),
             )
 
     @staticmethod

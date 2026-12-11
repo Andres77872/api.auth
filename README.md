@@ -42,7 +42,7 @@ USER -> USER_GROUP -> PROJECT_GROUP -> PROJECTS
 - Signed-in users can link, re-authenticate with, list, and unlink external identities.
 - `GET /admin/oauth/projects/{project_hash}/readiness` explains why a provider is unavailable for a project.
 
-The optional MCP OAuth issuer authenticates users for independently registered services. Each service validates its audience and enforces its own tool permissions. The root dashboard manages OAuth applications, service registrations, connections and the tools of the built-in api.auth MCP. [Integration and setup](docs/oauth/integracion.md) · [Claude Code and Codex](docs/oauth/piloto.md) · [Assistant tools and approvals](docs/oauth/agente-interno.md)
+Set `PUBLIC_API_BASE_URL` to the HTTPS origin of api.auth to enable the OAuth issuer for registered MCP services. Apply [the MCP schema](schemas/tables/16_mcp_oauth.sql) first. New installations start with the built-in service disabled and no OAuth clients. Each service validates its audience and enforces its own tool permissions. The root dashboard manages OAuth applications, service registrations, connections and the tools of the built-in api.auth MCP. [Integration and setup](docs/oauth/integracion.md) · [Claude Code and Codex](docs/oauth/piloto.md) · [Assistant tools and approvals](docs/oauth/agente-interno.md)
 
 ### 👥 Groups, Roles, Permissions, and Projects
 - User groups, project groups, and groups-of-groups access control.

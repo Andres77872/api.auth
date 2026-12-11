@@ -176,7 +176,8 @@ async def test_remote_connector_lifecycle(app, real_db_conn, monkeypatch):
         project = factory.create_project()["project_hash"]
         monkeypatch.setattr(app, "state", State())
         monkeypatch.setattr(app.router, "routes", list(app.routes))
-        install(app, Settings(ISSUER, "", {}), redis_client)
+        monkeypatch.setenv("PUBLIC_API_BASE_URL", ISSUER + "/")
+        install(app, Settings.from_env(), redis_client)
 
         def session(*, browser=False):
             return httpx.AsyncClient(

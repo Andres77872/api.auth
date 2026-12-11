@@ -121,7 +121,9 @@ class ApprovalDecision(Input):
 def issuer_for(request):
     issuer = getattr(request.app.state, "mcp_issuer", None)
     if not issuer:
-        raise HTTPException(503, "Configure MCP_OAUTH_ISSUER in the API deployment first.")
+        raise HTTPException(
+            503, "Set PUBLIC_API_BASE_URL to the public HTTPS origin of api.auth and restart the API."
+        )
     return issuer
 
 
