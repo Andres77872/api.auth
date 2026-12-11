@@ -16,6 +16,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from src.Util.audit_session_id import audit_session_id
+from src.mcp_auth import is_protocol_request
 from src.Util.auth_constants import BILLING_INTERNAL_ROUTE_PREFIX, PATREON_INTERNAL_ENTITLEMENTS_ROUTE_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
         request_url = getattr(request, "url", None)
         request_path = str(getattr(request_url, "path", "") or "")
 
-        if request_path in OAUTH_PUBLIC_AUTH_CONTEXT_SKIP_PATHS:
+        if request_path in OAUTH_PUBLIC_AUTH_CONTEXT_SKIP_PATHS or is_protocol_request(request):
             request.state.auth_method = "oauth"
             request.state.oauth_auth_context_skipped = True
             return await call_next(request)

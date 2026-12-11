@@ -42,6 +42,8 @@ USER -> USER_GROUP -> PROJECT_GROUP -> PROJECTS
 - Signed-in users can link, re-authenticate with, list, and unlink external identities.
 - `GET /admin/oauth/projects/{project_hash}/readiness` explains why a provider is unavailable for a project.
 
+The optional MCP OAuth issuer authenticates users for independently registered services. Each service validates its audience and enforces its own tool permissions. The root dashboard manages OAuth applications, service registrations, connections and the tools of the built-in api.auth MCP. [Integration and setup](docs/oauth/integracion.md) · [Claude Code and Codex](docs/oauth/piloto.md) · [Assistant tools and approvals](docs/oauth/agente-interno.md)
+
 ### 👥 Groups, Roles, Permissions, and Projects
 - User groups, project groups, and groups-of-groups access control.
 - Global role definitions, permission catalogs, and direct permission-group assignment. Only root can change an account’s global role, active status, or soft-delete it.
@@ -345,7 +347,12 @@ For isolated e2e tests with MySQL, Redis, and Mailpit:
 bash scripts/run-e2e.sh
 ```
 
-`scripts/run-e2e.sh` requires `.env.test` and Docker access. It uses
+`scripts/run-e2e.sh` requires `.env.test` and Docker access. The full billing
+round trip also needs the Python client SDK. The runner mounts the package
+read-only from `../magic_auth_client/src` when available. Set
+`E2E_MAGIC_AUTH_CLIENT_SRC` to the directory containing the `magic_auth_client`
+package for a different checkout. This mount only applies to the test runner.
+The script uses
 [docker-compose.test.yml](docker-compose.test.yml), not a production compose
 file. Every invocation:
 

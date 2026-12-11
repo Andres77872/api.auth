@@ -900,6 +900,11 @@ def validate_access_session(
     derived `session_full:{access_jti}` cache is consulted only after access
     session, refresh family, claim/session, and active context checks pass.
     """
+    from src.Util.operation_session import current_operation
+
+    operation = current_operation(access_token)
+    if operation is not None:
+        return operation.login
     claims = JWTTokenHandler.decode_access_token(access_token)
     access_jti = str(claims.get("jti"))
     session = _get_json(f"{SESSION_PREFIX}{access_jti}")

@@ -59,11 +59,18 @@ def sensitive_values(value: Any) -> list[str]:
     return found
 
 
-def redact(value: Any, secrets: tuple[str, ...] | list[str] = (), *, max_items: int = MAX_ITEMS) -> Any:
+def redact(
+    value: Any, secrets: tuple[str, ...] | list[str] = (), *,
+    max_items: int = MAX_ITEMS, require_complete: bool = False,
+) -> Any:
     """Recursively redact credentials before results enter model context or logs."""
     def clean(item: Any, depth: int = 0, sensitive_context: bool = False) -> Any:
         if depth > 12:
+            if require_complete:
+                raise ValueError("Nested data cannot be fully reviewed.")
             return "[nested data omitted]"
+        if require_complete and isinstance(item, (Mapping, list, tuple)) and len(item) > max_items:
+            raise ValueError("Split the operation into smaller batches for review.")
         if isinstance(item, Mapping):
             result = {}
             for key, child in list(item.items())[:max_items]:
@@ -92,11 +99,15 @@ def redact(value: Any, secrets: tuple[str, ...] | list[str] = (), *, max_items: 
             # Audit payloads frequently contain serialized JSON within strings.
             if item.lstrip().startswith(("{", "[")):
                 try:
-                    return clean(json.loads(item), depth + 1)
+                    parsed = json.loads(item)
                 except (ValueError, RecursionError):
                     pass
+                else:
+                    return clean(parsed, depth + 1)
             item = _CREDENTIAL_TEXT.sub("[REDACTED]", item)
             item = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", item)
+            if require_complete:
+                return item
             return item[:4000] + ("… [truncated]" if len(item) > 4000 else "")
         return item if item is None or isinstance(item, (bool, int, float)) else str(item)[:4000]
 

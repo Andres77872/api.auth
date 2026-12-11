@@ -1,0 +1,430 @@
+import logging
+import secrets
+from urllib.parse import urlencode
+
+from authlib.oauth2.base import OAuth2Error, invalid_error_characters
+from authlib.oauth2.rfc6749 import InvalidRequestError
+from authlib.oauth2.rfc6749.util import extract_basic_authorization
+from fastapi import HTTPException
+from pymysql import MySQLError
+from redis.exceptions import RedisError
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from src.mcp_auth import federation
+from src.mcp_auth.browser import (
+    choose_project_page,
+    consent_page,
+    login_page,
+    signed_project_page,
+)
+from src.mcp_auth.config import (
+    ACCESS_SCOPE,
+    INTERNAL_SCOPES,
+    OFFLINE_SCOPE,
+    TOOLS_READ,
+    TOOLS_WRITE,
+)
+from src.mcp_auth.issuer import CONSENT_TTL, NO_STORE, InvalidTarget, fingerprint
+from src.mcp_auth.issuer import Request as OAuthRequest
+from src.routes.auth import verify_login_password
+from src.Util import auth_lifecycle
+from src.Util.auth_constants import ACCESS_COOKIE_NAME
+from src.Util.error_handler import AuthenticationError, DatabaseError
+from src.Util.JWT_Security import JWTTokenHandler
+from src.Util.oauth.connections import OAuthConnectionUnavailable
+from src.Util.oauth.pipeline import client_ip
+from src.Util.oauth_rate_limit import OAuthRateLimiter, OAuthRateLimitExceeded
+from src.Util.oauth_state import OAuthStateStoreUnavailable
+
+BROWSER_COOKIE = "__Host-mcp-consent"
+AUTHORIZATION_FIELDS = {
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "resource",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+}
+logger = logging.getLogger(__name__)
+
+
+def error(name, status, headers=None):
+    return JSONResponse({"error": name}, status, headers={**NO_STORE, **(headers or {})})
+
+
+def parameters(data):
+    result = {}
+    for name, value in data.multi_items():
+        if not isinstance(value, str) or len(value) > 4096:
+            raise InvalidRequestError("Invalid OAuth parameter.")
+        # Authlib interpolates unsupported types/URIs into ASCII-only RFC 6749 errors.
+        if name in {"response_type", "grant_type", "redirect_uri"} and invalid_error_characters(value):
+            raise InvalidRequestError("Invalid OAuth parameter syntax.")
+        if name in result:
+            if name != "resource":
+                raise InvalidRequestError("Repeated OAuth parameter.")
+            # RFC 8707 allows repetition. Codex can send both discovered and configured URIs.
+            # This pilot issues for precisely one distinct resource.
+            if result[name] != value:
+                raise InvalidTarget()
+        result[name] = value
+    return result
+
+
+class Endpoints:
+    def __init__(self, issuer):
+        self.issuer = issuer
+        self.config = issuer.settings
+        self.limiter = OAuthRateLimiter(redis=issuer.redis)
+
+    async def metadata(self, request):
+        origin = self.config.issuer
+        metadata = {
+            "issuer": origin,
+            "authorization_endpoint": origin + "/oauth/authorize",
+            "token_endpoint": origin + "/oauth/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "scopes_supported": [ACCESS_SCOPE, *INTERNAL_SCOPES, OFFLINE_SCOPE],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+            "revocation_endpoint": origin + "/oauth/revoke",
+            "revocation_endpoint_auth_methods_supported": [
+                "none",
+                "client_secret_basic",
+                "client_secret_post",
+            ],
+            "introspection_endpoint": origin + "/oauth/introspect",
+            "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "authorization_response_iss_parameter_supported": True,
+        }
+        return JSONResponse(metadata)
+
+    async def handle(self, request: Request):
+        if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
+            return error("invalid_request", 400)
+        if request.method == "POST":
+            if (
+                request.headers.get("content-type", "").split(";")[0].strip()
+                != "application/x-www-form-urlencoded"
+            ):
+                return error("invalid_request", 400)
+            data = await request.form()
+        else:
+            data = request.query_params
+        try:
+            params = parameters(data)
+            action = request.url.path.rsplit("/", 1)[1]
+            if action in {"authorize", "consent", "token", "revoke"}:
+                await run_in_threadpool(
+                    self.limiter.check_start, ip_address=client_ip(request), scope="mcp-" + action
+                )
+            return await run_in_threadpool(getattr(self, action), request, params)
+        except OAuth2Error as exc:
+            return self.issuer.handle_error_response(None, exc)
+        except OAuthRateLimitExceeded as exc:
+            return error("temporarily_unavailable", 429, {"Retry-After": str(exc.retry_after)})
+        except (
+            RedisError,
+            MySQLError,
+            DatabaseError,
+            OAuthConnectionUnavailable,
+            OAuthStateStoreUnavailable,
+        ):
+            return error("temporarily_unavailable", 503)
+
+    def oauth_request(self, method, path, params, headers):
+        return OAuthRequest(method, self.config.issuer + path, params, headers)
+
+    def browser_session(self, request):
+        token = request.cookies.get(ACCESS_COOKIE_NAME)
+        if not token:
+            return None
+        try:
+            login = auth_lifecycle.validate_access_session(token)
+            claims = JWTTokenHandler.decode_access_token(token)
+        except HTTPException as exc:
+            if exc.status_code in (401, 403):
+                return None
+            raise
+        return login, {
+            "user_hash": login.user_hash,
+            "session_scope": login.scope,
+            "family_id": claims["family_id"],
+            "session_id": claims["session_id"],
+            "auth_time": claims.get("auth_time"),
+        }
+
+    def validated_grant(self, params):
+        return self.issuer.get_consent_grant(self.oauth_request("GET", "/oauth/authorize", params, {}))
+
+    def session_for_project(self, session, project):
+        if not session:
+            return None
+        login, binding = session
+        project_name = login.project_name
+        if login.scope == "project" and login.project_hash != project:
+            return None
+        if login.scope == "platform":
+            if login.user_type not in {"root", "admin"}:
+                return None
+            context = auth_lifecycle.reconstruct_auth_context(
+                {
+                    "user_hash": login.user_hash,
+                    "user_id": login.user_id,
+                    "scope": "project",
+                    "project_hash": project,
+                }
+            )
+            if context is None:
+                return None
+            project_name = context.project.project_name
+        elif login.scope != "project":
+            return None
+        return {**binding, "project_hash": project}, project_name
+
+    def take_ticket(self, request, kind, ticket):
+        pending = self.issuer.read(kind, ticket)
+        if not pending or not secrets.compare_digest(
+            pending["browser"], fingerprint(request.cookies.get(BROWSER_COOKIE, ""))
+        ):
+            return None
+        return pending if self.issuer.redis.getdel(self.issuer.key(kind, ticket)) else None
+
+    def consent_scopes(self, grant, login):
+        scopes = set(grant.request.scope.split())
+        if not scopes.intersection({TOOLS_READ, TOOLS_WRITE}):
+            return scopes
+        if login.user_type != "root":
+            return scopes - {TOOLS_READ, TOOLS_WRITE}
+        policy = self.issuer.catalog.settings()
+        if grant.client.client_id not in policy["client_ids"]:
+            return scopes - {TOOLS_READ, TOOLS_WRITE}
+        if not policy["mutations_enabled"]:
+            scopes.discard(TOOLS_WRITE)
+        return scopes
+
+    def authorize(self, request, params):
+        grant = self.validated_grant(params)
+        resource = grant.request.resource
+        session = self.browser_session(request)
+        saved = {key: value for key, value in params.items() if key in AUTHORIZATION_FIELDS}
+        browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(32)
+        project = params.get("login_project")
+        if session:
+            login = session[0]
+            available = self.issuer.catalog.login_projects(login.user_id, login.user_type, resource)
+            if not available or (project is not None and project not in available):
+                return error("access_denied", 403)
+        else:
+            available = {key: key for key in resource.project_hashes or ()}
+        choices = [
+            (name, "/oauth/authorize?" + urlencode({**saved, "login_project": key}))
+            for key, name in available.items()
+        ]
+        if project is None and not session and resource.project_hashes is None:
+            lookup = secrets.token_urlsafe(32)
+            self.issuer.store(
+                "project-picker",
+                lookup,
+                {
+                    "browser": fingerprint(browser),
+                    "params": saved,
+                    "revisions": [grant.client.revision, resource.revision],
+                },
+                CONSENT_TTL,
+            )
+            response = choose_project_page(resource.display_name, saved, lookup)
+            response.set_cookie(BROWSER_COOKIE, browser, secure=True, httponly=True, samesite="lax", path="/")
+            return response
+        if project is None:
+            current = session[0].project_hash if session else None
+            if session and current not in available and len(available) > 1:
+                return signed_project_page(resource.display_name, choices)
+            project = current if current in available else next(iter(available), None)
+        if not resource.accepts_project(project):
+            return error("access_denied", 403)
+        binding, project_name = self.session_for_project(session, project) or (None, None)
+        ticket = secrets.token_urlsafe(32)
+        saved["login_project"] = project
+        record = {
+            "browser": fingerprint(browser),
+            "params": saved,
+            "binding": binding,
+            "revisions": [grant.client.revision, resource.revision],
+        }
+        if binding:
+            login = session[0]
+            scopes = self.consent_scopes(grant, login)
+            record["scopes"] = sorted(scopes)
+            self.issuer.store("consent", ticket, record, CONSENT_TTL)
+            response = consent_page(
+                grant.client,
+                grant.redirect_uri,
+                resource,
+                f"{project_name or ''} ({project})",
+                login.username or login.user_hash,
+                ticket,
+                scopes,
+                choices,
+            )
+        else:
+            bindings = federation.login_bindings(project, self.config.issuer)
+            if bindings:
+                self.issuer.store("login", ticket, record, CONSENT_TTL)
+            response = login_page(
+                project,
+                choices,
+                [(k, v.config.display_name or k) for k, v in bindings.items()],
+                ticket,
+                switch_session=bool(
+                    session and session[0].scope == "project" and session[0].project_hash != project
+                ),
+            )
+        response.set_cookie(BROWSER_COOKIE, browser, secure=True, httponly=True, samesite="lax", path="/")
+        return response
+
+    async def login_projects(self, request):
+        """Show a password holder their login projects without issuing a session or OAuth grant."""
+        if (
+            request.headers.get("host", "").lower() not in self.config.allowed_hosts
+            or request.headers.get("origin") != self.config.issuer
+        ):
+            return error("access_denied", 403)
+        if (
+            request.headers.get("content-type", "").split(";")[0].strip()
+            != "application/x-www-form-urlencoded"
+        ):
+            return error("invalid_request", 400)
+        try:
+            data = parameters(await request.form())
+            pending = await run_in_threadpool(self.issuer.read, "project-picker", data.get("ticket", ""))
+            if not pending or not secrets.compare_digest(
+                pending["browser"], fingerprint(request.cookies.get(BROWSER_COOKIE, ""))
+            ):
+                return error("access_denied", 403)
+            grant = await run_in_threadpool(self.validated_grant, pending["params"])
+            resource = grant.request.resource
+            if (
+                pending["revisions"] != [grant.client.revision, resource.revision]
+                or resource.project_hashes is not None
+            ):
+                return error("access_denied", 403)
+            if not data.get("username") or not data.get("password"):
+                return error("invalid_request", 400)
+            user = await verify_login_password(
+                request, data["username"], data["password"], "MCP login projects"
+            )
+            if isinstance(user, JSONResponse):
+                user.headers.update(NO_STORE)
+                return user
+            projects = await run_in_threadpool(
+                self.issuer.catalog.login_projects, user.id, user.user_type, resource
+            )
+            return JSONResponse(
+                {"projects": [{"id": key, "name": name} for key, name in projects.items()]}, headers=NO_STORE
+            )
+        except AuthenticationError:
+            return error("invalid_credentials", 401)
+        except OAuth2Error:
+            return error("invalid_request", 400)
+        except (RedisError, MySQLError, DatabaseError):
+            return error("temporarily_unavailable", 503)
+
+    def consent(self, request, params):
+        if request.headers.get("origin", self.config.issuer) != self.config.issuer or params.get(
+            "decision"
+        ) not in {"allow", "deny"}:
+            return error("invalid_request", 400)
+        ticket = params.get("ticket", "")
+        pending = self.take_ticket(request, "consent", ticket)
+        if not pending or not pending["params"].get("login_project"):
+            return error("access_denied", 403)
+        session = self.browser_session(request)
+        current = self.session_for_project(session, pending["params"]["login_project"])
+        if current is None or pending["binding"] != current[0]:
+            return error("access_denied", 403)
+        oauth = self.oauth_request("GET", "/oauth/authorize", pending["params"], {})
+        grant = self.issuer.get_consent_grant(oauth)
+        if not grant.request.resource.accepts_project(pending["params"]["login_project"]) or pending.get(
+            "revisions"
+        ) != [grant.client.revision, grant.request.resource.revision]:
+            return error("access_denied", 403)
+        user = pending["binding"] if params["decision"] == "allow" else None
+        # A client cannot add administrator scopes to an existing pilot consent.
+        scopes = self.consent_scopes(grant, session[0]) & set(pending.get("scopes", []))
+        if grant.request.resource.scope not in scopes:
+            return error("access_denied", 403)
+        if params.get("allow_reads") != "yes":
+            scopes.discard(TOOLS_READ)
+        if params.get("allow_changes") != "yes":
+            scopes.discard(TOOLS_WRITE)
+        oauth.consented_scopes = scopes
+        oauth.consented_revisions = pending["revisions"]
+        logger.info(
+            "MCP consent decision=%s client=%s project=%s",
+            params["decision"],
+            grant.client.client_id,
+            fingerprint(pending["params"]["login_project"])[:12],
+        )
+        return self.issuer.create_authorization_response(oauth, grant_user=user, grant=grant)
+
+    def token(self, request, params):
+        oauth = self.oauth_request("POST", "/oauth/token", params, request.headers)
+        if params.get("grant_type") == "refresh_token":
+            return self.issuer.refresh(oauth)
+        return self.issuer.create_token_response(oauth)
+
+    def revoke(self, request, params):
+        return self.issuer.revoke(self.oauth_request("POST", "/oauth/revoke", params, request.headers))
+
+    def introspect(self, request, params):
+        try:
+            name, password = extract_basic_authorization(request.headers)
+        except (ValueError, UnicodeError):
+            name, password = None, None
+        resource = self.issuer.catalog.resource_by_id(name) if name else None
+        if (
+            not resource
+            or not resource.enabled
+            or not resource.secret_digest
+            or not password
+            or not secrets.compare_digest(fingerprint(password), resource.secret_digest)
+        ):
+            self.limiter.check_start(ip_address=client_ip(request), scope="mcp-invalid-introspection")
+            return error("invalid_client", 401, {"WWW-Authenticate": 'Basic realm="introspection"'})
+        if not params.get("token"):
+            return error("invalid_request", 400)
+        return JSONResponse(self.issuer.inspect_access(params["token"], resource.audience), headers=NO_STORE)
+
+    async def federated_start(self, request):
+        if (
+            request.headers.get("host", "").lower() not in self.config.allowed_hosts
+            or request.headers.get("origin") != self.config.issuer
+        ):
+            return error("access_denied", 403)
+        try:
+            data = parameters(await request.form())
+            pending = await run_in_threadpool(self.take_ticket, request, "login", data.get("ticket", ""))
+            if not pending:
+                return error("access_denied", 403)
+            return await federation.start(self, request, data, pending)
+        except OAuth2Error as exc:
+            return self.issuer.handle_error_response(None, exc)
+        except (RedisError, MySQLError, OAuthConnectionUnavailable, OAuthStateStoreUnavailable):
+            return error("temporarily_unavailable", 503)
+
+    async def federated_callback(self, request):
+        if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
+            return error("invalid_request", 400)
+        try:
+            data = parameters(await request.form() if request.method == "POST" else request.query_params)
+            return await federation.callback(self, request, data)
+        except OAuth2Error as exc:
+            return self.issuer.handle_error_response(None, exc)
+        except (RedisError, MySQLError, OAuthConnectionUnavailable, OAuthStateStoreUnavailable):
+            return error("temporarily_unavailable", 503)

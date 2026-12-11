@@ -62,6 +62,7 @@ services:
       - ./schemas/triggers/08_oauth_connections_triggers.sql:/docker-entrypoint-initdb.d/52_tr_08_oauth_connections.sql
       - ./schemas/tables/14_assistant.sql:/docker-entrypoint-initdb.d/53_tb_14_assistant.sql
       - ./schemas/tables/15_group_scope.sql:/docker-entrypoint-initdb.d/53a_tb_15_group_scope.sql
+      - ./schemas/tables/16_mcp_oauth.sql:/docker-entrypoint-initdb.d/54a_tb_16_mcp_oauth.sql
       - ./schemas/triggers/09_group_scope_triggers.sql:/docker-entrypoint-initdb.d/54_tr_09_group_scope.sql
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-ptest_root"]

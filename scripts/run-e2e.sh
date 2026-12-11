@@ -306,10 +306,21 @@ E2E_MYSQL_IMAGE_ID="$(compose_image_id mysql-test)" || exit 2
 E2E_REDIS_IMAGE_ID="$(compose_image_id redis-test)" || exit 2
 E2E_MAILPIT_IMAGE_ID="$(compose_image_id mailpit-test)" || exit 2
 
+# The billing round-trip exercises the real client SDK against the test API.
+# Limit the mount to the Python package, keeping its checkout and venv private.
+sdk_args=()
+sdk_src="${E2E_MAGIC_AUTH_CLIENT_SRC:-${ROOT_DIR}/../magic_auth_client/src}"
+if [[ -f "${sdk_src}/magic_auth_client/__init__.py" ]]; then
+  sdk_package="$(cd "${sdk_src}/magic_auth_client" && pwd -P)"
+  sdk_args=(--volume "${sdk_package}:/opt/test-sdk/magic_auth_client:ro")
+  printf 'Using read-only magic_auth_client from %s\n' "${sdk_package}"
+fi
+
 compose run \
   --rm \
   --no-deps \
   --user "$(id -u):$(id -g)" \
+  "${sdk_args[@]}" \
   -e "E2E_EXPECTED_SOURCE_FINGERPRINT=${E2E_EXPECTED_SOURCE_FINGERPRINT}" \
   -e "E2E_RUNNER_IMAGE_ID=${E2E_RUNNER_IMAGE_ID}" \
   -e "E2E_MYSQL_IMAGE_ID=${E2E_MYSQL_IMAGE_ID}" \

@@ -30,6 +30,7 @@ PATCH_FILES = (
     "tables/11_patreon_entitlements.sql",
     "tables/13_oauth_connections.sql",
     "tables/14_assistant.sql",
+    "tables/16_mcp_oauth.sql",
     "tables/06_create_views.sql",
     "stored_procedures/01_user_management.sql",
     "stored_procedures/02_user_groups.sql",

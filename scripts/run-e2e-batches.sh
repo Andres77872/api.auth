@@ -344,6 +344,13 @@ for target in "${targets[@]}"; do
   if [[ "${target}" == tests/integration/* ]]; then
     marker_args=(-m real_db)
   fi
+  # Keep the host PYTHONPATH unset. Only the SDK round-trip needs the
+  # package mounted read-only by run-e2e.sh.
+  sdk_args=()
+  if [[ "${target}" == tests/integration/test_billing_scope_real_db.py \
+        && -f /opt/test-sdk/magic_auth_client/__init__.py ]]; then
+    sdk_args=(-o pythonpath=/opt/test-sdk)
+  fi
   batch_report="$(printf '%s/junit.%04d.xml' "${ARTIFACT_DIR}" "${batch_number}")"
   if ! : > "${batch_report}"; then
     printf 'FAIL unable to initialize JUnit report %s\n' "${batch_report}" \
@@ -357,6 +364,7 @@ for target in "${targets[@]}"; do
     python -m pytest \
       "${target}" \
       "${marker_args[@]}" \
+      "${sdk_args[@]}" \
       -o addopts= \
       "${PYTEST_PLUGIN_ARGS[@]}" \
       --strict-markers \

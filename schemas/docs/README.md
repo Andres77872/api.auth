@@ -735,7 +735,7 @@ as a known schema/runtime gap before enabling billing activity persistence.
 - **Database**: MySQL 8.0+
 - **Character Set**: utf8mb4
 - **Collation**: utf8mb4_unicode_ci
-- **Tables**: 84 CREATE TABLE declarations (the coordination table is declared in core and catch-up setup)
+- **Tables**: 88 CREATE TABLE declarations (including the OAuth issuer registry, local MCP settings and tool policies)
 - **Indexes**: 77 explicit `CREATE INDEX` / `CREATE UNIQUE INDEX` statements
 - **Stored Procedures**: 332
 - **Functions**: 1

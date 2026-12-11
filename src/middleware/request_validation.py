@@ -4,6 +4,7 @@ Request Validation and Processing Middleware
 Handles request validation, processing time tracking, and activity logging context.
 """
 
+import asyncio
 import os
 import time
 import logging
@@ -16,6 +17,7 @@ from src.Util.error_handler import ValidationError, ErrorCode, build_error_respo
 from src.Util.activity_logger import set_request_context, clear_request_context
 from src.Util.auth_constants import DEFAULT_ALLOWED_ORIGINS
 from src.Util.logger_ws import logger
+from src.mcp_auth import is_protocol_request
 from src.middleware.body_limit import apply_reject_cors_headers
 
 # Configure logging
@@ -31,6 +33,20 @@ ALLOWED_ORIGINS = [o.strip() for o in _allowed_origins_env.split(",") if o.strip
 def _apply_cors_reject_headers(request: Request, response: Response) -> None:
     """Reflect a whitelisted Origin on early reject responses (never wildcard)."""
     apply_reject_cors_headers(request.scope, response, ALLOWED_ORIGINS)
+
+
+async def _send_access_log(data: dict) -> None:
+    """Keep access-log delivery independent of the outcome of the application call.
+
+    In-process ASGI clients await background tasks. A delivery failure must not
+    turn a completed action into an apparent failure that callers might retry.
+    """
+    try:
+        async with asyncio.timeout(2):
+            await logger(data, 'auth', 'access')
+    except Exception as exc:
+        # Exceptions from HTTP clients can include credentials or request URLs.
+        log.warning("Access log delivery failed (%s)", type(exc).__name__)
 
 
 class RequestValidationMiddleware(BaseHTTPMiddleware):
@@ -59,6 +75,9 @@ class RequestValidationMiddleware(BaseHTTPMiddleware):
         Returns:
             Response from endpoint or validation error response
         """
+        if is_protocol_request(request):
+            # Protocol queries can contain state. Do not forward them to the HTTP access logger.
+            return await call_next(request)
         start_time = time.time()
         
         # Validate user-agent header
@@ -101,13 +120,13 @@ class RequestValidationMiddleware(BaseHTTPMiddleware):
             
             # Log request in background
             background_task = BackgroundTasks()
-            background_task.add_task(logger, data, 'auth', 'access')
+            background_task.add_task(_send_access_log, data)
             
             # Merge with existing background tasks if any
             if hasattr(response, 'background'):
                 if response.background:
                     # Add our task to existing background
-                    response.background.add_task(logger, data, 'auth', 'access')
+                    response.background.add_task(_send_access_log, data)
                 else:
                     response.background = background_task
             else:

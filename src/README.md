@@ -12,6 +12,10 @@ to find a tag. Integration guides are rendered at
 URL for plain Markdown. LLMs and agents can start from [/llms.txt](/llms.txt), a
 short guide with curl examples that links back to this document.
 
+## MCP OAuth
+
+The issuer authenticates users for registered services. Root operators manage applications, protected resources and the built-in tools under the MCP administration tag. Users can list and revoke their own grants under MCP connections. HTTP discovery and client setup are documented in the [integration guide](/documentation/oauth/integracion.md).
+
 ## Credentials
 
 | Credential | How to send it | Scheme in this document | Accepted by |

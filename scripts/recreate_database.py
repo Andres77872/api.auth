@@ -103,6 +103,7 @@ BILLING_PROVIDER_FACT_FILES = [
 OAUTH_CONNECTION_FILES = [
     'tables/13_oauth_connections.sql',  # schemas/tables/13_oauth_connections.sql
     'tables/14_assistant.sql',  # root-only assistant and LangGraph persistence
+    'tables/16_mcp_oauth.sql',
     'stored_procedures/19_oauth_connections.sql',  # schemas/stored_procedures/19_oauth_connections.sql
     'triggers/08_oauth_connections_triggers.sql',  # schemas/triggers/08_oauth_connections_triggers.sql
 ]

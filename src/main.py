@@ -2,7 +2,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.responses import RedirectResponse
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Optional
 from enum import Enum
@@ -29,6 +29,9 @@ from src.Util.oauth.registry import register_default_adapters
 from src.Util.openapi_metadata import OPENAPI_TAGS, SWAGGER_UI_PARAMETERS, install_openapi_metadata
 from src.Util.password_work import PasswordWorkPool, load_password_work_policy
 from src.Util.proxy_config import validate_forwarded_allow_ips
+from src.mcp_auth.config import Settings as MCPSettings
+from src.mcp_auth import admin as mcp_admin
+from starlette.concurrency import run_in_threadpool
 
 # The OpenAPI description is src/README.md, resolved relative to this file so
 # the app does not depend on the working directory it is started from.
@@ -42,7 +45,12 @@ async def lifespan(application: FastAPI):
     # Keeps `is_active` of expired API keys in step with `expires_at` (see api_key_expiry).
     api_key_expiry_sweeper = asyncio.create_task(run_api_key_expiry_sweeper())
     try:
-        yield
+        mcp_http = getattr(application.state, "mcp_http", None)
+        if mcp_http:
+            issuer = application.state.mcp_issuer
+            await run_in_threadpool(issuer.catalog.bootstrap, issuer.settings)
+        async with mcp_http.router.lifespan_context(mcp_http) if mcp_http else nullcontext():
+            yield
     finally:
         api_key_expiry_sweeper.cancel()
         with suppress(asyncio.CancelledError):
@@ -106,6 +114,15 @@ app.include_router(permission_assignments.router)
 app.include_router(audit_logs.router)
 app.include_router(api_keys.router)
 app.include_router(assistant.router)
+app.include_router(mcp_admin.router)
+app.include_router(mcp_admin.connections_router)
+
+mcp_settings = MCPSettings.from_env()
+if mcp_settings:
+    from src.Util.db_config import redis_client
+    from src.mcp_auth.resource import install
+
+    install(app, mcp_settings, redis_client)
 
 
 # CORS configuration — explicit browser clients only.
@@ -118,7 +135,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Retry-After"],
+    expose_headers=["Retry-After", "WWW-Authenticate"] if mcp_settings else ["Retry-After"],
 )
 
 # Add Request Validation Middleware (validates requests, tracks time, logs activity)

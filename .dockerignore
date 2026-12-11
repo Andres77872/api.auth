@@ -17,6 +17,9 @@ test-results
 .env
 .env.test
 .env.prod
+.env.*
+.dev
+.migration-backups
 *.log
 tmp
 dist

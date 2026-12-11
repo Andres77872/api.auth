@@ -19,6 +19,14 @@ from src.Util.error_handler import ErrorCategory, ErrorCode
 # Swagger UI lists tags in this order; each description is the section intro.
 OPENAPI_TAGS: List[Dict[str, str]] = [
     {
+        "name": "MCP connections",
+        "description": "View and revoke OAuth connections belonging to the signed-in user.",
+    },
+    {
+        "name": "MCP administration",
+        "description": "Root management of OAuth clients, resource audiences, grants and tools on api.auth's own MCP.",
+    },
+    {
         "name": "Authentication",
         "description": (
             "Local username/password login (project-scoped and root/admin platform), "
@@ -179,7 +187,7 @@ OPENAPI_TAGS: List[Dict[str, str]] = [
 # ReDoc sidebar grouping. Every tag above must appear in exactly one group,
 # because ReDoc hides tags that belong to no group.
 OPENAPI_TAG_GROUPS: List[Dict[str, Any]] = [
-    {"name": "Sign-in", "tags": ["Authentication", "OAuth", "Patreon Link"]},
+    {"name": "Sign-in", "tags": ["Authentication", "OAuth", "MCP connections", "Patreon Link"]},
     {
         "name": "Users and Access",
         "tags": [
@@ -195,7 +203,7 @@ OPENAPI_TAG_GROUPS: List[Dict[str, Any]] = [
         ],
     },
     {"name": "Billing", "tags": ["Admin - Billing", "Billing Internal", "Stripe Webhooks"]},
-    {"name": "Integrations", "tags": ["Admin - OAuth", "Admin - Patreon", "Patreon Internal", "Patreon Webhooks"]},
+    {"name": "Integrations", "tags": ["Admin - OAuth", "MCP administration", "Admin - Patreon", "Patreon Internal", "Patreon Webhooks"]},
     {"name": "Email", "tags": ["Admin - Email Templates", "Internal Email", "Email Webhooks"]},
     {
         "name": "Operations",

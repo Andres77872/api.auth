@@ -300,6 +300,7 @@ class PipelineDeps:
     set_cookies: Callable[[Response, Any], None] | None = None
     cookie_path: str = "/auth/oauth"
     settings: OAuthDeploymentSettings | None = None
+    state_cookie_name: Callable[[str], str] | None = None
 
     def adapter(self, resolved: ResolvedConnection) -> OAuthProviderAdapter:
         return self.adapter_for(resolved) if self.adapter_for else resolved.adapter
@@ -359,7 +360,7 @@ class OAuthPipeline:
     def _set_binding_cookie(self, response: Response, created: OAuthStateCreated) -> None:
         metadata = created.cookie_metadata
         response.set_cookie(
-            key=metadata.name,
+            key=self.deps.state_cookie_name(created.state) if self.deps.state_cookie_name else metadata.name,
             value=created.state_fingerprint,
             max_age=metadata.max_age_seconds,
             httponly=metadata.httponly,
@@ -472,7 +473,8 @@ class OAuthPipeline:
 
         # The browser-binding cookie only exists on direct-browser round trips. Behind a
         # BFF the callback arrives server-to-server without it, so it is enforced when present.
-        cookie_value = request.cookies.get("oauth_state") if request.cookies else None
+        cookie_name = self.deps.state_cookie_name(state) if self.deps.state_cookie_name else "oauth_state"
+        cookie_value = request.cookies.get(cookie_name)
         if cookie_value and not hmac.compare_digest(str(cookie_value), record.state_fingerprint):
             await self.deps.emit(
                 EVENT_STATE_REJECTED,

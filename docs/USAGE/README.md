@@ -110,6 +110,8 @@ Operations → Runbooks.
 
 ## API surface
 
+MCP management and personal connections are implemented separately under `src/mcp_auth/`. The dashboard at `/mcp` uses `/admin/mcp` and users can list or revoke their grants at `/auth/mcp/connections`. OAuth clients discover the public protocol endpoints from the resource and issuer metadata.
+
 API version `3.0.0` registers **239 HTTP method/path operations across 27 `src/routes/*.py`
 modules** (`assistant.py` adds one WebSocket endpoint and no HTTP operations). The count excludes
 FastAPI's built-in `/docs`, `/redoc` and `/openapi.json` routes and the routes declared directly in

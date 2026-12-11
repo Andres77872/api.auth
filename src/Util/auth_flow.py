@@ -193,6 +193,11 @@ def _access_token_claims(access_token: Optional[str], decode_access_token_fn=Non
     try:
         if decode_access_token_fn is None:
             from src.Util.JWT_Security import JWTTokenHandler
+            from src.Util.operation_session import current_operation
+
+            operation = current_operation(access_token)
+            if operation is not None:
+                return operation.claims
 
             decode_access_token_fn = JWTTokenHandler.decode_access_token
         return decode_access_token_fn(access_token)

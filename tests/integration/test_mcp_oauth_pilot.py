@@ -1,0 +1,1251 @@
+"""One real ASGI issuer, the SDK transport, real session JWTs and isolated Redis/DB boundaries."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import re
+import secrets
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
+
+import fakeredis
+import httpx
+import pytest
+from fastapi import FastAPI, Form, HTTPException, Request
+from redis.exceptions import ConnectionError as RedisConnectionError
+
+from src.mcp_auth import admin, federation, protocol_access_log_filter
+from src.mcp_auth.catalog import Catalog, Resource
+from src.mcp_auth.config import (
+    ACCESS_SCOPE,
+    INTERNAL_RESOURCE,
+    OFFLINE_SCOPE,
+    PROJECT_SCOPE,
+    TOOLS_READ,
+    TOOLS_WRITE,
+    OAuthClient,
+    Settings,
+    digest,
+)
+from src.mcp_auth.endpoints import BROWSER_COOKIE
+from src.mcp_auth.resource import PRM_PATH, install
+from src.Util import auth_lifecycle
+from src.Util.cache_manager import cache_manager
+
+ORIGIN = "https://issuer.example"
+RESOURCE = ORIGIN + "/mcp"
+CALLBACK = "http://127.0.0.1:32100/callback"
+
+
+@pytest.fixture
+async def pilot(monkeypatch):
+    store = fakeredis.FakeRedis()
+    members = ["readers"]
+    user = SimpleNamespace(
+        id="1", user_hash="user-a", username="reader", user_type="consumer", is_active=True
+    )
+    project = SimpleNamespace(id="2", project_hash="project-a", project_name="Project A", is_active=True)
+    monkeypatch.setattr(auth_lifecycle, "redis_client", store)
+    monkeypatch.setattr(cache_manager, "redis", store)
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_by_hash", lambda *a, **kw: user)
+    monkeypatch.setattr(auth_lifecycle, "_default_get_project_by_hash", lambda _: project)
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_groups_in_project_by_hash", lambda *_: members)
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_permissions", lambda _: [])
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_accessible_projects", lambda _: [project])
+    monkeypatch.setattr("src.Util.session_plan.resolve_session_plan", lambda *a, **kw: None)
+    clients = {
+        name: OAuthClient(name, ("http://127.0.0.1/callback",), resource_ids=(INTERNAL_RESOURCE, "external"))
+        for name in ("codex-cli", "other")
+    }
+    settings = Settings(ORIGIN, project.project_hash, clients, "fixture-introspection")
+    local = Resource(
+        INTERNAL_RESOURCE, RESOURCE, "api.auth", ("project-a",), True, 1, digest("fixture-introspection")
+    )
+    external = Resource(
+        "external",
+        "https://external.example/mcp",
+        "Reports",
+        ("project-a",),
+        True,
+        1,
+        digest("external-secret"),
+    )
+    resources = {r.resource_id: r for r in (local, external)}
+    catalog = Mock(spec=Catalog)
+    catalog.client.side_effect = clients.get
+    catalog.resource_for.side_effect = lambda aud: next(
+        (r for r in resources.values() if r.audience == aud), None
+    )
+    catalog.resource_by_id.side_effect = resources.get
+    catalog.login_projects.side_effect = lambda _, kind, resource: {
+        k: n
+        for k, n in (("project-a", "Project A"), ("project-b", "Project B"))
+        if (kind == "root" or k == "project-a") and resource.accepts_project(k)
+    }
+    catalog.settings.return_value = {
+        "client_ids": ["codex-cli"],
+        "enabled_skills": ["users"],
+        "mutations_enabled": False,
+        "revision": 1,
+    }
+    catalog.policies.return_value = (
+        catalog.settings.return_value,
+        {
+            name: {"tool_name": name, "enabled": True, "required_permissions": [], "revision": 1}
+            for name in ("get_current_project", "users__list_all_users", "users__reset_user_password")
+        },
+    )
+    monkeypatch.setenv("OAUTH_ENABLED", "false")
+
+    app = FastAPI()
+    app.state.calls = []
+
+    async def read_users(request: Request, limit: int = 10):
+        from src.Util.auth_flow import access_token_session_id
+        from src.Util.db.db_enhanced import validate_session
+
+        token = request.headers["authorization"].split()[1]
+        current = validate_session(token)
+        app.state.calls.append((current.user_id, token, access_token_session_id(token)))
+        return {"password": "must-be-redacted", "limit": limit, "user": current.user_hash}
+
+    async def change_user(user_hash: str, new_password: str = Form(...)):
+        app.state.calls.append(("write", user_hash))
+        return {"changed": True, "password": new_password}
+
+    read_users.__module__ = change_user.__module__ = "src.routes.users"
+    read_users.__name__ = "list_all_users"
+    change_user.__name__ = "reset_user_password"
+    app.add_api_route("/users/list", read_users, methods=["GET"])
+    app.add_api_route("/users/{user_hash}/reset-password", change_user, methods=["POST"])
+    monkeypatch.setattr("src.Util.db.db_users.get_user_type", lambda _: user.user_type)
+    app.include_router(admin.router)
+    app.include_router(admin.connections_router)
+    install(app, settings, store, catalog)
+    pair = auth_lifecycle.issue_project_token_pair(user=user, project=project)
+    mcp_http = app.state.mcp_http
+    ready = asyncio.get_running_loop().create_future()
+    stop = asyncio.Event()
+
+    async def serve():
+        # The SDK's AnyIO task group must enter and exit its lifespan in the same task.
+        async with mcp_http.router.lifespan_context(mcp_http):
+            ready.set_result(None)
+            await stop.wait()
+
+    server = asyncio.create_task(serve())
+    try:
+        await asyncio.wait([ready, server], return_when=asyncio.FIRST_COMPLETED)
+        if server.done():
+            await server
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
+            http.cookies.set("access_token", pair.access_token)
+            yield SimpleNamespace(
+                http=http,
+                pair=pair,
+                members=members,
+                store=store,
+                user=user,
+                clients=clients,
+                resources=resources,
+                catalog=catalog,
+                issuer=app.state.mcp_issuer,
+                app=app,
+            )
+    finally:
+        stop.set()
+        await server
+
+
+def authorization(**overrides):
+    verifier = secrets.token_urlsafe(40)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    params = {
+        "response_type": "code",
+        "redirect_uri": CALLBACK,
+        "resource": RESOURCE,
+        "client_id": "codex-cli",
+        "scope": PROJECT_SCOPE,
+        "state": "test-state",
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+    }
+    return params | overrides, verifier
+
+
+async def ticket(http, params):
+    page = await http.get("/oauth/authorize", params=params)
+    assert page.status_code == 200 and "Project A" in page.text
+    assert page.headers["referrer-policy"] == "strict-origin"
+    return re.search(r'name="ticket" type="hidden" value="([^"]+)"', page.text)[1]
+
+
+async def approved(http, *, consent=None, **kwargs):
+    params, verifier = authorization(**kwargs)
+    response = await http.post(
+        "/oauth/consent", data={"ticket": await ticket(http, params), "decision": "allow", **(consent or {})}
+    )
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location._replace(query="").geturl() == CALLBACK
+    query = parse_qs(location.query)
+    assert query["iss"] == [ORIGIN] and query["state"] == [params["state"]]
+    return {
+        "grant_type": "authorization_code",
+        "code": query["code"][0],
+        "client_id": params["client_id"],
+        "resource": params["resource"],
+        "code_verifier": verifier,
+    }
+
+
+async def call_tool(http, token, *, list_tools=False, name="get_current_project", arguments=None):
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    method = "tools/list" if list_tools else "tools/call"
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/json, text/event-stream",
+        "Mcp-Method": method,
+        "MCP-Protocol-Version": "2026-07-28",
+    }
+    params = {"_meta": meta}
+    if not list_tools:
+        params.update(name=name, arguments=arguments or {})
+        headers["Mcp-Name"] = name
+    return await http.post(
+        "/mcp", headers=headers, json={"jsonrpc": "2.0", "method": method, "id": 1, "params": params}
+    )
+
+
+async def test_discovery_and_browser_identity_boundary(pilot):
+    http = pilot.http
+    challenge = await http.post("/mcp")
+    assert challenge.status_code == 401 and ORIGIN + PRM_PATH in challenge.headers["www-authenticate"]
+    assert (await http.get(PRM_PATH)).json()["authorization_servers"] == [ORIGIN]
+    metadata = (await http.get("/.well-known/oauth-authorization-server")).json()
+    assert metadata["issuer"] == ORIGIN and metadata["grant_types_supported"] == [
+        "authorization_code",
+        "refresh_token",
+    ]
+    assert (await call_tool(http, pilot.pair.access_token)).status_code == 401
+    assert (await call_tool(http, pilot.pair.refresh_token)).status_code == 401
+    http.cookies.clear()
+    page = await http.get("/oauth/authorize", params=authorization()[0])
+    assert 'action="/auth/login"' in page.text and 'name="ticket"' not in page.text
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ({"resource": ORIGIN + "/different"}, "invalid_target"),
+        ({"code_challenge_method": "plain"}, "invalid_request"),
+        ({"scope": "project.admin"}, "invalid_scope"),
+    ],
+)
+async def test_authorization_rejections_preserve_issuer_and_state(pilot, override, expected):
+    response = await pilot.http.get("/oauth/authorize", params=authorization(**override)[0])
+    result = parse_qs(urlsplit(response.headers["location"]).query)
+    assert result["error"] == [expected] and result["iss"] == [ORIGIN] and result["state"] == ["test-state"]
+
+
+async def test_callback_and_consent_binding(pilot):
+    http = pilot.http
+    bad = await http.get(
+        "/oauth/authorize", params=authorization(redirect_uri="https://other.example/callback")[0]
+    )
+    assert bad.status_code == 400 and "location" not in bad.headers
+    data = {"ticket": await ticket(http, authorization()[0]), "decision": "deny"}
+    assert (
+        await http.post("/oauth/consent", data=data, headers={"Origin": "https://other.example"})
+    ).status_code == 400
+    assert (await http.post("/oauth/consent", data=data, headers={"Origin": "null"})).status_code == 400
+    cookie = http.cookies.get(BROWSER_COOKIE)
+    http.cookies.delete(BROWSER_COOKIE)
+    assert (await http.post("/oauth/consent", data=data)).status_code == 403
+    http.cookies.set(BROWSER_COOKIE, cookie)
+    denial = await http.post("/oauth/consent", data=data)
+    assert parse_qs(urlsplit(denial.headers["location"]).query)["error"] == ["access_denied"]
+    assert (await http.post("/oauth/consent", data=data)).status_code == 403
+
+
+async def test_repeated_resource_is_one_audience(pilot):
+    params, _ = authorization()
+    pairs = list(params.items())
+    assert await ticket(pilot.http, pairs + [("resource", RESOURCE)])
+    different = await pilot.http.get("/oauth/authorize", params=pairs + [("resource", ORIGIN + "/other")])
+    assert different.json()["error"] == "invalid_target"
+    duplicate_client = await pilot.http.get("/oauth/authorize", params=pairs + [("client_id", "other")])
+    assert duplicate_client.json()["error"] == "invalid_request"
+
+
+async def test_exchange_single_use_and_rechecks_membership(pilot):
+    http = pilot.http
+    form = await approved(http)
+    for change, expected in [
+        ({"resource": ORIGIN}, "invalid_target"),
+        ({"client_id": "other"}, "invalid_grant"),
+        ({"redirect_uri": CALLBACK + "2"}, "invalid_grant"),
+        ({"code_verifier": secrets.token_urlsafe(40)}, "invalid_grant"),
+    ]:
+        assert (await http.post("/oauth/token", data=form | change)).json()["error"] == expected
+    missing = {key: val for key, val in form.items() if key != "resource"}
+    assert (await http.post("/oauth/token", data=missing)).json()["error"] == "invalid_target"
+    replies = await asyncio.gather(http.post("/oauth/token", data=form), http.post("/oauth/token", data=form))
+    assert sorted(reply.status_code for reply in replies) == [200, 400]
+    issued = next(reply for reply in replies if reply.status_code == 200)
+    assert issued.headers["cache-control"] == "no-store" and "refresh_token" not in issued.json()
+    token = issued.json()["access_token"]
+    assert (await call_tool(http, token)).json()["result"]["structuredContent"] == {
+        "project_hash": "project-a",
+        "project_name": "Project A",
+    }
+    assert (await http.post("/oauth/introspect", data={"token": token})).status_code == 401
+    auth = ("api-auth-mcp", "fixture-introspection")
+    data = (await http.post("/oauth/introspect", data={"token": token}, auth=auth)).json()
+    assert data["active"] and data["aud"] == RESOURCE and data["scope"] == PROJECT_SCOPE
+    pilot.members.clear()
+    assert (await call_tool(http, token)).status_code == 401
+    assert (await http.post("/oauth/introspect", data={"token": token}, auth=auth)).json() == {
+        "active": False
+    }
+
+
+async def test_logout_and_origin_close_access(pilot):
+    http = pilot.http
+    token = (await http.post("/oauth/token", data=await approved(http) | {"redirect_uri": CALLBACK})).json()[
+        "access_token"
+    ]
+    assert (await http.post("/mcp", headers={"Origin": "https://different.example"})).status_code == 403
+    auth_lifecycle.revoke_refresh_family(pilot.pair.access_claims["family_id"], reason="test_logout")
+    assert (await call_tool(http, token)).status_code == 401
+
+
+async def test_redis_outage_fails_closed(pilot, monkeypatch):
+    http = pilot.http
+    issued = await http.post("/oauth/token", data=await approved(http))
+
+    def offline(*args):
+        raise RedisConnectionError("test backend unavailable")
+
+    monkeypatch.setattr(pilot.store, "get", offline)
+    read = await call_tool(http, issued.json()["access_token"])
+    assert read.status_code == 503 and read.json()["error"] == "temporarily_unavailable"
+
+
+async def test_unsupported_grants_and_malformed_parameters(pilot):
+    http = pilot.http
+    for grant_type in ("client_credentials", "password"):
+        reply = await http.post("/oauth/token", data={"grant_type": grant_type, "client_id": "codex-cli"})
+        assert reply.status_code == 400 and reply.json()["error"] == "unsupported_grant_type"
+    invalid = await http.get("/oauth/authorize", params=authorization(response_type='"')[0])
+    assert invalid.status_code == 400 and "location" not in invalid.headers
+
+
+async def test_consent_cannot_follow_browser_into_another_family(pilot):
+    http = pilot.http
+    first_ticket = await ticket(http, authorization()[0])
+    project = SimpleNamespace(id="2", project_hash="project-a", project_name="Project A")
+    next_family = auth_lifecycle.issue_project_token_pair(user=pilot.user, project=project)
+    http.cookies.set("access_token", next_family.access_token)
+    denied = await http.post("/oauth/consent", data={"ticket": first_ticket, "decision": "allow"})
+    assert denied.status_code == 403 and "location" not in denied.headers
+
+
+async def test_credentials_expire_in_redis(pilot):
+    http = pilot.http
+    pending = await ticket(http, authorization()[0])
+    (consent_key,) = pilot.store.scan_iter(match="mcp_oauth:*:consent:*")
+    assert 0 < pilot.store.ttl(consent_key) <= 300
+    pilot.store.expire(consent_key, 0)
+    assert (
+        await http.post("/oauth/consent", data={"ticket": pending, "decision": "allow"})
+    ).status_code == 403
+    form = await approved(http)
+    (code_key,) = pilot.store.scan_iter(match="mcp_oauth:*:code:*")
+    assert 0 < pilot.store.ttl(code_key) <= 90
+    pilot.store.expire(code_key, 0)
+    assert (await http.post("/oauth/token", data=form)).json()["error"] == "invalid_grant"
+    token = (await http.post("/oauth/token", data=await approved(http))).json()["access_token"]
+    (token_key,) = pilot.store.scan_iter(match="mcp_oauth:*:access:*")
+    assert 0 < pilot.store.ttl(token_key) <= 600
+    pilot.store.expire(token_key, 0)
+    assert (await call_tool(http, token)).status_code == 401
+
+
+def test_pilot_configuration_and_access_log_redaction(monkeypatch):
+    monkeypatch.delenv("MCP_OAUTH_ISSUER", raising=False)
+    assert Settings.from_env() is None
+    monkeypatch.setenv("MCP_OAUTH_ISSUER", ORIGIN)
+    monkeypatch.setenv("MCP_PILOT_PROJECT_HASH", "project-a")
+    monkeypatch.delenv("MCP_OAUTH_PUBLIC_CLIENTS", raising=False)
+    settings = Settings.from_env()
+    assert settings.clients["codex-cli"].check_redirect_uri(CALLBACK)
+    assert not settings.clients["codex-cli"].check_redirect_uri(CALLBACK + "/other")
+    assert not settings.clients["claude-code"].check_redirect_uri("http://localhost:8412/callback")
+    for issuer in ("http://example.org", ORIGIN + "/path", ORIGIN + "?q=1"):
+        monkeypatch.setenv("MCP_OAUTH_ISSUER", issuer)
+        with pytest.raises(ValueError):
+            Settings.from_env()
+    args = ("127.0.0.1", "GET", "/oauth/authorize?state=private", "1.1", 200)
+    record = logging.makeLogRecord({"args": args})
+    assert protocol_access_log_filter.filter(record) and record.args[2] == "/oauth/authorize"
+
+
+async def issue(pilot, **kwargs):
+    form = await approved(pilot.http, **kwargs)
+    reply = await pilot.http.post("/oauth/token", data=form)
+    assert reply.status_code == 200
+    return reply.json()
+
+
+async def introspect(pilot, token, resource_id="external", secret="external-secret"):
+    response = await pilot.http.post("/oauth/introspect", data={"token": token}, auth=(resource_id, secret))
+    assert response.status_code == 200
+    return response.json()
+
+
+async def test_independent_services_receive_identity_and_enforce_their_own_policy(pilot, monkeypatch):
+    ext = pilot.resources["external"]
+    external = (await issue(pilot, resource=ext.audience, scope=ACCESS_SCOPE))["access_token"]
+    internal = (await issue(pilot))["access_token"]
+    identity = await introspect(pilot, external)
+    assert set(identity) == {"active", "iss", "sub", "aud", "client_id", "scope", "exp", "project_hash"}
+    assert (identity["active"], identity["sub"], identity["aud"], identity["scope"]) == (
+        True,
+        "user-a",
+        ext.audience,
+        ACCESS_SCOPE,
+    )
+    assert await introspect(pilot, internal) == {"active": False}
+    assert await introspect(pilot, external, INTERNAL_RESOURCE, "fixture-introspection") == {"active": False}
+    assert (await call_tool(pilot.http, external)).status_code == 401
+
+    async def exposed():
+        result = await call_tool(pilot.http, internal, list_tools=True)
+        assert result.status_code == 200
+        return [tool["name"] for tool in result.json()["result"]["tools"]]
+
+    assert await exposed() == ["get_current_project"]
+    rule = pilot.catalog.policies.return_value[1]["get_current_project"]
+    rule["required_permissions"] = ["view_reports"]
+    assert await exposed() == []
+    denied = (await call_tool(pilot.http, internal)).json()["result"]
+    assert denied["isError"] and "structuredContent" not in denied
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_permissions", lambda _: ["view_reports"])
+    assert await exposed() == ["get_current_project"]
+    assert (await call_tool(pilot.http, internal)).json()["result"]["structuredContent"][
+        "project_hash"
+    ] == "project-a"
+    rule["enabled"] = False
+    assert await exposed() == []
+    assert (await call_tool(pilot.http, internal)).json()["result"]["isError"]
+    pilot.resources[INTERNAL_RESOURCE] = replace(
+        pilot.resources[INTERNAL_RESOURCE], enabled=False, revision=2
+    )
+    assert (await call_tool(pilot.http, internal)).status_code == 404
+    assert (await pilot.http.get(PRM_PATH)).status_code == 404
+    assert await introspect(pilot, external) == identity
+
+
+async def test_refresh_rotation_replay_revocation_and_client_isolation(pilot):
+    ext = pilot.resources["external"].audience
+
+    async def authorize_external():
+        return await issue(pilot, resource=ext, scope=f"{ACCESS_SCOPE} {OFFLINE_SCOPE}")
+
+    initial = await authorize_external()
+    independent = await authorize_external()
+    data = {
+        "grant_type": "refresh_token",
+        "refresh_token": initial["refresh_token"],
+        "client_id": "codex-cli",
+        "resource": ext,
+    }
+    http = pilot.http
+    assert (await http.post("/oauth/token", data=data | {"resource": RESOURCE})).json()[
+        "error"
+    ] == "invalid_target"
+    assert (await http.post("/oauth/token", data=data | {"client_id": "other"})).json()[
+        "error"
+    ] == "invalid_grant"
+    assert (await http.post("/oauth/token", data=data | {"scope": PROJECT_SCOPE})).json()[
+        "error"
+    ] == "invalid_scope"
+    new = await http.post("/oauth/token", data=data)
+    assert new.status_code == 200 and new.json()["refresh_token"] != initial["refresh_token"]
+    assert (await introspect(pilot, new.json()["access_token"]))["active"]
+    assert (await http.post("/oauth/token", data=data)).json()["error"] == "invalid_grant"
+    assert await introspect(pilot, new.json()["access_token"]) == {"active": False}
+    assert await introspect(pilot, initial["access_token"]) == {"active": False}
+    assert (
+        await http.post("/oauth/revoke", data={"client_id": "other", "token": independent["access_token"]})
+    ).status_code == 200
+    assert (await introspect(pilot, independent["access_token"]))["active"]
+    revoke = {"client_id": "codex-cli", "token": independent["refresh_token"]}
+    assert (await http.post("/oauth/revoke", data=revoke)).status_code == 200
+    assert (await http.post("/oauth/revoke", data=revoke)).status_code == 200
+    assert await introspect(pilot, independent["access_token"]) == {"active": False}
+
+
+async def test_confidential_application_and_registration_versions(pilot):
+    http = pilot.http
+    client = replace(
+        pilot.clients["other"], secret_digest=digest("fixture-confidential"), resource_ids=("external",)
+    )
+    pilot.clients["other"] = client
+    denied = await http.get("/oauth/authorize", params=authorization(client_id="other")[0])
+    assert parse_qs(urlsplit(denied.headers["location"]).query)["error"] == ["invalid_target"]
+    ext = pilot.resources["external"].audience
+    form = await approved(http, client_id="other", resource=ext, scope=ACCESS_SCOPE)
+    assert (await http.post("/oauth/token", data=form)).json()["error"] == "invalid_client"
+    assert (await http.post("/oauth/token", data=form, auth=("other", "wrong"))).json()[
+        "error"
+    ] == "invalid_client"
+    assert (
+        await http.post(
+            "/oauth/token",
+            data=form | {"client_secret": "fixture-confidential"},
+            auth=("other", "fixture-confidential"),
+        )
+    ).json()["error"] == "invalid_client"
+    result = await http.post("/oauth/token", data=form, auth=("other", "fixture-confidential"))
+    assert result.status_code == 200
+    token = result.json()["access_token"]
+    pending = await approved(http, client_id="other", resource=ext, scope=ACCESS_SCOPE)
+    pilot.clients["other"] = replace(client, revision=2)
+    assert await introspect(pilot, token) == {"active": False}
+    stale = await http.post("/oauth/token", data=pending | {"client_secret": "fixture-confidential"})
+    assert stale.json()["error"] == "invalid_grant"
+    result = await http.post(
+        "/oauth/token",
+        data=(await approved(http, client_id="other", resource=ext, scope=ACCESS_SCOPE))
+        | {"client_secret": "fixture-confidential"},
+    )
+    assert result.status_code == 200
+    pilot.resources["external"] = replace(pilot.resources["external"], revision=2)
+    assert await introspect(pilot, result.json()["access_token"]) == {"active": False}
+
+
+async def test_connections_are_owned_by_the_signed_in_user_and_project(pilot):
+    http = pilot.http
+    token = (await issue(pilot))["access_token"]
+    own = (await http.get("/auth/mcp/connections")).json()
+    assert own["total"] == 1 and own["items"][0]["user_hash"] == "user-a"
+    grant_id = own["items"][0]["grant_id"]
+    assert (
+        pilot.issuer.grants(
+            0, 10, SimpleNamespace(scope="project", user_hash="user-a", project_hash="other")
+        )["total"]
+        == 0
+    )
+    assert not pilot.issuer.revoke_grant(grant_id, SimpleNamespace(scope="platform", user_hash="other"))
+    http.cookies.clear()
+    assert (await http.get("/admin/mcp")).status_code == 401
+    assert (await http.get("/auth/mcp/connections")).status_code == 401
+    http.cookies.set("access_token", pilot.pair.access_token)
+    assert (await http.delete("/auth/mcp/connections/" + grant_id)).status_code == 204
+    assert (await http.get("/auth/mcp/connections")).json() == {"items": [], "total": 0}
+    assert (await call_tool(http, token)).status_code == 401
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_federated_login_resumes_original_consent_only_in_the_bound_browser(pilot, monkeypatch, method):
+    from unittest.mock import AsyncMock
+
+    from starlette.responses import RedirectResponse
+
+    from src.Util.Models import LoginResponse, ProjectInfo
+
+    http = pilot.http
+    http.cookies.clear()
+    params, _ = authorization()
+    binding = SimpleNamespace(config=SimpleNamespace(display_name="Test provider"))
+    monkeypatch.setattr(federation, "login_bindings", lambda project, origin: {"work": binding})
+    monkeypatch.setattr(federation, "load_oauth_settings", lambda: SimpleNamespace(enabled=True))
+    pipeline = SimpleNamespace(deps=SimpleNamespace(), _limit=AsyncMock())
+    state = "fixture-upstream-state"
+    pipeline.begin_authorization = AsyncMock(
+        return_value=RedirectResponse("https://idp.example/start?state=" + state, status_code=303)
+    )
+
+    async def complete(request, response, **received):
+        assert received["code"] == "provider-code" and received["state"] == state
+        response.set_cookie("access_token", pilot.pair.access_token, secure=True, httponly=True)
+        return LoginResponse(
+            success=True, project=ProjectInfo(project_hash="project-a", project_name="Project A")
+        )
+
+    pipeline.handle_callback = AsyncMock(side_effect=complete)
+    monkeypatch.setattr(federation, "build_pipeline", lambda: pipeline)
+    page = await http.get("/oauth/authorize", params=params)
+    assert "Test provider" in page.text
+    ticket_value = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
+    form = {"ticket": ticket_value, "connection": "work"}
+    started = await http.post("/oauth/federation/start", data=form, headers={"Origin": ORIGIN})
+    assert started.status_code == 303
+    initiation = pipeline.begin_authorization.await_args.args[1]
+    assert initiation.project_hash == "project-a" and initiation.redirect_uri == ORIGIN + federation.CALLBACK
+    assert (
+        await http.post("/oauth/federation/start", data=form, headers={"Origin": ORIGIN})
+    ).status_code == 403
+    upstream = {"code": "provider-code", "state": state}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pilot.app), base_url=ORIGIN) as second:
+        assert (await second.get(federation.CALLBACK, params=upstream)).status_code == 403
+    returned = await (
+        http.get(federation.CALLBACK, params=upstream)
+        if method == "GET"
+        else http.post(federation.CALLBACK, data=upstream)
+    )
+    assert returned.status_code == 303 and "provider-code" not in returned.headers["location"]
+    screen = await http.get(returned.headers["location"])
+    assert "Autorizar conexión" in screen.text and "Project A" in screen.text
+    assert (await http.get(federation.CALLBACK, params=upstream)).status_code == 403
+
+
+@pytest.mark.real_db
+def test_catalog_persists_write_only_credentials_and_optimistic_versions(
+    app, real_db_conn, real_factory, monkeypatch
+):
+    from src.assistant.catalog import build_catalog
+    from src.mcp_auth.catalog import CatalogConflict
+
+    # Shadow only the registry on this connection so bootstrap can run from scratch
+    # without modifying the shared fixtures or an existing issuer registration.
+    with real_db_conn.cursor() as cur:
+        for table in (
+            "mcp_oauth_resources",
+            "mcp_oauth_clients",
+            "mcp_internal_settings",
+            "mcp_internal_tool_policies",
+        ):
+            cur.execute(f"SHOW CREATE TABLE {table}")
+            cur.execute(cur.fetchone()["Create Table"].replace("CREATE TABLE", "CREATE TEMPORARY TABLE", 1))
+    db = Mock(wraps=real_db_conn)
+    db.close = Mock()
+    monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: db)
+    catalog = Catalog(build_catalog(app))
+    settings = Settings(ORIGIN, "", {"codex-cli": OAuthClient("codex-cli", (CALLBACK,))})
+    catalog.bootstrap(settings)
+    assert len(catalog.overview()["tools"]) == len(build_catalog(app)) + 1
+    state = catalog.settings()
+    assert state["client_ids"] == ["codex-cli"] and not state["mutations_enabled"]
+    saved = admin.InternalSettingsUpdate(**(state | {"enabled_skills": ["users"]}))
+    catalog.save_settings(saved)
+    catalog.bootstrap(settings)
+    assert catalog.settings()["enabled_skills"] == ["users"]
+    with pytest.raises(CatalogConflict):
+        catalog.save_settings(saved)
+    project = real_factory.create_project()
+    fields = {"display_name": "Reports", "project_hashes": [project["project_hash"]], "enabled": True}
+    audience = "https://reports.example/mcp/" + secrets.token_hex(12)
+    created = catalog.save_resource(admin.ResourceCreate(**fields, audience=audience))
+    client = None
+    try:
+        rs = catalog.resource_for(audience)
+        assert rs.resource_id == created["id"] and rs.secret_digest == digest(created["secret"])
+        assert catalog.resource_for(audience.upper()) is None
+        app_fields = {
+            "display_name": "Reports app",
+            "enabled": True,
+            "resource_ids": [rs.resource_id],
+            "redirect_uris": [CALLBACK],
+        }
+        client = catalog.save_client(admin.ClientCreate(**app_fields, confidential=True))
+        assert catalog.client(client["id"]).check_client_secret(client["secret"])
+        with pytest.raises(ValueError):
+            catalog.save_settings(
+                admin.InternalSettingsUpdate(**(catalog.settings() | {"client_ids": [client["id"]]}))
+            )
+        original = catalog.settings()
+        catalog.save_client(admin.ClientUpdate(**app_fields, revision=1), "codex-cli")
+        assert catalog.settings()["client_ids"] == []
+        assert catalog.settings()["revision"] == original["revision"] + 1
+        catalog.save_client(
+            admin.ClientUpdate(**(app_fields | {"resource_ids": [INTERNAL_RESOURCE]}), revision=2),
+            "codex-cli",
+        )
+        catalog.bootstrap(settings)
+        assert catalog.settings()["client_ids"] == []
+        snapshot = catalog.overview()
+        assert any(r["resource_id"] == rs.resource_id and r["has_secret"] for r in snapshot["resources"])
+        assert all(
+            value not in str(snapshot) for value in (created["secret"], client["secret"], rs.secret_digest)
+        )
+        catalog.save_resource(
+            admin.ResourceUpdate(**(fields | {"enabled": False}), revision=1), rs.resource_id
+        )
+        with pytest.raises(CatalogConflict):
+            catalog.save_resource(admin.ResourceUpdate(**fields, revision=1), rs.resource_id)
+        rotated = catalog.rotate("client", client["id"], 1)
+        assert not catalog.client(client["id"]).check_client_secret(client["secret"])
+        assert catalog.client(client["id"]).check_client_secret(rotated["secret"])
+        assert not catalog.resource_by_id(rs.resource_id).enabled
+        any_login = admin.ResourceUpdate(**(fields | {"project_hashes": None}), revision=2)
+        catalog.save_resource(any_login, rs.resource_id)
+        assert catalog.resource_for(audience).project_hashes is None
+        assert Resource(INTERNAL_RESOURCE, RESOURCE, "api.auth", None, True, 2).accepts_project(
+            project["project_hash"]
+        )
+
+    finally:
+        with catalog.cursor() as cur:
+            if client:
+                cur.execute("DELETE FROM mcp_oauth_clients WHERE client_id=%s", (client["id"],))
+            cur.execute("DELETE FROM mcp_oauth_resources WHERE resource_id=%s", (created["id"],))
+
+
+async def test_registered_federated_adapter_establishes_a_canonical_session(pilot, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.Util.oauth.pipeline import OAuthPipeline, PipelineDeps
+    from src.Util.oauth_rate_limit import OAuthRateLimiter
+    from src.Util.oauth_state import OAuthStateStore
+    from tests.integration.test_oauth_generic_multitenant import (
+        FakeIdPAdapter,
+        FakeSource,
+    )
+
+    monkeypatch.setenv("OAUTH_ENABLED", "true")
+    adapter = FakeIdPAdapter()
+    source = FakeSource(adapter)
+    project = SimpleNamespace(
+        id="2", project_hash="project-a", project_name="Project A", is_active=True, archived=False
+    )
+    source.bindings = {
+        "project-a": source._binding(
+            "a", "project-a", ORIGIN + federation.CALLBACK, ORIGIN, group="readers", mode="both"
+        )
+    }
+    monkeypatch.setattr(federation, "get_connection_source", lambda: source)
+    db = Mock()
+    db.get_user_by_external_account.return_value = pilot.user
+    db.get_user_accessible_projects.return_value = [project]
+    db.get_project_by_hash.return_value = project
+    db.get_user_groups_for_user.return_value = []
+    db.handle_db_operation.side_effect = lambda fn, **_: fn()
+    store = OAuthStateStore(redis_client=pilot.store)
+    deps = PipelineDeps(
+        db=db,
+        connection_source=lambda: source,
+        state_store=lambda: store,
+        rate_limiter=lambda: OAuthRateLimiter(redis=pilot.store),
+        record_activity=AsyncMock(),
+    )
+    monkeypatch.setattr(federation, "build_pipeline", lambda: OAuthPipeline(deps))
+    http = pilot.http
+    http.cookies.clear()
+    params, verifier = authorization()
+    page = await http.get("/oauth/authorize", params=params)
+    assert "Fake IdP A" in page.text
+    pending = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
+    start = await http.post(
+        "/oauth/federation/start",
+        data={"ticket": pending, "connection": "fakeidp"},
+        headers={"Origin": ORIGIN},
+    )
+    assert start.status_code == 303
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    # An independent login in another tab must not replace the first transaction's binding.
+    second_page = await http.get("/oauth/authorize", params=params | {"state": "second-tab"})
+    second_ticket = re.search(r'name="ticket" value="([^"]+)"', second_page.text)[1]
+    second_start = await http.post(
+        "/oauth/federation/start",
+        data={"ticket": second_ticket, "connection": "fakeidp"},
+        headers={"Origin": ORIGIN},
+    )
+    assert second_start.status_code == 303
+    returned = await http.get(federation.CALLBACK, params={"code": "reader", "state": state})
+    assert returned.status_code == 303 and returned.cookies.get("access_token")
+    assert adapter.exchanged == [("oac-a", "reader")]
+    returned_params = parse_qs(urlsplit(returned.headers["location"]).query)
+    assert returned_params["state"] == [params["state"]]
+    screen = await http.get(returned.headers["location"])
+    consent = re.search(r'name="ticket" type="hidden" value="([^"]+)"', screen.text)[1]
+    callback = await http.post("/oauth/consent", data={"ticket": consent, "decision": "allow"})
+    code = parse_qs(urlsplit(callback.headers["location"]).query)["code"][0]
+    result = await http.post(
+        "/oauth/token",
+        data={
+            "code": code,
+            "code_verifier": verifier,
+            "client_id": "codex-cli",
+            "resource": RESOURCE,
+            "grant_type": "authorization_code",
+        },
+    )
+    assert result.status_code == 200
+    assert (await call_tool(http, result.json()["access_token"])).json()["result"]["structuredContent"][
+        "project_hash"
+    ] == "project-a"
+
+
+async def test_refresh_concurrency_closes_the_shared_grant_on_reuse(pilot):
+    initial = await issue(pilot, scope=PROJECT_SCOPE + " " + OFFLINE_SCOPE)
+    data = {
+        "client_id": "codex-cli",
+        "grant_type": "refresh_token",
+        "resource": RESOURCE,
+        "refresh_token": initial["refresh_token"],
+    }
+    replies = await asyncio.gather(
+        pilot.http.post("/oauth/token", data=data), pilot.http.post("/oauth/token", data=data)
+    )
+    assert sorted(r.status_code for r in replies) == [200, 400]
+    renewed = next(r for r in replies if r.status_code == 200)
+    assert (await call_tool(pilot.http, renewed.json()["access_token"])).status_code == 401
+
+
+async def test_default_scope_and_multiple_project_login_boundaries(pilot):
+    http = pilot.http
+    ext = pilot.resources["external"]
+    pilot.resources["external"] = replace(ext, project_hashes=("project-b", "project-a"))
+    params, _ = authorization(resource=ext.audience)
+    del params["scope"]
+    assert "mcp.access" in (await http.get("/oauth/authorize", params=params)).text
+    other = await http.get("/oauth/authorize", params=params | {"login_project": "project-b"})
+    assert other.status_code == 403 and "Project B" not in other.text
+    assert (
+        await http.get("/oauth/authorize", params=params | {"login_project": "outside"})
+    ).status_code == 403
+    platform_user = SimpleNamespace(
+        id="root", user_hash="platform-root", username="operator", user_type="root", is_active=True
+    )
+    original = auth_lifecycle._default_get_user_by_hash
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            auth_lifecycle,
+            "_default_get_user_by_hash",
+            lambda value, *args, **kw: platform_user if value == "platform-root" else original(value),
+        )
+        pair = auth_lifecycle.issue_platform_token_pair(user=platform_user)
+        http.cookies.set("access_token", pair.access_token)
+        token = (await issue(pilot, resource=ext.audience, scope=ACCESS_SCOPE, login_project="project-a"))[
+            "access_token"
+        ]
+        identity = await introspect(pilot, token)
+        assert identity["sub"] == "platform-root" and identity["project_hash"] == "project-a"
+
+
+def test_registered_callback_query_is_fixed():
+    from src.mcp_auth.config import check_callback
+
+    callback = check_callback("https://client.example/oauth/callback?tenant=one")
+    client = OAuthClient("client", (callback,))
+    assert client.check_redirect_uri(callback)
+    assert not client.check_redirect_uri(callback.replace("one", "two"))
+    with pytest.raises(ValueError):
+        check_callback("https://client.example/oauth/callback?code=test")
+
+
+async def test_reference_mcp_enforces_its_local_acl_after_http_introspection(pilot, monkeypatch):
+    import json
+
+    from docs.oauth.ejemplo_mcp import create_app
+
+    service = pilot.resources["external"]
+    for name, value in {
+        "AUTH_ISSUER": ORIGIN,
+        "REPORTS_RESOURCE": service.audience,
+        "REPORTS_ID": service.resource_id,
+        "REPORTS_SECRET": "external-secret",
+    }.items():
+        monkeypatch.setenv(name, value)
+    token = (await issue(pilot, resource=service.audience, scope=ACCESS_SCOPE))["access_token"]
+
+    async def attempt(transport, readers):
+        monkeypatch.setenv("REPORTS_READERS", json.dumps(readers))
+        app = create_app(http=httpx.AsyncClient(transport=transport))
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=service.audience) as http,
+        ):
+            meta = {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+            headers = {
+                "Authorization": "Bearer " + token,
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": "leer_informe",
+            }
+            return await http.post(
+                service.audience,
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "leer_informe", "arguments": {}, "_meta": meta},
+                },
+            )
+
+    denied = await attempt(httpx.ASGITransport(app=pilot.app), {})
+    assert denied.status_code == 200 and denied.json()["result"]["isError"]
+    readers = {"project-a": ["user-a"]}
+    allowed = await attempt(httpx.ASGITransport(app=pilot.app), readers)
+    assert allowed.json()["result"]["structuredContent"] == {
+        "proyecto": "project-a",
+        "informe": "Informe de prueba",
+    }
+    unavailable = await attempt(httpx.MockTransport(lambda _: httpx.Response(503)), readers)
+    assert unavailable.status_code == 503
+
+
+async def test_external_service_can_accept_any_authenticated_project(pilot):
+    ext = replace(pilot.resources["external"], project_hashes=None)
+    pilot.resources["external"] = ext
+    token = (await issue(pilot, resource=ext.audience, scope=ACCESS_SCOPE))["access_token"]
+    assert (await introspect(pilot, token))["project_hash"] == "project-a"
+    pilot.members.clear()
+    assert await introspect(pilot, token) == {"active": False}
+    http = pilot.http
+    http.cookies.clear()
+    params, _ = authorization(resource=ext.audience, scope=ACCESS_SCOPE)
+    prompt = await http.get("/oauth/authorize", params=params)
+    assert "Identificador de tu proyecto" in prompt.text and 'name="code_challenge"' in prompt.text
+    sign_in = await http.get("/oauth/authorize", params=params | {"login_project": "another-realm"})
+    assert 'action="/auth/login"' in sign_in.text and "another-realm" in sign_in.text
+
+
+async def test_project_picker_requires_bound_browser_and_valid_credentials(pilot, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.Util.error_handler import AuthenticationError, ErrorCode
+
+    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=None)
+    http = pilot.http
+    http.cookies.clear()
+    page = await http.get("/oauth/authorize", params=authorization()[0])
+    assert (
+        "Consultar mis proyectos" in page.text
+        and "Project A" not in page.text
+        and "Project B" not in page.text
+    )
+    ticket_value = re.search(r'name="ticket" value="([^"]+)"', page.text)[1]
+    form = {"ticket": ticket_value, "username": "reader", "password": "fixture-password"}
+    check = AsyncMock(return_value=pilot.user)
+    monkeypatch.setattr("src.mcp_auth.endpoints.verify_login_password", check)
+    url = "/oauth/login/projects"
+    assert (await http.post(url, data=form, headers={"Origin": "https://other.example"})).status_code == 403
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pilot.app), base_url=ORIGIN) as other:
+        assert (await other.post(url, data=form, headers={"Origin": ORIGIN})).status_code == 403
+    check.assert_not_called()
+    check.side_effect = AuthenticationError(
+        message="Invalid credentials", error_code=ErrorCode.INVALID_CREDENTIALS
+    )
+    assert (await http.post(url, data=form, headers={"Origin": ORIGIN})).status_code == 401
+    check.side_effect = None
+    listing = await http.post(url, data=form, headers={"Origin": ORIGIN})
+    assert listing.json() == {"projects": [{"id": "project-a", "name": "Project A"}]}
+    assert (
+        listing.headers["Cache-Control"] == "no-store"
+        and not listing.cookies
+        and "access_token" not in http.cookies
+    )
+    check.return_value = SimpleNamespace(id="1", user_type="root")
+    root_listing = await http.post(url, data=form, headers={"Origin": ORIGIN})
+    assert [p["id"] for p in root_listing.json()["projects"]] == ["project-a", "project-b"]
+    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], revision=2)
+    assert (await http.post(url, data=form, headers={"Origin": ORIGIN})).status_code == 403
+
+
+def test_login_project_directory_uses_existing_role_and_membership_queries(monkeypatch):
+    projects = [
+        SimpleNamespace(project_hash="a", project_name="A"),
+        SimpleNamespace(project_hash="b", project_name="B"),
+    ]
+    consumer = Mock(side_effect=lambda uid: projects if uid == "root-id" else projects[1:])
+    admin_lookup = Mock(return_value=[{"project_hash": "a", "project_name": "A"}])
+    monkeypatch.setattr("src.mcp_auth.catalog.get_user_accessible_projects", consumer)
+    monkeypatch.setattr("src.mcp_auth.catalog.get_admin_project_assignments_with_details", admin_lookup)
+    resource = Resource(INTERNAL_RESOURCE, RESOURCE, "Local", None, True, 1)
+    catalog = Catalog()
+    assert catalog.login_projects("root-id", "root", resource) == {"a": "A", "b": "B"}
+    assert catalog.login_projects("admin-id", "admin", resource) == {"a": "A"}
+    assert catalog.login_projects("user-id", "consumer", resource) == {"b": "B"}
+    assert catalog.login_projects("user-id", "consumer", replace(resource, project_hashes=("a",))) == {}
+    admin_lookup.assert_called_once_with("admin-id")
+
+
+async def test_project_session_can_choose_another_membership_before_consent(pilot):
+    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=None)
+    pilot.catalog.login_projects.side_effect = lambda *_: {"project-a": "Project A", "project-b": "Project B"}
+    query, _ = authorization()
+    consent = await pilot.http.get("/oauth/authorize", params=query)
+    assert "Project B" in consent.text and "Autorizar conexión" in consent.text
+    chosen = await pilot.http.get("/oauth/authorize", params=query | {"login_project": "project-b"})
+    assert 'data-project="project-b"' in chosen.text and 'name="decision"' not in chosen.text
+    assert (
+        await pilot.http.get("/oauth/authorize", params=query | {"login_project": "project-c"})
+    ).status_code == 403
+
+
+async def test_root_platform_session_selects_among_all_current_projects(pilot, monkeypatch):
+    pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=None)
+    root = SimpleNamespace(
+        id="r", user_hash="root-hash", username="operator", user_type="root", is_active=True
+    )
+    monkeypatch.setattr(auth_lifecycle, "_default_get_user_by_hash", lambda *a, **k: root)
+    pair = auth_lifecycle.issue_platform_token_pair(user=root)
+    pilot.http.cookies.set("access_token", pair.access_token)
+    query, _ = authorization()
+    selected = await pilot.http.get("/oauth/authorize", params=query)
+    assert selected.status_code == 200 and "Elige tu proyecto" in selected.text
+    assert (
+        "Project A" in selected.text
+        and "Project B" in selected.text
+        and 'name="decision"' not in selected.text
+    )
+    consent = await pilot.http.get("/oauth/authorize", params=query | {"login_project": "project-a"})
+    assert "Autorizar conexión" in consent.text
+
+
+def sign_in_as_root(pilot):
+    pilot.user.user_type = "root"
+    pair = auth_lifecycle.issue_platform_token_pair(user=pilot.user)
+    pilot.http.cookies.set("access_token", pair.access_token)
+    return pair
+
+
+async def listed(http, token):
+    reply = await call_tool(http, token, list_tools=True)
+    assert reply.status_code == 200
+    return {tool["name"]: tool for tool in reply.json()["result"]["tools"]}
+
+
+async def test_assistant_tools_require_root_allowed_client_and_distinct_consent(pilot, monkeypatch):
+    scope = f"{PROJECT_SCOPE} {TOOLS_READ} {TOOLS_WRITE}"
+    consent = {"allow_reads": "yes", "allow_changes": "yes"}
+    token = await issue(pilot, scope=scope, consent=consent)
+    assert token["scope"] == PROJECT_SCOPE
+    assert set(await listed(pilot.http, token["access_token"])) == {"get_current_project"}
+    pair = sign_in_as_root(pilot)
+    name = "users__list_all_users"
+    for config in (
+        {"scope": PROJECT_SCOPE, "consent": consent},
+        {"scope": scope},
+        {"scope": scope, "client_id": "other", "consent": consent},
+    ):
+        restricted = await issue(pilot, **config)
+        assert restricted["scope"] == PROJECT_SCOPE
+        assert (await call_tool(pilot.http, restricted["access_token"], name=name)).json()["result"][
+            "isError"
+        ]
+    assert pilot.app.state.calls == []
+    granted = await issue(pilot, scope=scope, consent=consent)
+    assert set(granted["scope"].split()) == {PROJECT_SCOPE, TOOLS_READ}
+    access = granted["access_token"]
+    tools = await listed(pilot.http, access)
+    assert set(tools) == {"get_current_project", name}
+    assert tools[name]["annotations"]["readOnlyHint"] and "query" in tools[name]["inputSchema"]["properties"]
+    response = await call_tool(pilot.http, access, name=name, arguments={"query": {"limit": 2}})
+    body = response.json()["result"]
+    assert not body.get("isError") and body["structuredContent"]["data"] == {
+        "user": "user-a",
+        "limit": 2,
+        "password": "[REDACTED]",
+    }
+    assert "must-be-redacted" not in response.text and access not in response.text
+    uid, handle, session_id = pilot.app.state.calls[0]
+    assert uid == "1" and session_id == pair.access_claims["session_id"]
+    assert handle not in {access, pair.access_token} and handle not in response.text
+    with pytest.raises(HTTPException):
+        auth_lifecycle.validate_access_session(handle)
+    # Every gate applies on tools/list and direct calls against an existing grant.
+    settings, rules = pilot.catalog.policies.return_value
+    role_permissions = ["inspect_accounts"]
+    monkeypatch.setattr("src.mcp_auth.resource.get_user_permissions", lambda _: role_permissions)
+    rules[name]["required_permissions"] = ["inspect_accounts"]
+    assert name in await listed(pilot.http, access)
+    role_permissions.clear()
+    assert name not in await listed(pilot.http, access)
+    rules[name]["required_permissions"] = []
+    for record, key, disabled in (
+        (settings, "client_ids", []),
+        (settings, "enabled_skills", []),
+        (rules[name], "enabled", False),
+        (rules[name], "required_permissions", ["unmet"]),
+    ):
+        old = record[key]
+        record[key] = disabled
+        assert name not in await listed(pilot.http, access)
+        assert (await call_tool(pilot.http, access, name=name)).json()["result"]["isError"]
+        record[key] = old
+    assert len(pilot.app.state.calls) == 1
+    monkeypatch.setattr(auth_lifecycle, "_default_check_admin_project_access", lambda *_: True)
+    pilot.user.user_type = "admin"
+    assert name not in await listed(pilot.http, access)
+    assert (await call_tool(pilot.http, access, name=name)).json()["result"]["isError"]
+
+
+async def test_root_operation_cannot_refresh_reauthentication_or_survive_its_request(pilot):
+    from src.Util.auth_flow import access_token_has_recent_auth, access_token_session_id
+    from src.Util.operation_session import current_operation, root_operation
+
+    sign_in_as_root(pilot)
+    token = await issue(pilot, scope=f"{PROJECT_SCOPE} {TOOLS_READ}", consent={"allow_reads": "yes"})
+    identity, context = pilot.issuer.resolve_access(token["access_token"], RESOURCE, local_permissions=True)
+    identity["auth_time"] = 1
+    gate = asyncio.Event()
+
+    async def inherited():
+        await gate.wait()
+        return current_operation(handle)
+
+    with root_operation(context, identity) as handle:
+        assert access_token_session_id(handle) == identity["session_id"]
+        assert not access_token_has_recent_auth(handle)
+        assert current_operation(handle + "invalid") is None
+        task = asyncio.create_task(inherited())
+    gate.set()
+    assert await task is None and current_operation(handle) is None
+    with pytest.raises(PermissionError), root_operation(context, identity | {"sub": "other"}):
+        pytest.fail("An unrelated account cannot use this identity")
+
+
+async def test_approval_preview_includes_targets_beyond_normal_model_output_limits(pilot):
+    from src.mcp_auth.approvals import ApprovalQueue
+
+    queue = ApprovalQueue(pilot.issuer, "user-a")
+    identity = {"grant_id": "grant", "client_id": "codex-cli", "project_hash": "project-a"}
+    arguments = {"targets": list(range(150)), "description": "x" * 5000, "password": "secret-fixture"}
+    assert queue.check(identity, "change", arguments, 1, 1) == "pending"
+    assert queue.pending()[0]["arguments"] == arguments | {"password": "[REDACTED]"}
+    nested = {}
+    for _ in range(14):
+        nested = {"items": nested}
+    with pytest.raises(ValueError):
+        queue.check(identity, "change", nested, 1, 1)
+    assert len(queue.pending()) == 1
+
+
+async def test_approval_owned_by_root_and_bound_to_arguments_revision_and_grant(pilot):
+    from src.mcp_auth.approvals import ApprovalQueue
+    from src.routes.admin_oauth import require_oauth_root
+
+    sign_in_as_root(pilot)
+    name = "users__reset_user_password"
+    settings, rules = pilot.catalog.policies.return_value
+    settings["mutations_enabled"] = True
+    params = {"scope": f"{PROJECT_SCOPE} {TOOLS_WRITE}", "consent": {"allow_changes": "yes"}}
+    token = (await issue(pilot, **params))["access_token"]
+    other = (await issue(pilot, **params))["access_token"]
+    assert not (await listed(pilot.http, token))[name]["annotations"]["readOnlyHint"]
+
+    async def change(access=token, value="secret-fixture-A"):
+        return (
+            await call_tool(
+                pilot.http,
+                access,
+                name=name,
+                arguments={"path": {"user_hash": "u-1"}, "body": {"new_password": value}},
+            )
+        ).json()["result"]
+
+    assert (await change())["structuredContent"]["error"] == "approval_pending"
+    assert (await change())["isError"]
+    assert not pilot.app.state.calls
+    pilot.app.dependency_overrides[require_oauth_root] = lambda: SimpleNamespace(
+        user_hash="user-a", user_id="1"
+    )
+    path = "/admin/mcp/internal/approvals"
+    items = (await pilot.http.get(path)).json()
+    assert len(items) == 1 and "secret-fixture" not in json.dumps(items)
+    assert not ApprovalQueue(pilot.issuer, "different-root").decide(items[0]["id"], True)
+    decision = path + "/" + items[0]["id"]
+    assert (await pilot.http.post(decision, json={"approve": True})).status_code == 200
+    assert (await pilot.http.post(decision, json={"approve": True})).status_code == 409
+    assert (await change(other))["isError"]
+    assert (await change(value="secret-fixture-B"))["isError"]
+    settings["mutations_enabled"] = False
+    assert name not in await listed(pilot.http, token) and (await change())["isError"]
+    assert not pilot.app.state.calls
+    settings["mutations_enabled"] = True
+    responses = await asyncio.gather(change(), change())
+    assert sum(not r.get("isError") for r in responses) == 1
+    assert pilot.app.state.calls == [("write", "u-1")] and "secret-fixture" not in json.dumps(responses)
+    queue = ApprovalQueue(pilot.issuer, "user-a")
+    for item in queue.pending():
+        assert queue.decide(item["id"], False)
+    assert (await change())["structuredContent"]["error"] == "approval_rejected"
+    rules[name]["revision"] += 1
+    assert (await change())["structuredContent"]["error"] == "approval_pending"
+    assert queue.decide(queue.pending()[0]["id"], True)
+    rules[name]["revision"] += 1
+    assert (await change())["structuredContent"]["error"] == "approval_pending"
+    assert len(pilot.app.state.calls) == 1
+
+
+async def test_external_services_cannot_request_application_tool_scopes(pilot):
+    sign_in_as_root(pilot)
+    pilot.catalog.settings.reset_mock()
+    response = await pilot.http.get(
+        "/oauth/authorize",
+        params=authorization(
+            resource=pilot.resources["external"].audience, scope=ACCESS_SCOPE + " " + TOOLS_READ
+        )[0],
+    )
+    assert parse_qs(urlsplit(response.headers["location"]).query)["error"] == ["invalid_scope"]
+    token = await issue(
+        pilot,
+        resource=pilot.resources["external"].audience,
+        scope=ACCESS_SCOPE,
+        consent={"allow_reads": "yes"},
+    )
+    assert token["scope"] == ACCESS_SCOPE
+    pilot.catalog.settings.assert_not_called()
+    assert (
+        await call_tool(pilot.http, token["access_token"], name="users__list_all_users")
+    ).status_code == 401
+
+
+def test_mcp_uses_the_entire_reviewed_assistant_catalog(app):
+    import fakeredis
+    from jsonschema import Draft202012Validator
+
+    from src.assistant.catalog import build_catalog
+    from src.mcp_auth.issuer import Issuer
+    from src.mcp_auth.resource import ProjectResource
+
+    operations = build_catalog(app)
+    issuer = Issuer(Settings(ORIGIN, "", {}), fakeredis.FakeRedis(), Catalog(operations))
+    server = ProjectResource(app, issuer, operations)
+    assert set(server.tools) == set(operations) | {"get_current_project"}
+    for name, tool in operations.items():
+        assert server.tools[name].input_schema == tool.input_schema
+        assert server.tools[name].annotations.read_only_hint is (not tool.mutates)
+        Draft202012Validator.check_schema(server.tools[name].input_schema)
+
+    settings = {
+        "client_ids": ["codex-cli"],
+        "mutations_enabled": True,
+        "enabled_skills": list({tool.skill for tool in operations.values()}),
+    }
+    rules = {name: {"enabled": True, "required_permissions": []} for name in server.tools}
+    issuer.catalog.policies = Mock(return_value=(settings, rules))
+    state = SimpleNamespace(
+        mcp_identity={
+            "client_id": "codex-cli",
+            "session_id": "session",
+            "grant_id": "grant",
+            "scope": f"{PROJECT_SCOPE} {TOOLS_READ} {TOOLS_WRITE}",
+            "exp": 2**40,
+        },
+        mcp_context=SimpleNamespace(user=SimpleNamespace(user_type="root"), permissions=[]),
+    )
+    assert set(server.permitted(state)[1]) == set(server.tools)
+    settings["mutations_enabled"] = False
+    assert set(server.permitted(state)[1]) == {"get_current_project"} | {
+        name for name, spec in operations.items() if not spec.mutates
+    }

@@ -22,6 +22,7 @@ from src.Util.api_audit_logger import (
 )
 from src.Util.audit_session_id import audit_session_id
 from src.Util.auth_constants import PATREON_WEBHOOK_ROUTE
+from src.mcp_auth import is_protocol_request
 from src.middleware.body_limit import (
     MAX_AUDIT_CAPTURE_BYTES,
     RequestBodyLimitMiddleware,
@@ -79,6 +80,9 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
             Response from endpoint
         """
         # Check if this request should be logged
+        if is_protocol_request(request) or request.url.path.startswith("/admin/mcp/"):
+            # The generic audit captures bodies and redirects, including one-time OAuth credentials.
+            return await call_next(request)
         should_log = APIAuditLogger.should_log_request(request.url.path, request.method)
         logger.debug(f"API Audit Middleware: {request.method} {request.url.path} - should_log={should_log}")
         

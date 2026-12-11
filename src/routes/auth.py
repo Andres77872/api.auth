@@ -418,6 +418,12 @@ def _login_password_job(request: Request | None, username: str, password: str, e
     return user_record
 
 
+async def verify_login_password(request, username, password, error_context):
+    return await _run_public_password_work(
+        request, lambda: _login_password_job(request, username, password, error_context)
+    )
+
+
 def _change_password_rate_limited_response(exc: RateLimitExceeded) -> JSONResponse:
     retry_after = max(1, int(getattr(exc, "retry_after", 1) or 1))
     error = create_change_password_rate_limit_error(
@@ -1110,9 +1116,7 @@ async def login(
             details={"missing_fields": ["username", "password"]}
         )
 
-    user_record = await _run_public_password_work(
-        request, lambda: _login_password_job(request, username, password, "user authentication"),
-    )
+    user_record = await verify_login_password(request, username, password, "user authentication")
     if isinstance(user_record, JSONResponse):
         return user_record
 
@@ -1374,9 +1378,7 @@ async def platform_login(
             details={"missing_fields": ["username", "password"]}
         )
 
-    user_record = await _run_public_password_work(
-        request, lambda: _login_password_job(request, username, password, "platform user authentication"),
-    )
+    user_record = await verify_login_password(request, username, password, "platform user authentication")
     if isinstance(user_record, JSONResponse):
         return user_record
 

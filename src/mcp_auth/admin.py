@@ -1,0 +1,325 @@
+"""Root management of OAuth registrations and permissions for api.auth's own MCP."""
+
+import logging
+from typing import Annotated
+from urllib.parse import urlsplit
+
+import pymysql
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+from redis.exceptions import RedisError
+
+from src.mcp_auth.approvals import ApprovalQueue
+from src.mcp_auth.config import check_callback
+from src.routes.admin_oauth import require_oauth_root
+from src.Util.auth_lifecycle import validate_access_session
+from src.Util.Models import EnhancedUserLogin
+from src.Util.security import HTTPBearerOrCookie
+
+router = APIRouter(
+    prefix="/admin/mcp", tags=["MCP administration"], dependencies=[Depends(require_oauth_root)]
+)
+connections_router = APIRouter(prefix="/auth/mcp/connections", tags=["MCP connections"])
+session_credential = HTTPBearerOrCookie()
+log = logging.getLogger(__name__)
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Version(Input):
+    revision: int = Field(ge=1)
+
+
+class ResourceFields(Input):
+    display_name: Name
+    enabled: bool
+    project_hashes: list[Identifier] | None = Field(
+        max_length=256,
+        description="Explicit login projects. JSON null uses every active project accessible to the signed-in user.",
+    )
+
+    @model_validator(mode="after")
+    def validate_projects(self):
+        if self.project_hashes is None:
+            return self
+        if self.enabled and not self.project_hashes:
+            raise ValueError("Select at least one login project before enabling the resource")
+        self.project_hashes = list(dict.fromkeys(self.project_hashes))
+        return self
+
+
+class ResourceCreate(ResourceFields):
+    audience: str = Field(min_length=9, max_length=2048)
+
+    @field_validator("audience")
+    @classmethod
+    def canonical_audience(cls, value):
+        parts = urlsplit(value)
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.port == 0
+            or any(c in value for c in "*?#\\")
+            or any(c.isspace() for c in value)
+        ):
+            raise ValueError("Use a canonical absolute HTTPS resource URI")
+        return value
+
+
+class ResourceUpdate(ResourceFields, Version):
+    pass
+
+
+class ClientFields(Input):
+    display_name: Name
+    enabled: bool
+    redirect_uris: list[str] = Field(min_length=1, max_length=32)
+    resource_ids: list[Identifier] = Field(min_length=1, max_length=256)
+
+    @field_validator("redirect_uris")
+    @classmethod
+    def callbacks(cls, values):
+        return list(dict.fromkeys(check_callback(v) for v in values))
+
+
+class ClientCreate(ClientFields):
+    confidential: bool = False
+
+
+class ClientUpdate(ClientFields, Version):
+    pass
+
+
+class ToolUpdate(Version):
+    enabled: bool
+    required_permissions: list[Identifier] = Field(max_length=128)
+
+
+class InternalSettingsUpdate(Version):
+    client_ids: list[Identifier] = Field(max_length=256)
+    enabled_skills: list[Identifier] = Field(max_length=100)
+    mutations_enabled: bool
+
+
+class ApprovalDecision(Input):
+    approve: bool = Field(strict=True)
+
+
+def issuer_for(request):
+    issuer = getattr(request.app.state, "mcp_issuer", None)
+    if not issuer:
+        raise HTTPException(503, "Configure MCP_OAUTH_ISSUER in the API deployment first.")
+    return issuer
+
+
+def current_session(credentials: Annotated[HTTPAuthorizationCredentials, Depends(session_credential)]):
+    return validate_access_session(credentials.credentials)
+
+
+CurrentSession = Annotated[EnhancedUserLogin, Depends(current_session)]
+RootSession = Annotated[EnhancedUserLogin, Depends(require_oauth_root)]
+
+
+@connections_router.get("")
+def own_connections(
+    request: Request,
+    response: Response,
+    session: CurrentSession,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """List the caller’s retained OAuth grants. Project sessions see only grants for their active project."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return issuer_for(request).grants(offset, limit, session)
+    except RedisError:
+        raise HTTPException(503, "Connections are temporarily unavailable") from None
+
+
+@connections_router.delete("/{grant_id}", status_code=204)
+def disconnect(request: Request, grant_id: str, session: CurrentSession):
+    """Revoke one of the caller’s grants and all its delegated tokens. Returns 404 for an inaccessible grant."""
+    try:
+        removed = issuer_for(request).revoke_grant(grant_id, session)
+    except RedisError:
+        raise HTTPException(503, "Connections are temporarily unavailable") from None
+    if not removed:
+        raise HTTPException(404, "Connection not found")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+def mutate(request, response, action, fn, *args):
+    from src.mcp_auth.catalog import CatalogConflict
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = fn(*args)
+    except (CatalogConflict, pymysql.IntegrityError):
+        raise HTTPException(409, "Registration conflict. Reload before retrying.") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except pymysql.MySQLError:
+        raise HTTPException(503, "MCP registration store is temporarily unavailable") from None
+    log.info(
+        "MCP administration action=%s id=%s actor=%s",
+        action,
+        result["id"],
+        getattr(request.state, "user_id", None),
+    )
+    return result
+
+
+@router.get("")
+def overview(request: Request, response: Response):
+    """Return issuer state, registered services and clients, local tool policies and available login projects. Credentials are write-only."""
+    response.headers["Cache-Control"] = "no-store"
+    issuer = getattr(request.app.state, "mcp_issuer", None)
+    if not issuer:
+        return {
+            "configured": False,
+            "issuer": None,
+            "resources": [],
+            "clients": [],
+            "tools": [],
+            "internal": None,
+            "skills": [],
+            "projects": [],
+            "permissions": [],
+        }
+    try:
+        return {"configured": True, "issuer": issuer.settings.issuer, **issuer.catalog.overview()}
+    except pymysql.MySQLError:
+        raise HTTPException(503, "MCP registration store is temporarily unavailable") from None
+
+
+@router.post("/resources", status_code=201)
+def create_resource(request: Request, response: Response, data: ResourceCreate):
+    """Register a distinct HTTPS audience and return its introspection secret once. Select the projects that can supply identities."""
+    return mutate(request, response, "resource.create", issuer_for(request).catalog.save_resource, data)
+
+
+@router.put("/resources/{resource_id}")
+def update_resource(request: Request, response: Response, resource_id: str, data: ResourceUpdate):
+    """Change the login projects, display name or enabled state of a service. Requires its current revision and invalidates earlier grants."""
+    return mutate(
+        request, response, "resource.update", issuer_for(request).catalog.save_resource, data, resource_id
+    )
+
+
+@router.post("/resources/{resource_id}/rotate-secret")
+def rotate_resource(request: Request, response: Response, resource_id: str, data: Version):
+    """Replace the service’s introspection credential and invalidate its previous grants. The response reveals the new secret once."""
+    return mutate(
+        request,
+        response,
+        "resource.rotate",
+        issuer_for(request).catalog.rotate,
+        "resource",
+        resource_id,
+        data.revision,
+    )
+
+
+@router.post("/clients", status_code=201)
+def create_client(request: Request, response: Response, data: ClientCreate):
+    """Register an OAuth application with exact callback URIs and allowed services. A confidential application receives its secret once."""
+    return mutate(request, response, "client.create", issuer_for(request).catalog.save_client, data)
+
+
+@router.put("/clients/{client_id}")
+def update_client(request: Request, response: Response, client_id: str, data: ClientUpdate):
+    """Change a registered application’s callbacks, services or enabled state using its current revision. Earlier grants become invalid."""
+    return mutate(
+        request, response, "client.update", issuer_for(request).catalog.save_client, data, client_id
+    )
+
+
+@router.post("/clients/{client_id}/rotate-secret")
+def rotate_client(request: Request, response: Response, client_id: str, data: Version):
+    """Rotate a confidential application’s credential. Returns the new secret once. Public clients authenticate with PKCE."""
+    return mutate(
+        request,
+        response,
+        "client.rotate",
+        issuer_for(request).catalog.rotate,
+        "client",
+        client_id,
+        data.revision,
+    )
+
+
+@router.put("/internal/tools/{tool_name}")
+def update_tool(request: Request, response: Response, tool_name: str, data: ToolUpdate):
+    """Enable or disable a tool on api.auth’s own MCP and set all required permissions. Active tokens use the new rule immediately."""
+    return mutate(
+        request, response, "internal.policy", issuer_for(request).catalog.save_policy, tool_name, data
+    )
+
+
+@router.put("/internal/settings")
+def update_settings(request: Request, response: Response, data: InternalSettingsUpdate):
+    """Choose clients, domains and write access for the built-in MCP's root-only assistant operations."""
+    return mutate(request, response, "internal.settings", issuer_for(request).catalog.save_settings, data)
+
+
+@router.get("/internal/approvals")
+def list_approvals(request: Request, response: Response, session: RootSession):
+    """List pending MCP changes requested by this root account. Arguments are redacted."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return ApprovalQueue(issuer_for(request), session.user_hash).pending()
+    except RedisError:
+        raise HTTPException(503, "Approvals are temporarily unavailable") from None
+
+
+@router.post("/internal/approvals/{approval_id}")
+def decide_approval(
+    request: Request, response: Response, approval_id: str, data: ApprovalDecision, session: RootSession
+):
+    """Approve or reject one requested change. Only an identical authorized retry may execute it."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        if not ApprovalQueue(issuer_for(request), session.user_hash).decide(approval_id, data.approve):
+            raise HTTPException(409, "This approval has expired or was already decided.")
+    except RedisError:
+        raise HTTPException(503, "Approvals are temporarily unavailable") from None
+    log.info(
+        "MCP administration action=internal.approval actor=%s approved=%s", session.user_id, data.approve
+    )
+    return {"id": approval_id}
+
+
+@router.get("/grants")
+def list_grants(
+    request: Request, response: Response, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)
+):
+    """Page through retained OAuth grants. Current token validity is determined by introspection. No tokens are returned."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return issuer_for(request).grants(offset, limit)
+    except RedisError:
+        raise HTTPException(503, "Connections are temporarily unavailable") from None
+
+
+@router.delete("/grants/{grant_id}", status_code=204)
+def revoke_grant(request: Request, grant_id: str):
+    """Revoke an OAuth grant by ID. Access and refresh tokens derived from it immediately lose access."""
+    try:
+        issuer_for(request).revoke_grant(grant_id)
+    except RedisError:
+        raise HTTPException(503, "Connections are temporarily unavailable") from None
+    log.info("MCP administration action=grant.revoke actor=%s", getattr(request.state, "user_id", None))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
