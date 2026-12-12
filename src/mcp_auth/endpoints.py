@@ -101,6 +101,7 @@ class Endpoints:
             "introspection_endpoint": origin + "/oauth/introspect",
             "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
             "authorization_response_iss_parameter_supported": True,
+            "client_id_metadata_document_supported": True,
         }
         return JSONResponse(metadata)
 

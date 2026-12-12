@@ -31,10 +31,14 @@ class OAuthClient:
     def check_redirect_uri(self, value: str) -> bool:
         if value in self.redirect_uris:
             return True
-        # RFC 8252 §7.3. Only a port-less registered IP loopback has a variable port.
+        # Only vary the port of an explicitly registered loopback. Published
+        # native documents can also declare a portless localhost callback.
         for registered in self.redirect_uris:
             uri = urlsplit(registered)
-            if uri.scheme == "http" and uri.netloc in {"127.0.0.1", "[::1]"}:
+            loopback = uri.netloc in {"127.0.0.1", "[::1]"} or (
+                self.client_id.startswith("https://") and uri.netloc == "localhost"
+            )
+            if uri.scheme == "http" and loopback:
                 base = "http://" + uri.netloc
                 match = re.fullmatch(
                     re.escape(base) + r":([0-9]{1,5})" + re.escape(registered[len(base) :]), value

@@ -191,7 +191,7 @@ async def approved(http, *, consent=None, **kwargs):
     )
     assert response.status_code == 302
     location = urlsplit(response.headers["location"])
-    assert location._replace(query="").geturl() == CALLBACK
+    assert location._replace(query="").geturl() == params["redirect_uri"]
     query = parse_qs(location.query)
     assert query["iss"] == [ORIGIN] and query["state"] == [params["state"]]
     return {
@@ -430,6 +430,173 @@ async def introspect(pilot, token, resource_id="external", secret="external-secr
     response = await pilot.http.post("/oauth/introspect", data={"token": token}, auth=(resource_id, secret))
     assert response.status_code == 200
     return response.json()
+
+
+PUBLISHED_ID = "https://tools.example/identity/client.json"
+PUBLISHED_CALLBACK = "https://tools.example/oauth/return"
+
+
+def document_request(resource_ids, *, client_id=PUBLISHED_ID, callbacks=None):
+    return {
+        "client_metadata_url": client_id,
+        "document": {
+            "client_id": client_id,
+            "client_name": "Test client",
+            "redirect_uris": callbacks or [PUBLISHED_CALLBACK],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+        "resource_ids": resource_ids,
+        "enabled": True,
+    }
+
+
+@pytest.mark.parametrize("registered,callback", [
+    (PUBLISHED_CALLBACK, PUBLISHED_CALLBACK),
+    ("http://localhost/return", "http://localhost:51988/return"),
+    ("http://127.0.0.1/return", "http://127.0.0.1:50998/return"),
+])
+async def test_registered_document_login_without_client_credentials(pilot, registered, callback):
+    client_id = "https://native.example/app/metadata.json"
+    pilot.clients[client_id] = OAuthClient(client_id, (registered,), "Published", ("external",))
+    metadata = (await pilot.http.get("/.well-known/oauth-authorization-server")).json()
+    assert metadata["client_id_metadata_document_supported"] is True
+    resource = pilot.resources["external"].audience
+    params = dict(client_id=client_id, resource=resource, scope=f"{ACCESS_SCOPE} {OFFLINE_SCOPE}",
+                  redirect_uri=callback)
+    token = await issue(pilot, **params)
+    identity = await introspect(pilot, token["access_token"])
+    assert identity["active"] and identity["client_id"] == client_id and identity["aud"] == resource
+    renewed = await pilot.http.post("/oauth/token", data=dict(grant_type="refresh_token",
+        refresh_token=token["refresh_token"], client_id=client_id, resource=resource))
+    assert renewed.status_code == 200
+    assert (await pilot.http.post("/oauth/revoke", data=dict(
+        token=renewed.json()["access_token"], client_id=client_id))).status_code == 200
+    assert not (await introspect(pilot, renewed.json()["access_token"]))["active"]
+
+
+async def test_document_identity_requires_current_explicit_binding(pilot):
+    client = OAuthClient(PUBLISHED_ID, (PUBLISHED_CALLBACK,), "Published", ("external",))
+    params, _ = authorization(resource=pilot.resources["external"].audience, client_id=PUBLISHED_ID,
+                              redirect_uri=PUBLISHED_CALLBACK, scope=ACCESS_SCOPE)
+    http = pilot.http
+    unknown = await http.get("/oauth/authorize", params=params)
+    assert unknown.json()["error"] == "invalid_client"
+    pilot.clients[PUBLISHED_ID] = replace(client, enabled=False)
+    assert (await http.get("/oauth/authorize", params=params)).json()["error"] == "invalid_client"
+    pilot.clients[PUBLISHED_ID] = client
+    for override in ({"client_id": PUBLISHED_ID + "?other"}, {"redirect_uri": PUBLISHED_CALLBACK + "/other"},
+                     {"resource": RESOURCE, "scope": PROJECT_SCOPE}):
+        page = await http.get("/oauth/authorize", params=params | override)
+        assert page.status_code in (302, 400, 401) and "ticket" not in page.text
+    pending = await ticket(http, params)
+    pilot.clients[PUBLISHED_ID] = replace(client, revision=2)
+    stale = await http.post("/oauth/consent", data={"ticket": pending, "decision": "allow"})
+    assert stale.status_code == 403
+
+
+async def test_import_validates_identity_and_public_flow_before_writing(pilot):
+    pilot.app.dependency_overrides[admin.require_oauth_root] = lambda: pilot.user
+    data = document_request(["external"])
+    for change in (
+        {"client_id": PUBLISHED_ID + "/other"},
+        {"token_endpoint_auth_method": "client_secret_basic"},
+        {"token_endpoint_auth_methods_supported": ["none", "client_secret_post"]},
+        {"client_secret": "invalid-fixture"},
+        {"redirect_uris": ["https://tools.example/return#bad"]},
+        {"grant_types": ["client_credentials"]},
+    ):
+        reply = await pilot.http.post("/admin/mcp/clients", json=data | {"document": data["document"] | change})
+        assert reply.status_code == 422
+    for url in ("http://client.example/document", "https://client.example/", "https://client.example/a/../b",
+                "https://client.example/%2e/client", "https://user@client.example/doc", ORIGIN):
+        reply = await pilot.http.post("/admin/mcp/clients", json=document_request(["external"], client_id=url))
+        assert reply.status_code == 422
+    pilot.catalog.save_published_client.assert_not_called()
+
+
+@pytest.mark.real_db
+async def test_one_published_client_across_public_and_private_resources(pilot, real_db_conn, monkeypatch):
+    from urllib.parse import quote
+
+    # Isolate the registration tables for this connection, keeping the real SQL
+    # and the application endpoints, project checks and token issuer in the path.
+    with real_db_conn.cursor() as cur:
+        for table in ("mcp_oauth_resources", "mcp_oauth_clients", "mcp_internal_settings"):
+            cur.execute(f"SHOW CREATE TABLE {table}")
+            cur.execute(cur.fetchone()["Create Table"].replace("CREATE TABLE", "CREATE TEMPORARY TABLE", 1))
+    db = Mock(wraps=real_db_conn)
+    db.close = Mock()
+    monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: db)
+    store = Catalog()
+    store.bootstrap(Settings(ORIGIN))
+    for method in ("client", "resource_for", "resource_by_id", "save_published_client", "save_client", "save_resource"):
+        setattr(pilot.catalog, method, getattr(store, method))
+    http = pilot.http
+    pilot.app.dependency_overrides[admin.require_oauth_root] = lambda: pilot.user
+    project_b = "project-b"
+    # The issuer fixture's ordinary project session is bound to project-a.
+    with real_db_conn.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE projects (project_hash VARCHAR(255) PRIMARY KEY)")
+        cur.executemany("INSERT INTO projects (project_hash) VALUES (%s)", [("project-a",), (project_b,)])
+    public = "https://public.example/mcp"
+    private = "https://team.example/services/assistant"
+    third = "https://independent.example/mcp"
+
+    async def register(name, audience, projects):
+        body = dict(display_name=name, audience=audience, project_hashes=projects, enabled=True)
+        response = await http.post("/admin/mcp/resources", json=body)
+        assert response.status_code == 201
+        return response.json()
+
+    a = await register("Public catalog", public, None)
+    b = await register("Team & <drafts>", private, ["project-a"])
+    c = await register("Other project", third, [project_b])
+    body = document_request([a["id"], b["id"]])
+    created = await http.post("/admin/mcp/clients", json=body)
+    assert created.status_code == 201 and created.json() == {"id": PUBLISHED_ID}
+    assert (await http.post("/admin/mcp/clients", json=body)).status_code == 409
+    assert store.client(PUBLISHED_ID + " ") is None
+    assert not store.client(PUBLISHED_ID).secret_digest
+    params = dict(client_id=PUBLISHED_ID, redirect_uri=PUBLISHED_CALLBACK, scope=f"{ACCESS_SCOPE} {OFFLINE_SCOPE}")
+    public_token = await issue(pilot, resource=public, **params)
+    private_token = await issue(pilot, resource=private, **params)
+    assert (await introspect(pilot, public_token["access_token"], a["id"], a["secret"]))["aud"] == public
+    assert (await introspect(pilot, private_token["access_token"], b["id"], b["secret"]))["aud"] == private
+    assert not (await introspect(pilot, public_token["access_token"], b["id"], b["secret"]))["active"]
+    unauthorized = await http.get("/oauth/authorize", params=authorization(resource=third, **params)[0])
+    assert parse_qs(urlsplit(unauthorized.headers["location"]).query)["error"] == ["invalid_target"]
+    page = await http.get("/oauth/authorize", params=authorization(resource=private, **params)[0])
+    assert "Team &amp; &lt;drafts&gt;" in page.text and "Public catalog" not in page.text
+    blocked = await http.get("/oauth/authorize", params=authorization(
+        resource=private, login_project=project_b, **params)[0])
+    assert blocked.status_code == 403
+
+    path = "/admin/mcp/clients/" + quote(PUBLISHED_ID, safe="")
+    settings = dict(display_name="Test client", enabled=True, resource_ids=[a["id"], c["id"]],
+                    redirect_uris=[PUBLISHED_CALLBACK], revision=1)
+    assert (await http.put(path, json=settings | {"redirect_uris": ["https://other.example/cb"]})).status_code == 422
+    assert (await http.put(path, json=settings)).status_code == 200
+    assert (await http.put(path, json=settings)).status_code == 409
+    assert not (await introspect(pilot, private_token["access_token"], b["id"], b["secret"]))["active"]
+    stale = await http.post("/oauth/token", data=dict(grant_type="refresh_token", client_id=PUBLISHED_ID,
+        refresh_token=private_token["refresh_token"], resource=private))
+    assert stale.json()["error"] == "invalid_grant"
+    assert (await http.get("/oauth/authorize", params=authorization(resource=third, **params)[0])).status_code == 403
+    denied = await http.get("/oauth/authorize", params=authorization(resource=private, **params)[0])
+    assert parse_qs(urlsplit(denied.headers["location"]).query)["error"] == ["invalid_target"]
+    current = await issue(pilot, resource=public, **params)
+    assert (await http.put(path, json=settings | {"enabled": False, "revision": 2})).status_code == 200
+    assert not (await introspect(pilot, current["access_token"], a["id"], a["secret"]))["active"]
+    new_callback = "https://tools.example/auth/complete"
+    changed = document_request([a["id"]], callbacks=[new_callback]) | {"revision": 3}
+    assert (await http.put("/admin/mcp/clients/other", json=changed)).status_code == 422
+    assert (await http.put(path, json=changed)).status_code == 200
+    old = await http.get("/oauth/authorize", params=authorization(resource=public, **params)[0])
+    assert old.status_code == 400 and "location" not in old.headers
+    token = await issue(pilot, resource=public, **(params | {"redirect_uri": new_callback}))
+    assert (await introspect(pilot, token["access_token"], a["id"], a["secret"]))["active"]
 
 
 async def test_independent_services_receive_identity_and_enforce_their_own_policy(pilot, monkeypatch):

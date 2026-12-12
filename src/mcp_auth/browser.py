@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
-from src.mcp_auth.config import OFFLINE_SCOPE, PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE
+from src.mcp_auth.config import ACCESS_SCOPE, OFFLINE_SCOPE, PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE
 from src.mcp_auth.issuer import NO_STORE
 
 _UI = Path(__file__).with_name("ui")
@@ -330,6 +330,13 @@ def consent_page(client, redirect_uri, resource, project, project_name, username
             "Compartir tu identificador de usuario y el proyecto con el servicio.",
         )
     )
+    if ACCESS_SCOPE in scopes:
+        permissions += _permission(
+            "folder-kanban",
+            f"Usar las herramientas de <bdi>{escape(resource.display_name)}</bdi>",
+            "La aplicación podrá acceder a datos y realizar acciones con los permisos "
+            "que tengas en este servicio para el proyecto elegido.",
+        )
     if OFFLINE_SCOPE in scopes:
         permissions += _permission(
             "refresh-cw", "Mantener la conexión", "Renovar el acceso mientras tu sesión siga vigente."

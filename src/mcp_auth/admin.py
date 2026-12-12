@@ -18,6 +18,7 @@ from pydantic import (
 from redis.exceptions import RedisError
 
 from src.mcp_auth.approvals import ApprovalQueue
+from src.mcp_auth.client_metadata import ClientDocument
 from src.mcp_auth.config import check_callback
 from src.routes.admin_oauth import require_oauth_root
 from src.Util.auth_lifecycle import validate_access_session
@@ -99,8 +100,36 @@ class ClientCreate(ClientFields):
     confidential: bool = False
 
 
+class PublishedClientCreate(Input):
+    """Import the operator-verified public document once, with explicit service bindings."""
+
+    client_metadata_url: str
+    document: ClientDocument
+    resource_ids: list[Identifier] = Field(min_length=1, max_length=256)
+    enabled: bool
+
+    @model_validator(mode="after")
+    def exact_identity(self):
+        if self.client_metadata_url != self.document.client_id:
+            raise ValueError("The document client_id must match the source URL exactly.")
+        return self
+
+    def registration(self):
+        return ClientCreate(
+            display_name=self.document.client_name,
+            redirect_uris=self.document.redirect_uris,
+            resource_ids=self.resource_ids,
+            enabled=self.enabled,
+        )
+
+
 class ClientUpdate(ClientFields, Version):
     pass
+
+
+class PublishedClientUpdate(PublishedClientCreate, Version):
+    def registration(self):
+        return ClientUpdate(**super().registration().model_dump(exclude={"confidential"}), revision=self.revision)
 
 
 class ToolUpdate(Version):
@@ -236,14 +265,25 @@ def rotate_resource(request: Request, response: Response, resource_id: str, data
 
 
 @router.post("/clients", status_code=201)
-def create_client(request: Request, response: Response, data: ClientCreate):
-    """Register an OAuth application with exact callback URIs and allowed services. A confidential application receives its secret once."""
-    return mutate(request, response, "client.create", issuer_for(request).catalog.save_client, data)
+def create_client(request: Request, response: Response, data: ClientCreate | PublishedClientCreate):
+    """Register an application or import a verified public client document with explicit resource IDs."""
+    issuer = issuer_for(request)
+    if isinstance(data, PublishedClientCreate):
+        if data.client_metadata_url == issuer.settings.issuer:
+            raise HTTPException(422, "A client cannot use the issuer's identifier.")
+        return mutate(request, response, "client.create", issuer.catalog.save_published_client, data)
+    return mutate(request, response, "client.create", issuer.catalog.save_client, data)
 
 
-@router.put("/clients/{client_id}")
-def update_client(request: Request, response: Response, client_id: str, data: ClientUpdate):
+@router.put("/clients/{client_id:path}")
+def update_client(
+    request: Request, response: Response, client_id: str, data: ClientUpdate | PublishedClientUpdate
+):
     """Change a registered application’s callbacks, services or enabled state using its current revision. Earlier grants become invalid."""
+    if isinstance(data, PublishedClientUpdate):
+        return mutate(
+            request, response, "client.update", issuer_for(request).catalog.save_published_client, data, client_id
+        )
     return mutate(
         request, response, "client.update", issuer_for(request).catalog.save_client, data, client_id
     )

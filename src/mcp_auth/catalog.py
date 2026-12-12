@@ -154,7 +154,9 @@ class Catalog:
         with self.cursor() as cur:
             cur.execute("SELECT * FROM mcp_oauth_clients WHERE client_id=%s", (client_id,))
             row = cur.fetchone()
-        return self._client(row) if row else None
+        # SQL collations may ignore trailing spaces. OAuth identifiers require
+        # exact equality, including the URL of a pre-registered public client.
+        return self._client(row) if row and row["client_id"] == client_id else None
 
     @staticmethod
     def _settings(cur):
@@ -274,6 +276,8 @@ class Catalog:
             raise CatalogConflict("The record changed or does not exist. Reload and try again.")
 
     def save_resource(self, data, resource_id=None):
+        if not resource_id and self.client(data.audience):
+            raise ValueError("A resource cannot use a client's identifier as its audience.")
         with self.cursor() as cur:
             self._references(cur, "SELECT project_hash FROM projects WHERE project_hash", data.project_hashes)
             if resource_id:
@@ -307,7 +311,24 @@ class Catalog:
             )
             return {"id": resource_id, "secret": secret}
 
+    def save_published_client(self, data, client_id=None):
+        """Only an administrator's document import can change the registered callback set."""
+        if client_id is not None and client_id != data.client_metadata_url:
+            raise ValueError("The registered client identifier cannot change.")
+        if self.resource_for(data.client_metadata_url):
+            raise ValueError("A client cannot use a resource audience as its identifier.")
+        return self._write_client(data.registration(), client_id, published_id=data.client_metadata_url)
+
     def save_client(self, data, client_id=None):
+        if client_id and client_id.startswith("https://"):
+            previous = self.client(client_id)
+            if not previous or previous.revision != data.revision:
+                raise CatalogConflict("The record changed or does not exist. Reload and try again.")
+            if tuple(data.redirect_uris) != previous.redirect_uris:
+                raise ValueError("Reimport the published document to change callbacks.")
+        return self._write_client(data, client_id)
+
+    def _write_client(self, data, client_id, *, published_id=None):
         with self.cursor() as cur:
             self._references(
                 cur, "SELECT resource_id FROM mcp_oauth_resources WHERE resource_id", data.resource_ids
@@ -338,7 +359,7 @@ class Catalog:
                             (json.dumps(clients),),
                         )
                 return {"id": client_id}
-            client_id = "app_" + secrets.token_hex(12)
+            client_id = published_id or "app_" + secrets.token_hex(12)
             secret = secrets.token_urlsafe(40) if data.confidential else None
             cur.execute(
                 """INSERT INTO mcp_oauth_clients
