@@ -267,6 +267,10 @@ class Endpoints:
         }
         if binding:
             login = session[0]
+            if resource.admin_only:
+                if login.user_type not in {"root", "admin"} or resource.project_hashes != (project,):
+                    return error("access_denied", 403)
+                record["admin_role"] = login.user_type
             scopes = self.consent_scopes(grant, login)
             record["scopes"] = sorted(scopes)
             self.issuer.store("consent", ticket, record, CONSENT_TTL)
@@ -364,6 +368,12 @@ class Endpoints:
         ) != [grant.client.revision, grant.request.resource.revision]:
             return error("access_denied", 403)
         user = pending["binding"] if params["decision"] == "allow" else None
+        if grant.request.resource.admin_only:
+            role = pending.get("admin_role")
+            if role not in {"root", "admin"} or session[0].user_type != role:
+                return error("access_denied", 403)
+            if user:
+                user = {**user, "admin_role": role}
         # A client cannot add administrator scopes to an existing pilot consent.
         scopes = self.consent_scopes(grant, session[0]) & set(pending.get("scopes", []))
         if grant.request.resource.scope not in scopes:

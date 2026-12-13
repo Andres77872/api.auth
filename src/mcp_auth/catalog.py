@@ -36,6 +36,7 @@ class Resource:
     enabled: bool
     revision: int
     secret_digest: str | None = field(default=None, repr=False)
+    admin_only: bool = False
 
     @property
     def scope(self):
@@ -120,6 +121,7 @@ class Catalog:
             bool(row["enabled"]),
             row["revision"],
             row["secret_digest"],
+            bool(row.get("admin_only", False)),
         )
 
     @staticmethod
@@ -281,13 +283,24 @@ class Catalog:
         with self.cursor() as cur:
             self._references(cur, "SELECT project_hash FROM projects WHERE project_hash", data.project_hashes)
             if resource_id:
+                cur.execute("SELECT * FROM mcp_oauth_resources WHERE resource_id=%s FOR UPDATE", (resource_id,))
+                current = cur.fetchone()
+                if not current:
+                    raise CatalogConflict("The service is no longer available.")
+                # Older dashboards omit the flag. A routine edit must never downgrade the resource.
+                admin_only = (data.admin_only if "admin_only" in data.model_fields_set
+                              else bool(current.get("admin_only")))
+                if admin_only and (current["resource_id"] == INTERNAL_RESOURCE
+                                   or not data.project_hashes or len(data.project_hashes) != 1):
+                    raise ValueError("Select one project for an external administrative service.")
                 cur.execute(
-                    """UPDATE mcp_oauth_resources SET display_name=%s,project_hashes=%s,enabled=%s,
+                    """UPDATE mcp_oauth_resources SET display_name=%s,project_hashes=%s,enabled=%s,admin_only=%s,
                             revision=revision+1 WHERE resource_id=%s AND revision=%s""",
                     (
                         data.display_name,
                         json.dumps(data.project_hashes),
                         data.enabled,
+                        admin_only,
                         resource_id,
                         data.revision,
                     ),
@@ -297,8 +310,8 @@ class Catalog:
             resource_id, secret = "rs_" + secrets.token_hex(12), secrets.token_urlsafe(40)
             cur.execute(
                 """INSERT INTO mcp_oauth_resources
-                        (resource_id,audience,audience_digest,display_name,project_hashes,enabled,secret_digest)
-                        VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,%s,%s,%s)""",
+                        (resource_id,audience,audience_digest,display_name,project_hashes,enabled,secret_digest,admin_only)
+                        VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,%s,%s,%s,%s)""",
                 (
                     resource_id,
                     data.audience,
@@ -307,6 +320,7 @@ class Catalog:
                     json.dumps(data.project_hashes),
                     data.enabled,
                     digest(secret),
+                    data.admin_only,
                 ),
             )
             return {"id": resource_id, "secret": secret}

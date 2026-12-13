@@ -330,7 +330,14 @@ def consent_page(client, redirect_uri, resource, project, project_name, username
             "Compartir tu identificador de usuario y el proyecto con el servicio.",
         )
     )
-    if ACCESS_SCOPE in scopes:
+    if resource.admin_only:
+        permissions += _permission(
+            "folder-kanban",
+            "Administrar el servicio seleccionado",
+            "Se compartirá tu rol de administrador con este servicio. La aplicación podrá consultar "
+            "datos y solicitar cambios administrativos en el proyecto elegido según su política.",
+        )
+    elif ACCESS_SCOPE in scopes:
         permissions += _permission(
             "folder-kanban",
             f"Usar las herramientas de <bdi>{escape(resource.display_name)}</bdi>",

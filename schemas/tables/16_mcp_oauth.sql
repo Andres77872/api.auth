@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_resources (
     audience_digest BINARY(32) NOT NULL UNIQUE,
     display_name VARCHAR(160) NOT NULL,
     project_hashes JSON NOT NULL,
+    admin_only BOOLEAN NOT NULL DEFAULT FALSE,
     secret_digest CHAR(64) CHARACTER SET ascii NULL,
     enabled BOOLEAN NOT NULL DEFAULT FALSE,
     revision BIGINT UNSIGNED NOT NULL DEFAULT 1

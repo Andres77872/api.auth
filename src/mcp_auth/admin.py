@@ -44,6 +44,11 @@ class Version(Input):
 
 
 class ResourceFields(Input):
+    admin_only: bool = Field(
+        default=False, strict=True,
+        description="External resource requiring a current root or admin in one explicit login project. "
+                    "Includes the consented user_type in authenticated introspection for this resource only.",
+    )
     display_name: Name
     enabled: bool
     project_hashes: list[Identifier] | None = Field(
@@ -53,6 +58,8 @@ class ResourceFields(Input):
 
     @model_validator(mode="after")
     def validate_projects(self):
+        if self.admin_only and (not self.project_hashes or len(set(self.project_hashes)) != 1):
+            raise ValueError("An administrative resource requires exactly one explicit project")
         if self.project_hashes is None:
             return self
         if self.enabled and not self.project_hashes:

@@ -1518,3 +1518,41 @@ def test_mcp_uses_the_entire_reviewed_assistant_catalog(app):
     assert set(server.permitted(state)[1]) == {"get_current_project"} | {
         name for name, spec in operations.items() if not spec.mutates
     }
+
+
+@pytest.mark.parametrize("role", ["root", "admin"])
+async def test_external_admin_consent_binds_role_project_and_audience(pilot, monkeypatch, role):
+    resource = replace(pilot.resources["external"], admin_only=True)
+    pilot.resources["external"] = resource
+    args = {"resource": resource.audience, "scope": f"{ACCESS_SCOPE} {OFFLINE_SCOPE}"}
+    params, _ = authorization(**args)
+    assert (await pilot.http.get("/oauth/authorize", params=params)).status_code == 403
+    assigned = [True]
+    monkeypatch.setattr(auth_lifecycle, "_default_check_admin_project_access", lambda *_: assigned[0])
+    pilot.user.user_type = role
+    pair = auth_lifecycle.issue_platform_token_pair(user=pilot.user)
+    pilot.http.cookies.set("access_token", pair.access_token)
+    page = await pilot.http.get("/oauth/authorize", params=params)
+    assert "Administrar el servicio seleccionado" in page.text
+    grant = await issue(pilot, **args)
+    identity = await introspect(pilot, grant["access_token"])
+    assert identity["user_type"] == role and identity["project_hash"] == "project-a"
+    assert set(identity) == {"active", "iss", "sub", "aud", "client_id", "scope", "exp", "project_hash", "user_type"}
+    assert await introspect(pilot, grant["access_token"], INTERNAL_RESOURCE, "fixture-introspection") == {"active": False}
+    code = await approved(pilot.http, **args)
+    if role == "admin":
+        assigned[0] = False
+    else:
+        pilot.user.user_type = "admin"
+    assert await introspect(pilot, grant["access_token"]) == {"active": False}
+    assert (await pilot.http.post("/oauth/token", data=code)).status_code == 400
+    refresh = dict(grant_type="refresh_token", refresh_token=grant["refresh_token"],
+                   client_id="codex-cli", resource=resource.audience)
+    assert (await pilot.http.post("/oauth/token", data=refresh)).status_code == 400
+
+
+def test_admin_resource_requires_one_project():
+    for projects in (None, [], ["one", "two"]):
+        with pytest.raises(ValueError):
+            admin.ResourceCreate(display_name="Operations", enabled=True, audience="https://ops.example/mcp",
+                                 project_hashes=projects, admin_only=True)

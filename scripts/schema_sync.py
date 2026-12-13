@@ -64,6 +64,8 @@ PATCH_FILES = (
 
 # Additive column catch-up for existing DBs (MySQL has no ADD COLUMN IF NOT EXISTS).
 COLUMN_PATCHES = (
+    ("mcp_oauth_resources.admin_only",
+     "ALTER TABLE mcp_oauth_resources ADD COLUMN admin_only BOOLEAN NOT NULL DEFAULT FALSE"),
     ("user_project_api_keys.root_owner_authorized",
      "ALTER TABLE user_project_api_keys ADD COLUMN root_owner_authorized BOOLEAN NULL DEFAULT NULL"),
     ("api_audit_log.affected_project_id", "ALTER TABLE api_audit_log ADD COLUMN affected_project_id VARCHAR(64) NULL"),
@@ -433,6 +435,9 @@ def _apply_column_patches(cursor, *, dry_run: bool) -> list[str]:
     changed: list[str] = []
     for label, sql in COLUMN_PATCHES:
         table, column = label.split(".", 1)
+        if table == "mcp_oauth_resources" and not _table_exists(cursor, table):
+            # Older installations may predate OAuth. Table 16 will create it below.
+            continue
         if _column_type(cursor, table, column) is not None:
             continue
         changed.append(f"add column {label}")

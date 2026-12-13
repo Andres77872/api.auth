@@ -1580,6 +1580,7 @@ def _register_password_job(username: str, password: str, user_group_hash: str):
 )
 async def validate_user_session(
         credentials: HTTPAuthorizationCredentials = Depends(security),
+        include_recent_auth: bool = False,
         log_context: LogContext = None,
         response: Response = None,
         background_tasks: BackgroundTasks = None,
@@ -1589,7 +1590,8 @@ async def validate_user_session(
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token`
     cookie). API keys are not accepted here; use `POST /auth/validate-api-key`.
 
-    **Request:** no parameters or body.
+    Set `include_recent_auth=true` to also check this session's current sign-in or
+    reauthentication proof. The optional `session.recent_auth` boolean never renews it.
 
     **Responses:**
     - `200` — `ValidateSessionResponse`: user (without email), project (null for
@@ -1646,6 +1648,15 @@ async def validate_user_session(
             timezone.utc,
         ).isoformat()
 
+        proof = {}
+        if include_recent_auth:
+            try:
+                proof["recent_auth"] = require_recent_reauthentication(
+                    user_id=str(login_data.user_id), access_token=access_token, operation="session_validation",
+                )
+            except AuthenticationError:
+                proof["recent_auth"] = False
+
         duration_ms = (time.monotonic() - _t_start) * 1000
         if response is not None:
             response.headers["X-Auth-Process-Time"] = f"{duration_ms:.3f}"
@@ -1655,6 +1666,7 @@ async def validate_user_session(
             user=user_info,
             project=project_info,
             session={
+                **proof,
                 "created_at": None,
                 "scope": login_data.scope or "project",
                 "expires_at": access_expires_at,

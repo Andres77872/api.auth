@@ -305,6 +305,15 @@ class Issuer(AuthorizationServer):
         )
         if context and str(context.user.id) != str(family["user_id"]):
             return None
+        # Rechecked at code exchange, refresh and every introspection. A grant never
+        # acquires new authority on promotion, or survives loss of the original role.
+        if resource.admin_only:
+            if (resource.resource_id == INTERNAL_RESOURCE or resource.project_hashes != (grant["project_hash"],)
+                    or not context or context.user.user_type not in {"root", "admin"}
+                    or grant.get("admin_role") != context.user.user_type):
+                return None
+        elif "admin_role" in grant:
+            return None
         if session_scope == "platform" and context and context.user.user_type not in {"root", "admin"}:
             return None
         return context
@@ -327,6 +336,8 @@ class Issuer(AuthorizationServer):
             "exp": record["exp"],
             "project_hash": grant["project_hash"],
         }
+        if "admin_role" in grant:
+            identity["user_type"] = context.user.user_type
         if local_permissions and resource == self.settings.resource:
             # These fields only travel inside the local resource, never in introspection.
             identity.update(

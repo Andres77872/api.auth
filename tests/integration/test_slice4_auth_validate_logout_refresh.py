@@ -216,6 +216,25 @@ async def test_validate_valid_session(
 
 
 @pytest.mark.asyncio
+async def test_validate_reports_recent_auth_only_on_request(
+    client, fake_redis, patched_cache_manager, patched_activity_logger,
+    patched_audit_logger, patched_audit_ids, patched_db_connection, patched_db_error_logger,
+):
+    user, project, group = _make_user(), _make_project(), _make_group()
+    pair = _issue_project_access_token(user=user, project=project, permissions=["read"], groups=["Test Group"])
+    headers = {"Authorization": f"Bearer {pair.access_token}"}
+    with _patch_canonical_validation(user, project=project, groups=[group], permissions=["read"]):
+        ordinary = await client.get("/auth/validate", headers=headers)
+        assert "recent_auth" not in ordinary.json()["session"]
+        path = "/auth/validate?include_recent_auth=true"
+        assert (await client.get(path, headers=headers)).json()["session"]["recent_auth"] is True
+        with patch("src.Util.auth_flow.access_token_has_recent_auth", return_value=False), \
+             patch("src.Util.auth_flow._has_recent_reauth_marker", return_value=False):
+            stale = (await client.get(path, headers=headers)).json()
+        assert stale["valid"] and stale["session"]["recent_auth"] is False
+
+
+@pytest.mark.asyncio
 async def test_validate_expired_session(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
     patched_audit_logger, patched_audit_ids, patched_db_connection,
