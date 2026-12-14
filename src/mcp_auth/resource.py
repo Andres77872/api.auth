@@ -3,15 +3,14 @@
 import json
 import logging
 import time
+from types import SimpleNamespace
 
 from jsonschema import Draft202012Validator
-from mcp.server.lowlevel import Server
-from mcp.server.transport_security import TransportSecuritySettings
-from mcp.shared.exceptions import MCPError
+from magic_auth_client import AccessDenied, ResourceMetadata
+from magic_auth_client.mcp_server import RpcError, ToolContext, ToolServer, check_origin, credential, denial, serve, tool_result
 from mcp.types import (
     INTERNAL_ERROR,
     CallToolResult,
-    ListToolsResult,
     TextContent,
     Tool,
     ToolAnnotations,
@@ -23,12 +22,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from src.assistant.catalog import build_catalog
 from src.assistant.tools import MAX_ARGUMENT_BYTES, AssistantToolExecutor
-from src.mcp_auth import protocol_access_log_filter
 from src.mcp_auth.approvals import ApprovalQueue
-from src.mcp_auth.browser import browser_view, font
-from src.mcp_auth.catalog import PROJECT_DESCRIPTION, PROJECT_TOOL, Catalog
+from src.mcp_auth.catalog import PROJECT_DESCRIPTION, PROJECT_TOOL
 from src.mcp_auth.config import (
     INTERNAL_RESOURCE,
     INTERNAL_SCOPES,
@@ -36,8 +32,8 @@ from src.mcp_auth.config import (
     TOOLS_READ,
     TOOLS_WRITE,
 )
-from src.mcp_auth.endpoints import Endpoints, error
-from src.mcp_auth.issuer import Issuer, fingerprint
+from src.mcp_auth.endpoints import error
+from src.mcp_auth.issuer import fingerprint
 from src.Util.db.db_global_roles import get_user_permissions
 from src.Util.operation_session import root_operation
 
@@ -47,14 +43,6 @@ logger = logging.getLogger(__name__)
 
 def failure(message):
     return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
-
-
-def result(data, *, failed=False):
-    return CallToolResult(
-        is_error=failed,
-        structured_content=data,
-        content=[TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
-    )
 
 
 class ProjectResource:
@@ -86,20 +74,10 @@ class ProjectResource:
                 input_schema=spec.input_schema,
                 annotations=ToolAnnotations(read_only_hint=not spec.mutates, destructive_hint=spec.mutates),
             )
-        server = Server(
-            "api.auth",
-            version="1.1.0",
-            on_list_tools=self.list_tools,
-            on_call_tool=self.call_tool,
-            get_tool_input_schema=lambda name: self.tools[name].input_schema if name in self.tools else None,
-        )
-        self.http = server.streamable_http_app(
-            stateless_http=True,
-            json_response=True,
-            transport_security=TransportSecuritySettings(
-                allowed_hosts=list(issuer.settings.allowed_hosts),
-                allowed_origins=[issuer.settings.issuer],
-            ),
+        self.description = ResourceMetadata(issuer.settings.issuer, issuer.settings.resource, INTERNAL_SCOPES)
+        self.server = ToolServer(
+            {"name": "api.auth", "version": "1.1.0"}, "", self.list_tools, self.call_tool,
+            max_bytes=4 * 1024 * 1024,
         )
 
     def permitted(self, state, name=None):
@@ -150,21 +128,16 @@ class ProjectResource:
             allowed[key] = rule
         return settings, allowed
 
-    async def list_tools(self, ctx, params):
+    async def list_tools(self, state, call):
         try:
-            _, allowed = await run_in_threadpool(self.permitted, ctx.request.state)
+            _, allowed = await run_in_threadpool(self.permitted, state)
         except (RedisError, MySQLError):
-            raise MCPError(INTERNAL_ERROR, "Tool authorization is temporarily unavailable.") from None
-        return ListToolsResult(tools=[tool for name, tool in self.tools.items() if name in allowed])
+            raise RpcError(INTERNAL_ERROR, "Tool authorization is temporarily unavailable.") from None
+        return [tool for name, tool in self.tools.items() if name in allowed]
 
-    def still_approved(self, request, name, revision, tool_revision):
-        """Recheck the live grant and both policies after consuming a one-use approval."""
-        state = request.state
-        active, context = self.issuer.resolve_access(
-            request.headers["authorization"].partition(" ")[2],
-            self.issuer.settings.resource,
-            local_permissions=True,
-        )
+    def still_approved(self, state, name, revision, tool_revision, verified):
+        """Recheck the grant and both policies after consuming a one-use approval."""
+        active, context = verified
         if not active["active"] or active["grant_id"] != state.mcp_identity["grant_id"]:
             return False
         state.mcp_identity = active
@@ -176,21 +149,20 @@ class ProjectResource:
             and allowed[name]["revision"] == tool_revision
         )
 
-    async def call_tool(self, ctx, params):
-        state = ctx.request.state
-        name = params.name
+    async def call_tool(self, params, state, call):
         identity = state.mcp_identity
+        name = params["name"]
         if name not in self.tools:
             return failure("Tool access denied.")
         try:
             settings, allowed = await run_in_threadpool(self.permitted, state, name)
             if name not in allowed:
                 return failure("Tool access denied.")
-            arguments = params.arguments or {}
+            arguments = params.get("arguments", {})
             if name == PROJECT_TOOL:
                 if arguments:
                     return failure("This tool takes no arguments.")
-                return result(
+                return tool_result(
                     {
                         "project_hash": identity["project_hash"],
                         "project_name": state.mcp_context.project.project_name,
@@ -212,10 +184,12 @@ class ProjectResource:
                         if decision == "pending"
                         else "The requested change was not authorized."
                     )
-                    return result(
+                    return tool_result(
                         {"ok": False, "error": "approval_" + decision, "message": message}, failed=True
                     )
-                if not await run_in_threadpool(self.still_approved, ctx.request, name, *revisions):
+                if call.revalidate is None or not await run_in_threadpool(
+                    self.still_approved, state, name, *revisions, await call.revalidate()
+                ):
                     return failure("Access changed. This approval is no longer valid.")
         except (RedisError, MySQLError):
             return failure("Authorization is temporarily unavailable.")
@@ -246,82 +220,56 @@ class ProjectResource:
         with root_operation(state.mcp_context, identity) as handle:
             executor = AssistantToolExecutor(self.application, handle, str(actor.id), lambda: policy, audit)
             response = await executor.execute(spec.id, arguments)
-        return result(response, failed=not response["ok"])
+        return tool_result(response, failed=not response["ok"])
 
     async def metadata(self, request):
-        settings = self.issuer.settings
         try:
+            check_origin(request.headers, self.description)
             resource = await run_in_threadpool(self.issuer.catalog.resource_by_id, INTERNAL_RESOURCE)
+        except AccessDenied as exc:
+            return denial(self.description, exc)
         except MySQLError:
             return error("temporarily_unavailable", 503)
         if not resource or not resource.enabled:
             return error("resource_disabled", 404)
-        return JSONResponse(
-            {
-                "resource": settings.resource,
-                "authorization_servers": [settings.issuer],
-                "scopes_supported": list(INTERNAL_SCOPES),
-                "bearer_methods_supported": ["header"],
-            }
-        )
+        return JSONResponse(self.description.document(), headers={"Cache-Control": "no-store"})
 
     async def __call__(self, scope, receive, send):
-        request = Request(scope)
-        settings = self.issuer.settings
-        if request.headers.get("origin", settings.issuer) != settings.issuer:
-            return await error("forbidden", 403)(scope, receive, send)
-        credentials = request.headers.getlist("authorization")
-        scheme, _, token = (credentials[0] if len(credentials) == 1 else "").partition(" ")
+        request = Request(scope, receive)
         try:
+            check_origin(request.headers, self.description)
             resource = await run_in_threadpool(self.issuer.catalog.resource_by_id, INTERNAL_RESOURCE)
             if not resource or not resource.enabled:
                 return await error("resource_disabled", 404)(scope, receive, send)
-            active, context = {}, None
-            if scheme.lower() == "bearer" and token and len(token) <= 512:
-                active, context = await run_in_threadpool(
-                    self.issuer.resolve_access, token, settings.resource, local_permissions=True
-                )
+            token = credential(request)
+            identity, context = await run_in_threadpool(
+                self.issuer.resolve_access, token, self.description.audience, local_permissions=True
+            )
+            if not identity.get("active"):
+                raise AccessDenied(401, "invalid_token")
+            if PROJECT_SCOPE not in identity["scope"].split():
+                raise AccessDenied(403, "insufficient_scope")
+        except AccessDenied as exc:
+            return await denial(self.description, exc)(scope, receive, send)
         except (RedisError, MySQLError):
             return await error("temporarily_unavailable", 503)(scope, receive, send)
-        challenge = (
-            f'Bearer resource_metadata="{settings.issuer}{PRM_PATH}", scope="{" ".join(INTERNAL_SCOPES)}"'
-        )
-        if not active.get("active"):
-            if credentials:
-                challenge += ', error="invalid_token"'
-            return await error("unauthorized", 401, {"WWW-Authenticate": challenge})(scope, receive, send)
-        if PROJECT_SCOPE not in active["scope"].split():
-            challenge += ', error="insufficient_scope"'
-            return await error("insufficient_scope", 403, {"WWW-Authenticate": challenge})(
-                scope, receive, send
+        if request.method != "POST":
+            # Preserve the original SDK's authenticated GET stream and DELETE semantics.
+            return await self.server.dispatch(scope, receive, send)
+        async def revalidate():
+            return await run_in_threadpool(
+                self.issuer.resolve_access, token, self.description.audience, local_permissions=True
             )
-        request.state.mcp_identity = active
-        request.state.mcp_context = context
-        await self.http(scope, receive, send)
+
+        state = SimpleNamespace(mcp_identity=identity, mcp_context=context)
+        response = await serve(self.server, request, state, context=ToolContext(revalidate=revalidate))
+        await response(scope, receive, send)
 
 
-def install(application, settings, redis, catalog=None):
-    operations = build_catalog(application)
-    issuer = Issuer(settings, redis, catalog or Catalog(operations))
-    endpoints = Endpoints(issuer)
+def install_resource(application, issuer, operations):
     resource = ProjectResource(application, issuer, operations)
-    routes = [
-        Route("/.well-known/oauth-authorization-server", endpoints.metadata),
+    application.router.routes.extend([
         Route(PRM_PATH, resource.metadata),
-        Route("/oauth/assets/geist-latin.woff2", font),
-        Route("/oauth/authorize", browser_view(endpoints.handle), methods=["GET"]),
-        Route("/oauth/login/projects", endpoints.login_projects, methods=["POST"]),
-        Route("/oauth/consent", browser_view(endpoints.handle), methods=["POST"]),
-        Route("/oauth/token", endpoints.handle, methods=["POST"]),
-        Route("/oauth/revoke", endpoints.handle, methods=["POST"]),
-        Route("/oauth/introspect", endpoints.handle, methods=["POST"]),
-        Route("/oauth/federation/start", browser_view(endpoints.federated_start), methods=["POST"]),
-        Route(
-            "/oauth/federation/callback", browser_view(endpoints.federated_callback), methods=["GET", "POST"]
-        ),
         Route("/mcp", resource, methods=["GET", "POST", "DELETE"]),
-    ]
-    application.router.routes.extend(routes)
-    application.state.mcp_http = resource.http
-    application.state.mcp_issuer = issuer
-    logging.getLogger("uvicorn.access").addFilter(protocol_access_log_filter)
+    ])
+    application.state.mcp_resource = resource

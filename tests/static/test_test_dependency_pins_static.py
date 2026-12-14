@@ -15,6 +15,13 @@ EXACT_PIN = re.compile(
 )
 
 
+# Retain closed, immutable pins for distributions published outside PyPI.
+SDK_RELEASE = re.compile(
+    r"magic[-_]auth[-_]client\[mcp\] @ https://github\.com/Andres77872/magic_auth_client/"
+    r"releases/download/v(\d+\.\d+\.\d+)/magic_auth_client-\1-py3-none-any\.whl#sha256=[0-9a-f]{64}"
+)
+
+
 def _active_requirement_entries(path: Path):
     for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = re.sub(r"\s+#.*$", "", raw_line).strip()
@@ -44,11 +51,11 @@ def test_every_active_requirement_entry_is_exactly_pinned():
     invalid = [
         f"{path}:{line_number}: {line}"
         for path, line_number, line in entries
-        if EXACT_PIN.fullmatch(line) is None
+        if EXACT_PIN.fullmatch(line) is None and SDK_RELEASE.fullmatch(line) is None
     ]
 
     assert entries
-    assert invalid == [], f"active requirements must use exact == pins: {invalid}"
+    assert invalid == [], f"active requirements must use exact version pins: {invalid}"
 
 
 def test_e2e_build_tooling_is_exactly_pinned():

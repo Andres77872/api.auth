@@ -22,6 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_REQUIREMENTS_PATTERN = "requirements*.txt"
 _INLINE_COMMENT = re.compile(r"\s+#.*$")
 RUNTIME_TOOLING_EXCLUSIONS = frozenset({"pip", "setuptools", "wheel"})
+# The SDK publishes its immutable, checksummed wheel as a GitHub release.
+# Resolve its exact version without permitting branch, repository or arbitrary URL dependencies.
+AUTH_SDK_WHEEL = re.compile(
+    r"https://github\.com/Andres77872/magic_auth_client/releases/download/"
+    r"v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)/magic_auth_client-(?P=version)-py3-none-any\.whl"
+    r"#sha256=[0-9a-f]{64}"
+)
 
 
 class RuntimeFingerprintError(RuntimeError):
@@ -167,9 +174,11 @@ def collect_pinned_requirements(root: Path = ROOT) -> tuple[tuple[str, str], ...
                     ) from exc
 
                 if requirement.url is not None:
-                    raise RuntimeFingerprintError(
-                        f"{source}: URL requirements are not supported"
-                    )
+                    wheel = AUTH_SDK_WHEEL.fullmatch(requirement.url)
+                    if (not wheel or canonicalize_name(requirement.name) != "magic-auth-client"
+                            or requirement.extras != {"mcp"} or requirement.marker is not None):
+                        raise RuntimeFingerprintError(f"{source}: unverified URL requirements are not supported")
+                    requirement = Requirement(f"magic-auth-client[mcp]=={wheel['version']}")
                 if requirement.marker is not None and not requirement.marker.evaluate():
                     continue
 

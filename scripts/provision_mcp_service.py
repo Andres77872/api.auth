@@ -1,8 +1,4 @@
-"""Register one project-scoped external MCP resource and dedicated public PKCE clients.
-
-Run as an operator from the api.auth checkout. The default is a read-only plan.
-The resource secret only goes to a new, private file, never to stdout.
-"""
+"""Preview or apply external resources and exact OAuth client bindings in the existing catalog."""
 from __future__ import annotations
 
 import argparse
@@ -16,9 +12,9 @@ if __name__ == "__main__":
 
 
 def provision(*, project: str, audience: str, service: str, clients: list[tuple[str, str]],
-              output: Path | None = None) -> dict:
+              output: Path | None = None, profile: str | None = None, admin_only: bool = False) -> dict:
     from pymysql.cursors import Cursor
-    from src.mcp_auth.admin import ClientCreate, ResourceCreate
+    from src.mcp_auth.admin import BindingSelection, ClientCreate, ResourceCreate
     from src.mcp_auth.catalog import Catalog
     from src.mcp_auth.config import INTERNAL_RESOURCE, Settings
     from src.Util.db_transaction import group_transaction
@@ -26,7 +22,8 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
     settings = Settings.from_env()
     if not settings or audience == settings.resource:
         raise ValueError("Configure the issuer and a distinct external HTTPS audience.")
-    resource = ResourceCreate(display_name=service, audience=audience, project_hashes=[project], enabled=True)
+    resource = ResourceCreate(display_name=service, audience=audience, project_hashes=[project], enabled=True,
+                              admin_only=admin_only, profiles=[profile] if profile else [])
     requested = [
         ClientCreate(display_name=name, redirect_uris=[callback], resource_ids=["pending"], enabled=True)
         for name, callback in clients
@@ -50,7 +47,8 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
                 raise ValueError("The database does not match the configured MCP issuer.")
             existing = catalog.resource_for(audience)
             if existing and (existing.project_hashes != (project,) or not existing.enabled
-                             or existing.display_name != resource.display_name or not existing.secret_digest):
+                             or existing.display_name != resource.display_name or not existing.secret_digest
+                             or existing.admin_only != admin_only or (profile and profile not in existing.profiles)):
                 raise ValueError("Existing resource has different settings. Check MCP management.")
             ids = {}
             for client in requested:
@@ -64,7 +62,8 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
                 saved = catalog.client(found[0][0])
                 if (not saved or not saved.enabled or saved.secret_digest
                         or saved.redirect_uris != tuple(client.redirect_uris)
-                        or saved.resource_ids != (existing.resource_id,)):
+                        or saved.resource_ids != (existing.resource_id,)
+                        or saved.binding(existing.resource_id).profile != profile):
                     raise ValueError("Client name is already in use with different settings.")
                 ids[client.display_name] = saved.client_id
 
@@ -79,13 +78,14 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
         saved = catalog.save_resource(resource)
         for client in requested:
             client.resource_ids = [saved["id"]]
+            if profile:
+                client.bindings = [BindingSelection(resource_id=saved["id"], profile=profile)]
             ids[client.display_name] = catalog.save_client(client)["id"]
         data = {
             "MCP_ISSUER": settings.issuer,
             "MCP_RESOURCE_URL": audience,
             "MCP_RESOURCE_ID": saved["id"],
             "MCP_RESOURCE_SECRET": saved["secret"],
-            "MCP_CLIENT_IDS": ",".join(ids.values()),
         }
         # Exclusive creation prevents clobbering a previous secret. Flush before
         # committing so a filesystem failure rolls back both registrations.
@@ -96,25 +96,118 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
         return {**plan, "resource_id": saved["id"], "missing": [], "created": True}
 
 
+def reconcile_bindings(manifest, *, apply=False):
+    """Add or update only the specified pairs. Never rotate credentials or replace callbacks."""
+    import hashlib
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from src.mcp_auth.admin import BindingSelection, ClientUpdate, HistoricalRestriction, Profile, ResourceUpdate
+    from src.mcp_auth.bindings import check_history
+    from src.mcp_auth.catalog import Catalog
+    from src.mcp_auth.config import INTERNAL_RESOURCE, Settings
+    from src.Util.db_transaction import group_transaction
+
+    class Assignment(HistoricalRestriction):
+        model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+        client_id: str = Field(min_length=1, max_length=100)
+        revision: int = Field(ge=1)
+        profile: Profile
+
+    class Plan(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+        issuer: str
+        audience: str
+        resource_id: str
+        revision: int = Field(ge=1)
+        project_hash: str
+        admin_only: bool
+        profiles: list[Profile] = Field(min_length=1, max_length=128)
+        links: list[Assignment] = Field(min_length=1, max_length=256)
+
+    config = Plan.model_validate(manifest)
+    settings = Settings.from_env()
+    if (not settings or settings.issuer != config.issuer or config.resource_id == INTERNAL_RESOURCE
+            or len({row.client_id for row in config.links}) != len(config.links)):
+        raise ValueError("Select an external audience at this issuer and distinct client identifiers.")
+    catalog = Catalog()
+    with group_transaction():
+        internal = catalog.resource_by_id(INTERNAL_RESOURCE)
+        service = catalog.resource_for(config.audience)
+        if (not internal or internal.audience != config.issuer + "/mcp" or not service or not service.enabled
+                or service.resource_id != config.resource_id or service.project_hashes != (config.project_hash,)
+                or service.admin_only != config.admin_only or not service.secret_digest):
+            raise ValueError("Resource identity or security settings do not match the manifest.")
+        if not set(service.profiles) <= set(config.profiles):
+            raise ValueError("Remove unused profiles explicitly in the administration console.")
+        publish = set(service.profiles) != set(config.profiles)
+        if publish and service.revision != config.revision:
+            raise ValueError("Resource changed. Review the new revision.")
+        resource = ResourceUpdate(display_name=service.display_name, project_hashes=list(service.project_hashes),
+                                  enabled=True, admin_only=service.admin_only, profiles=config.profiles,
+                                  revision=service.revision)
+        changes, actions = [], []
+        for row in sorted(config.links, key=lambda item: item.client_id):
+            client = catalog.client(row.client_id)
+            if not client or not client.enabled or row.profile not in config.profiles:
+                raise ValueError("Unknown or disabled client, or unsupported profile.")
+            old = client.binding(service.resource_id)
+            selected = BindingSelection(resource_id=service.resource_id, profile=row.profile,
+                                        legacy_key=row.legacy_key, legacy_shared=row.legacy_shared)
+            check_history(old, selected)
+            changed = not old or old.profile != row.profile or (row.legacy_key and not old.legacy_key)
+            if changed and client.revision != row.revision:
+                raise ValueError("Client changed. Review the new revision.")
+            if changed:
+                retained = [BindingSelection(resource_id=b.resource_id, profile=b.profile)
+                            for b in client.bindings if b.resource_id != service.resource_id]
+                bindings = [*retained, selected]
+                update = ClientUpdate(display_name=client.display_name, enabled=True, revision=client.revision,
+                                      redirect_uris=list(client.redirect_uris), bindings=bindings,
+                                      resource_ids=[b.resource_id for b in bindings])
+                actions.append((update, client.client_id))
+            changes.append({"client_id": row.client_id, "revision": client.revision,
+                            "callback_fingerprint": hashlib.sha256(json.dumps(sorted(client.redirect_uris)).encode()).hexdigest(),
+                            "profile": row.profile, "previous_profile": old.profile if old else None,
+                            "affected_grants": bool(old and changed), "other_resources": sorted(set(client.resource_ids) - {service.resource_id}),
+                            "action": "add" if not old else "update" if changed else "unchanged"})
+        if apply:
+            if publish:
+                catalog.save_resource(resource, service.resource_id)
+            for update, client_id in actions:
+                catalog.save_client(update, client_id)
+        return {"resource_id": service.resource_id, "publish_profiles": publish, "changes": changes,
+                "applied": bool(apply and (publish or actions))}
+
+
 def main() -> None:
     from src.Util.env_loader import load_env_file
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
-    parser.add_argument("--project-hash", required=True)
-    parser.add_argument("--audience", required=True)
-    parser.add_argument("--service-name", required=True)
-    parser.add_argument("--client", nargs=2, action="append", metavar=("NAME", "CALLBACK"), required=True)
+    parser.add_argument("--project-hash")
+    parser.add_argument("--audience")
+    parser.add_argument("--service-name")
+    parser.add_argument("--profile")
+    parser.add_argument("--admin-only", action="store_true")
+    parser.add_argument("--client", nargs=2, action="append", metavar=("NAME", "CALLBACK"))
+    parser.add_argument("--bindings", type=Path, help="Manifest for a registered resource and exact client IDs")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--output", type=Path, help="New private server credentials file, required with --apply")
+    parser.add_argument("--output", type=Path, help="Private credential export for a new resource only")
     args = parser.parse_args()
-    if args.apply != bool(args.output):
-        parser.error("--apply and --output must be used together")
     if not load_env_file(args.env_file):
         parser.error("Missing api.auth configuration file.")
     try:
-        result = provision(project=args.project_hash, audience=args.audience, service=args.service_name,
-                           clients=args.client, output=args.output)
+        if args.bindings:
+            if args.output or args.client or args.audience or args.project_hash or args.service_name or args.profile or args.admin_only:
+                parser.error("Use --bindings alone or with --apply.")
+            result = reconcile_bindings(json.loads(args.bindings.read_text()), apply=args.apply)
+        else:
+            if not all((args.project_hash, args.audience, args.service_name, args.client)):
+                parser.error("Supply the project, audience, service name and dedicated clients.")
+            if args.apply != bool(args.output):
+                parser.error("--apply and --output must be used together for a new registration.")
+            result = provision(project=args.project_hash, audience=args.audience, service=args.service_name,
+                               clients=args.client, output=args.output, profile=args.profile, admin_only=args.admin_only)
     except FileExistsError:
         parser.error("Output already exists. Refusing to replace credentials.")
     except (OSError, ValueError, RuntimeError) as exc:

@@ -270,3 +270,17 @@ def test_cli_reports_dependency_mismatch_without_a_digest(tmp_path):
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert "installed distribution version mismatch for pytest" in completed.stderr
+
+
+def test_only_verified_release_wheel_is_an_exact_pin(tmp_path):
+    url = ("https://github.com/Andres77872/magic_auth_client/releases/download/v2.3.4/"
+           "magic_auth_client-2.3.4-py3-none-any.whl#sha256=" + "a" * 64)
+    line = "magic_auth_client[mcp] @ " + url
+    _write_requirements(tmp_path, "requirements.txt", line)
+    assert FINGERPRINT.collect_pinned_requirements(tmp_path) == (("magic-auth-client", "2.3.4"),)
+    for bad in (line.split("#")[0], line.replace("v2.3.4", "v3.1.0"),
+                line.replace("github.com", "other.example"), line.replace("[mcp]", ""),
+                line.replace("client[mcp]", "other[mcp]"), line[:-1]):
+        _write_requirements(tmp_path, "requirements.txt", bad)
+        with pytest.raises(FINGERPRINT.RuntimeFingerprintError, match="URL requirements"):
+            FINGERPRINT.collect_pinned_requirements(tmp_path)

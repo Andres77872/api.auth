@@ -15,7 +15,7 @@ import pytest
 from starlette.datastructures import State
 
 from src.mcp_auth.config import INTERNAL_RESOURCE, Settings
-from src.mcp_auth.resource import install
+from src.mcp_auth.installation import install
 from src.Util.db_config import CONNECTION_CONFIG, REDIS_CONFIG, redis_client
 from src.Util.password_security import hash_password
 from tests.integration.conftest import RealDBFactory

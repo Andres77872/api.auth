@@ -344,6 +344,12 @@ def consent_page(client, redirect_uri, resource, project, project_name, username
             "La aplicación podrá acceder a datos y realizar acciones con los permisos "
             "que tengas en este servicio para el proyecto elegido.",
         )
+    link = client.binding(resource.resource_id)
+    if link and link.profile:
+        permissions += _permission(
+            "folder-kanban", "Perfil de acceso",
+            f"El servicio aplicará el perfil <bdi>{escape(link.profile)}</bdi> a esta conexión.",
+        )
     if OFFLINE_SCOPE in scopes:
         permissions += _permission(
             "refresh-cw", "Mantener la conexión", "Renovar el acceso mientras tu sesión siga vigente."

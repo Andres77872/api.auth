@@ -1,6 +1,6 @@
 """Opt-in OAuth issuer and MCP resource hosted by api.auth."""
 
-import logging
+from magic_auth_client.mcp import ProtocolAccessLogFilter
 
 PROTOCOL_PATHS = frozenset(
     {
@@ -13,6 +13,7 @@ PROTOCOL_PATHS = frozenset(
         "/oauth/token",
         "/oauth/consent",
         "/oauth/introspect",
+        "/oauth/resource-bindings",
         "/oauth/revoke",
         "/oauth/federation/start",
         "/oauth/federation/callback",
@@ -23,19 +24,9 @@ PROTOCOL_PATHS = frozenset(
 def is_protocol_request(request) -> bool:
     """The enabled OAuth/MCP routes own their credentials and redact their audit events."""
     path = getattr(getattr(request, "url", None), "path", None)
-    return path in PROTOCOL_PATHS and getattr(request.app.state, "mcp_http", None) is not None
+    if path in {"/mcp", "/.well-known/oauth-protected-resource/mcp"}:
+        return getattr(request.app.state, "mcp_resource", None) is not None
+    return path in PROTOCOL_PATHS and getattr(request.app.state, "mcp_issuer", None) is not None
 
 
-class ProtocolAccessLogFilter(logging.Filter):
-    """Uvicorn's access logger receives the complete request target, including OAuth state."""
-
-    def filter(self, record):
-        args = record.args
-        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
-            path, query, _ = args[2].partition("?")
-            if query and path in PROTOCOL_PATHS:
-                record.args = (*args[:2], path, *args[3:])
-        return True
-
-
-protocol_access_log_filter = ProtocolAccessLogFilter()
+protocol_access_log_filter = ProtocolAccessLogFilter(PROTOCOL_PATHS)

@@ -459,7 +459,7 @@ def test_schema_inventory_matches_canonical_sql():
         ),
     }
     assert expected_counts == {
-        "Tables": 88,
+        "Tables": 89,
         "Indexes": 77,
         "Stored Procedures": 332,
         "Functions": 1,

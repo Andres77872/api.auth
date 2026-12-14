@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 import pymysql
 
 from src.assistant.catalog import SKILLS, ToolSpec
+from src.mcp_auth.bindings import Binding, backfill, reconcile, security_generation
 from src.mcp_auth.config import (
     ACCESS_SCOPE,
     INTERNAL_RESOURCE,
@@ -37,6 +38,8 @@ class Resource:
     revision: int
     secret_digest: str | None = field(default=None, repr=False)
     admin_only: bool = False
+    security_revision: int | None = None
+    profiles: tuple[str, ...] = ()
 
     @property
     def scope(self):
@@ -53,6 +56,10 @@ class Resource:
 def public_info(item):
     info = asdict(item)
     info["has_secret"] = bool(info.pop("secret_digest"))
+    info.pop("security_revision", None)
+    if isinstance(item, OAuthClient):
+        info["bindings"] = [dict(link.projection(), resource_id=link.resource_id)
+                            for link in item.bindings or ()]
     return info
 
 
@@ -97,6 +104,7 @@ class Catalog:
             row = cur.fetchone()
             if not row or row["audience"] != config.resource:
                 raise ValueError("The registered api.auth MCP audience must match PUBLIC_API_BASE_URL + /mcp")
+            backfill(cur)
             defaults = [(PROJECT_TOOL, True)]
             defaults.extend((tool.id, not tool.mutates) for tool in self.operations.values())
             cur.executemany(
@@ -122,18 +130,26 @@ class Catalog:
             row["revision"],
             row["secret_digest"],
             bool(row.get("admin_only", False)),
+            security_generation(row),
+            tuple(json.loads(row.get("profiles") or "[]")),
         )
 
     @staticmethod
-    def _client(row):
+    def _client(row, bindings):
+        links = tuple(Binding.from_row(item) for item in bindings if item["enabled"])
+        ids = tuple(json.loads(row["resource_ids"]))
+        if row["non_revoking_edits"] is None or set(ids) != {item.resource_id for item in links}:
+            raise pymysql.DatabaseError("MCP client and binding projection disagree")
         return OAuthClient(
             row["client_id"],
             tuple(json.loads(row["redirect_uris"])),
             row["display_name"],
-            tuple(json.loads(row["resource_ids"])),
+            ids,
             row["secret_digest"],
             bool(row["enabled"]),
             row["revision"],
+            security_generation(row),
+            links,
         )
 
     def resource_for(self, audience):
@@ -156,9 +172,23 @@ class Catalog:
         with self.cursor() as cur:
             cur.execute("SELECT * FROM mcp_oauth_clients WHERE client_id=%s", (client_id,))
             row = cur.fetchone()
-        # SQL collations may ignore trailing spaces. OAuth identifiers require
-        # exact equality, including the URL of a pre-registered public client.
-        return self._client(row) if row and row["client_id"] == client_id else None
+            if not row or row["client_id"] != client_id:
+                return None
+            cur.execute("SELECT * FROM mcp_oauth_bindings WHERE client_id=%s ORDER BY resource_id", (client_id,))
+            return self._client(row, cur.fetchall())
+
+    def resource_bindings(self, resource):
+        """Never expose another audience, a secret, a callback or any user information."""
+        with self.cursor() as cur:
+            cur.execute("""SELECT b.* FROM mcp_oauth_bindings b
+                JOIN mcp_oauth_clients c ON c.client_id=b.client_id
+                JOIN mcp_oauth_resources r ON r.resource_id=b.resource_id
+                WHERE b.resource_id=%s AND r.enabled AND c.enabled AND b.enabled
+                  AND b.profile IS NOT NULL AND r.revision=%s
+                  AND JSON_CONTAINS(c.resource_ids, JSON_QUOTE(b.resource_id))
+                ORDER BY b.client_id""", (resource.resource_id, resource.revision))
+            return [dict(Binding.from_row(row).projection(), client_id=row["client_id"])
+                    for row in cur.fetchall() if row["profile"] in resource.profiles]
 
     @staticmethod
     def _settings(cur):
@@ -230,7 +260,12 @@ class Catalog:
             cur.execute("SELECT * FROM mcp_oauth_resources ORDER BY display_name,resource_id")
             resources = [public_info(self._resource(row)) for row in cur.fetchall()]
             cur.execute("SELECT * FROM mcp_oauth_clients ORDER BY display_name,client_id")
-            clients = [public_info(self._client(row)) for row in cur.fetchall()]
+            registrations = cur.fetchall()
+            cur.execute("SELECT * FROM mcp_oauth_bindings WHERE enabled=TRUE ORDER BY resource_id")
+            links = {}
+            for row in cur.fetchall():
+                links.setdefault(row["client_id"], []).append(row)
+            clients = [public_info(self._client(row, links.get(row["client_id"], ()))) for row in registrations]
             cur.execute(
                 "SELECT project_hash,project_name FROM projects WHERE is_active=1 AND COALESCE(archived,0)=0 ORDER BY project_name"
             )
@@ -293,25 +328,37 @@ class Catalog:
                 if admin_only and (current["resource_id"] == INTERNAL_RESOURCE
                                    or not data.project_hashes or len(data.project_hashes) != 1):
                     raise ValueError("Select one project for an external administrative service.")
+                if current["revision"] != data.revision:
+                    raise CatalogConflict("Stale resource revision.")
+                existing = self._resource(current)
+                profiles = tuple(data.profiles) if "profiles" in data.model_fields_set else existing.profiles
+                if resource_id == INTERNAL_RESOURCE and profiles:
+                    raise ValueError("Internal tools have their own policies.")
+                if set(existing.profiles) - set(profiles):
+                    cur.execute("SELECT DISTINCT profile FROM mcp_oauth_bindings "
+                                "WHERE resource_id=%s AND enabled AND profile IS NOT NULL", (resource_id,))
+                    if any(row["profile"] not in profiles for row in cur.fetchall()):
+                        raise ValueError("Change the active client assignments before removing a profile.")
+                projects = None if data.project_hashes is None else sorted(data.project_hashes)
+                old_projects = None if existing.project_hashes is None else sorted(existing.project_hashes)
+                security_change = (data.enabled, projects, admin_only) != (
+                    existing.enabled, old_projects, existing.admin_only)
+                if not security_change and (data.display_name, profiles) == (existing.display_name, existing.profiles):
+                    return {"id": resource_id}
                 cur.execute(
                     """UPDATE mcp_oauth_resources SET display_name=%s,project_hashes=%s,enabled=%s,admin_only=%s,
-                            revision=revision+1 WHERE resource_id=%s AND revision=%s""",
-                    (
-                        data.display_name,
-                        json.dumps(data.project_hashes),
-                        data.enabled,
-                        admin_only,
-                        resource_id,
-                        data.revision,
-                    ),
+                            profiles=%s,non_revoking_edits=non_revoking_edits+%s,revision=revision+1 WHERE resource_id=%s AND revision=%s""",
+                    (data.display_name, json.dumps(data.project_hashes), data.enabled, admin_only,
+                     json.dumps(profiles), int(not security_change), resource_id, data.revision),
                 )
                 self._changed(cur)
                 return {"id": resource_id}
             resource_id, secret = "rs_" + secrets.token_hex(12), secrets.token_urlsafe(40)
             cur.execute(
                 """INSERT INTO mcp_oauth_resources
-                        (resource_id,audience,audience_digest,display_name,project_hashes,enabled,secret_digest,admin_only)
-                        VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,%s,%s,%s,%s)""",
+                        (resource_id,audience,audience_digest,display_name,project_hashes,enabled,secret_digest,admin_only,
+                         profiles,non_revoking_edits)
+                        VALUES (%s,%s,UNHEX(SHA2(%s,256)),%s,%s,%s,%s,%s,%s,0)""",
                 (
                     resource_id,
                     data.audience,
@@ -321,6 +368,7 @@ class Catalog:
                     data.enabled,
                     digest(secret),
                     data.admin_only,
+                    json.dumps(data.profiles),
                 ),
             )
             return {"id": resource_id, "secret": secret}
@@ -338,49 +386,53 @@ class Catalog:
             previous = self.client(client_id)
             if not previous or previous.revision != data.revision:
                 raise CatalogConflict("The record changed or does not exist. Reload and try again.")
-            if tuple(data.redirect_uris) != previous.redirect_uris:
+            if set(data.redirect_uris) != set(previous.redirect_uris):
                 raise ValueError("Reimport the published document to change callbacks.")
         return self._write_client(data, client_id)
 
     def _write_client(self, data, client_id, *, published_id=None):
         with self.cursor() as cur:
-            self._references(
-                cur, "SELECT resource_id FROM mcp_oauth_resources WHERE resource_id", data.resource_ids
-            )
-            values = (
-                data.display_name,
-                json.dumps(data.redirect_uris),
-                json.dumps(data.resource_ids),
-                data.enabled,
-            )
-            if client_id:
+            self._references(cur, "SELECT resource_id FROM mcp_oauth_resources WHERE resource_id",
+                             sorted(data.resource_ids), lock=True)
+            values = (data.display_name, json.dumps(data.redirect_uris), json.dumps(data.resource_ids), data.enabled)
+            if not client_id:
+                client_id = published_id or "app_" + secrets.token_hex(12)
+                secret = secrets.token_urlsafe(40) if data.confidential else None
                 cur.execute(
-                    """UPDATE mcp_oauth_clients SET display_name=%s,redirect_uris=%s,resource_ids=%s,enabled=%s,
-                            revision=revision+1 WHERE client_id=%s AND revision=%s""",
-                    (*values, client_id, data.revision),
+                    """INSERT INTO mcp_oauth_clients
+                        (display_name,redirect_uris,resource_ids,enabled,client_id,secret_digest,non_revoking_edits)
+                        VALUES (%s,%s,%s,%s,%s,%s,0)""",
+                    (*values, client_id, digest(secret) if secret else None),
                 )
-                self._changed(cur)
-                # Unlinking the service must also remove the separate root-tools
-                # opt-in. Reconnecting this application must not restore it.
-                if INTERNAL_RESOURCE not in data.resource_ids:
-                    cur.execute("SELECT client_ids FROM mcp_internal_settings WHERE singleton=1 FOR UPDATE")
-                    clients = json.loads(cur.fetchone()["client_ids"])
-                    if client_id in clients:
-                        clients.remove(client_id)
-                        cur.execute(
-                            """UPDATE mcp_internal_settings SET client_ids=%s,revision=revision+1
-                            WHERE singleton=1""",
-                            (json.dumps(clients),),
-                        )
+                reconcile(cur, client_id, data.resource_ids, data.bindings, {})
+                return {"id": client_id, **({"secret": secret} if secret else {})}
+
+            cur.execute("SELECT * FROM mcp_oauth_clients WHERE client_id=%s FOR UPDATE", (client_id,))
+            row = cur.fetchone()
+            if not row or row["client_id"] != client_id or row["revision"] != data.revision:
+                raise CatalogConflict("Stale client revision.")
+            cur.execute("SELECT * FROM mcp_oauth_bindings WHERE client_id=%s FOR UPDATE", (client_id,))
+            previous = {r["resource_id"]: r for r in cur.fetchall()}
+            old = self._client(row, previous.values())
+            changes = reconcile(cur, client_id, data.resource_ids, data.bindings, previous)
+            security_change = (set(data.redirect_uris), data.enabled) != (set(old.redirect_uris), old.enabled)
+            if not changes and not security_change and old.display_name == data.display_name:
                 return {"id": client_id}
-            client_id = published_id or "app_" + secrets.token_hex(12)
-            secret = secrets.token_urlsafe(40) if data.confidential else None
             cur.execute(
-                """INSERT INTO mcp_oauth_clients
-                        (display_name,redirect_uris,resource_ids,enabled,client_id,secret_digest) VALUES (%s,%s,%s,%s,%s,%s)""",
-                (*values, client_id, digest(secret) if secret else None),
+                """UPDATE mcp_oauth_clients SET display_name=%s,redirect_uris=%s,resource_ids=%s,enabled=%s,
+                    non_revoking_edits=non_revoking_edits+%s,revision=revision+1 WHERE client_id=%s AND revision=%s""",
+                (*values, int(not security_change), client_id, data.revision),
             )
-            return {"id": client_id, **({"secret": secret} if secret else {})}
+            self._changed(cur)
+            # Re-linking the internal service never restores an earlier root opt-in.
+            if INTERNAL_RESOURCE in old.resource_ids and INTERNAL_RESOURCE not in data.resource_ids:
+                cur.execute("SELECT client_ids FROM mcp_internal_settings WHERE singleton=1 FOR UPDATE")
+                clients = json.loads(cur.fetchone()["client_ids"])
+                if client_id in clients:
+                    clients.remove(client_id)
+                    cur.execute("UPDATE mcp_internal_settings SET client_ids=%s,revision=revision+1 "
+                                "WHERE singleton=1", (json.dumps(clients),))
+            return {"id": client_id}
 
     def rotate(self, kind, identifier, revision):
         secret = secrets.token_urlsafe(40)

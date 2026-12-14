@@ -23,6 +23,7 @@ from authlib.oauth2.rfc7636 import CodeChallenge
 from redis.exceptions import WatchError
 from starlette.responses import JSONResponse, RedirectResponse
 
+from src.mcp_auth.bindings import generations
 from src.mcp_auth.config import (
     ACCESS_SCOPE,
     INTERNAL_RESOURCE,
@@ -56,7 +57,7 @@ class TokenResponse(dict):
 
 class Request(OAuth2Request):
     consented_scopes: set[str] | None = None
-    consented_revisions: list[int] | None = None
+    consented_revisions: list[int | str] | None = None
 
     def __init__(self, method, uri, params, headers):
         super().__init__(method, uri, headers=headers)
@@ -98,7 +99,8 @@ class Grant(AuthorizationCodeGrant):
         if (
             not resource
             or not resource.enabled
-            or resource.resource_id not in self.request.client.resource_ids
+            or self.request.client.binding(resource.resource_id) is None
+            or (resource.resource_id == INTERNAL_RESOURCE and not self.server.settings.internal_enabled)
         ):
             raise InvalidTarget(redirect_uri=redirect_uri)
         offered = INTERNAL_SCOPES if resource.resource_id == INTERNAL_RESOURCE else (resource.scope,)
@@ -118,7 +120,7 @@ class Grant(AuthorizationCodeGrant):
         # Only persist what the account actually authorized on that screen.
         if (
             not request.consented_scopes
-            or request.consented_revisions != [request.client.revision, request.resource.revision]
+            or request.consented_revisions != generations(request.client, request.resource)
             or not request.consented_scopes <= set(request.scope.split())
         ):
             raise InvalidRequestError("The registration or the consent changed.")
@@ -127,8 +129,10 @@ class Grant(AuthorizationCodeGrant):
             request.user,
             client_id=request.client.client_id,
             scope=" ".join(sorted(request.consented_scopes)),
-            client_revision=request.client.revision,
-            resource_revision=request.resource.revision,
+            client_revision=request.consented_revisions[0],
+            resource_revision=request.consented_revisions[1],
+            binding_id=request.consented_revisions[2],
+            binding_revision=request.consented_revisions[3],
             resource=data["resource"],
             redirect_uri=data["redirect_uri"],
             challenge=data["code_challenge"],
@@ -269,16 +273,23 @@ class Issuer(AuthorizationServer):
         logger.info("OAuth access granted client=%s resource=%s", grant["client_id"], grant["resource"])
 
     def identity_context(self, grant, *, local_permissions=False):
+        verified = self._authorization(grant, local_permissions=local_permissions)
+        return verified[0] if verified else None
+
+    def _authorization(self, grant, *, local_permissions=False):
         resource = self.catalog.resource_for(grant["resource"])
         client = self.query_client(grant["client_id"])
         if (
             not client
             or not resource
             or not resource.enabled
-            or resource.resource_id not in client.resource_ids
+            or (resource.resource_id == INTERNAL_RESOURCE and not self.settings.internal_enabled)
+            or not (link := client.binding(resource.resource_id))
+            or not link.accepts(grant)
+            or (link.profile and link.profile not in resource.profiles)
             or not resource.accepts_project(grant["project_hash"])
-            or client.revision != grant.get("client_revision", 1)
-            or resource.revision != grant.get("resource_revision", 1)
+            or (client.security_revision or client.revision) != grant.get("client_revision", 1)
+            or (resource.security_revision or resource.revision) != grant.get("resource_revision", 1)
         ):
             return None
         family_id = grant["family_id"]
@@ -316,16 +327,17 @@ class Issuer(AuthorizationServer):
             return None
         if session_scope == "platform" and context and context.user.user_type not in {"root", "admin"}:
             return None
-        return context
+        return (context, link) if context else None
 
     def resolve_access(self, token, resource, *, local_permissions=False):
         record = self.read("access", token)
         if not record or record["resource"] != resource or record["exp"] <= time.time():
             return {"active": False}, None
         grant = self.read("grant", record["grant_id"]) if "grant_id" in record else record
-        context = self.identity_context(grant, local_permissions=local_permissions) if grant else None
-        if not context:
+        verified = self._authorization(grant, local_permissions=local_permissions) if grant else None
+        if not verified or grant["resource"] != resource:
             return {"active": False}, None
+        context, link = verified
         identity = {
             "active": True,
             "iss": self.settings.issuer,
@@ -336,6 +348,8 @@ class Issuer(AuthorizationServer):
             "exp": record["exp"],
             "project_hash": grant["project_hash"],
         }
+        if link.profile:
+            identity["binding"] = link.projection()
         if "admin_role" in grant:
             identity["user_type"] = context.user.user_type
         if local_permissions and resource == self.settings.resource:

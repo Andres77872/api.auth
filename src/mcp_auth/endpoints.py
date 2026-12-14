@@ -13,6 +13,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src.mcp_auth import federation
+from src.mcp_auth.bindings import generations
 from src.mcp_auth.browser import (
     choose_project_page,
     consent_page,
@@ -108,7 +109,14 @@ class Endpoints:
     async def handle(self, request: Request):
         if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
             return error("invalid_request", 400)
-        if request.method == "POST":
+        if request.url.path == "/oauth/resource-bindings":
+            # Resource identity comes entirely from Basic authentication.
+            # No body or selector can request a different resource's data.
+            async for chunk in request.stream():
+                if chunk:
+                    return error("invalid_request", 400)
+            data = request.query_params
+        elif request.method == "POST":
             if (
                 request.headers.get("content-type", "").split(";")[0].strip()
                 != "application/x-www-form-urlencoded"
@@ -124,6 +132,8 @@ class Endpoints:
                 await run_in_threadpool(
                     self.limiter.check_start, ip_address=client_ip(request), scope="mcp-" + action
                 )
+            if action == "resource-bindings":
+                action = "resource_bindings"
             return await run_in_threadpool(getattr(self, action), request, params)
         except OAuth2Error as exc:
             return self.issuer.handle_error_response(None, exc)
@@ -240,7 +250,7 @@ class Endpoints:
                 {
                     "browser": fingerprint(browser),
                     "params": saved,
-                    "revisions": [grant.client.revision, resource.revision],
+                    "revisions": generations(grant.client, resource),
                 },
                 CONSENT_TTL,
             )
@@ -263,7 +273,7 @@ class Endpoints:
             "browser": fingerprint(browser),
             "params": saved,
             "binding": binding,
-            "revisions": [grant.client.revision, resource.revision],
+            "revisions": generations(grant.client, resource),
         }
         if binding:
             login = session[0]
@@ -325,7 +335,7 @@ class Endpoints:
                 return error("access_denied", 403)
             grant = await run_in_threadpool(self.validated_grant, pending["params"])
             resource = grant.request.resource
-            if pending["revisions"] != [grant.client.revision, resource.revision]:
+            if pending["revisions"] != generations(grant.client, resource):
                 return error("access_denied", 403)
             if not data.get("username") or not data.get("password"):
                 return error("invalid_request", 400)
@@ -365,7 +375,7 @@ class Endpoints:
         grant = self.issuer.get_consent_grant(oauth)
         if not grant.request.resource.accepts_project(pending["params"]["login_project"]) or pending.get(
             "revisions"
-        ) != [grant.client.revision, grant.request.resource.revision]:
+        ) != generations(grant.client, grant.request.resource):
             return error("access_denied", 403)
         user = pending["binding"] if params["decision"] == "allow" else None
         if grant.request.resource.admin_only:
@@ -401,8 +411,10 @@ class Endpoints:
     def revoke(self, request, params):
         return self.issuer.revoke(self.oauth_request("POST", "/oauth/revoke", params, request.headers))
 
-    def introspect(self, request, params):
+    def _service(self, request):
         try:
+            if len(request.headers.getlist("authorization")) != 1:
+                raise ValueError
             name, password = extract_basic_authorization(request.headers)
         except (ValueError, UnicodeError):
             name, password = None, None
@@ -416,6 +428,21 @@ class Endpoints:
         ):
             self.limiter.check_start(ip_address=client_ip(request), scope="mcp-invalid-introspection")
             return error("invalid_client", 401, {"WWW-Authenticate": 'Basic realm="introspection"'})
+        return resource
+
+    def resource_bindings(self, request, params):
+        resource = self._service(request)
+        if isinstance(resource, JSONResponse):
+            return resource
+        if params or request.query_params:
+            return error("invalid_request", 400)
+        links = self.issuer.catalog.resource_bindings(resource)
+        return JSONResponse({"resource_id": resource.resource_id, "bindings": links}, headers=NO_STORE)
+
+    def introspect(self, request, params):
+        resource = self._service(request)
+        if isinstance(resource, JSONResponse):
+            return resource
         if not params.get("token"):
             return error("invalid_request", 400)
         return JSONResponse(self.issuer.inspect_access(params["token"], resource.audience), headers=NO_STORE)

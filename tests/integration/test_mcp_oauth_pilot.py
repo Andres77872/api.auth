@@ -15,10 +15,13 @@ from urllib.parse import parse_qs, urlsplit
 import fakeredis
 import httpx
 import pytest
+
+from tests.integration.mcp_catalog import temporary_bindings
 from fastapi import FastAPI, Form, HTTPException, Request
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from src.mcp_auth import admin, federation, protocol_access_log_filter
+from src.mcp_auth.bindings import Binding
 from src.mcp_auth.catalog import Catalog, Resource
 from src.mcp_auth.config import (
     ACCESS_SCOPE,
@@ -32,7 +35,8 @@ from src.mcp_auth.config import (
     digest,
 )
 from src.mcp_auth.endpoints import BROWSER_COOKIE
-from src.mcp_auth.resource import PRM_PATH, install
+from src.mcp_auth.installation import install
+from src.mcp_auth.resource import PRM_PATH
 from src.Util import auth_lifecycle
 from src.Util.cache_manager import cache_manager
 
@@ -58,7 +62,8 @@ async def pilot(monkeypatch):
     monkeypatch.setattr(auth_lifecycle, "_default_get_user_accessible_projects", lambda _: [project])
     monkeypatch.setattr("src.Util.session_plan.resolve_session_plan", lambda *a, **kw: None)
     clients = {
-        name: OAuthClient(name, ("http://127.0.0.1/callback",), resource_ids=(INTERNAL_RESOURCE, "external"))
+        name: OAuthClient(name, ("http://127.0.0.1/callback",), resource_ids=(INTERNAL_RESOURCE, "external"),
+                          bindings=(Binding(name + "-internal", INTERNAL_RESOURCE), Binding(name + "-ext", "external")))
         for name in ("codex-cli", "other")
     }
     settings = Settings(ORIGIN)
@@ -127,38 +132,20 @@ async def pilot(monkeypatch):
     app.include_router(admin.connections_router)
     install(app, settings, store, catalog)
     pair = auth_lifecycle.issue_project_token_pair(user=user, project=project)
-    mcp_http = app.state.mcp_http
-    ready = asyncio.get_running_loop().create_future()
-    stop = asyncio.Event()
-
-    async def serve():
-        # The SDK's AnyIO task group must enter and exit its lifespan in the same task.
-        async with mcp_http.router.lifespan_context(mcp_http):
-            ready.set_result(None)
-            await stop.wait()
-
-    server = asyncio.create_task(serve())
-    try:
-        await asyncio.wait([ready, server], return_when=asyncio.FIRST_COMPLETED)
-        if server.done():
-            await server
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
-            http.cookies.set("access_token", pair.access_token)
-            yield SimpleNamespace(
-                http=http,
-                pair=pair,
-                members=members,
-                store=store,
-                user=user,
-                clients=clients,
-                resources=resources,
-                catalog=catalog,
-                issuer=app.state.mcp_issuer,
-                app=app,
-            )
-    finally:
-        stop.set()
-        await server
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
+        http.cookies.set("access_token", pair.access_token)
+        yield SimpleNamespace(
+            http=http,
+            pair=pair,
+            members=members,
+            store=store,
+            user=user,
+            clients=clients,
+            resources=resources,
+            catalog=catalog,
+            issuer=app.state.mcp_issuer,
+            app=app,
+        )
 
 
 def authorization(**overrides):
@@ -459,7 +446,8 @@ def document_request(resource_ids, *, client_id=PUBLISHED_ID, callbacks=None):
 ])
 async def test_registered_document_login_without_client_credentials(pilot, registered, callback):
     client_id = "https://native.example/app/metadata.json"
-    pilot.clients[client_id] = OAuthClient(client_id, (registered,), "Published", ("external",))
+    pilot.clients[client_id] = OAuthClient(client_id, (registered,), "Published", ("external",),
+                                              bindings=(Binding("external-doc", "external"),))
     metadata = (await pilot.http.get("/.well-known/oauth-authorization-server")).json()
     assert metadata["client_id_metadata_document_supported"] is True
     resource = pilot.resources["external"].audience
@@ -477,7 +465,8 @@ async def test_registered_document_login_without_client_credentials(pilot, regis
 
 
 async def test_document_identity_requires_current_explicit_binding(pilot):
-    client = OAuthClient(PUBLISHED_ID, (PUBLISHED_CALLBACK,), "Published", ("external",))
+    client = OAuthClient(PUBLISHED_ID, (PUBLISHED_CALLBACK,), "Published", ("external",),
+                         bindings=(Binding("external-doc", "external"),))
     params, _ = authorization(resource=pilot.resources["external"].audience, client_id=PUBLISHED_ID,
                               redirect_uri=PUBLISHED_CALLBACK, scope=ACCESS_SCOPE)
     http = pilot.http
@@ -526,6 +515,7 @@ async def test_one_published_client_across_public_and_private_resources(pilot, r
         for table in ("mcp_oauth_resources", "mcp_oauth_clients", "mcp_internal_settings"):
             cur.execute(f"SHOW CREATE TABLE {table}")
             cur.execute(cur.fetchone()["Create Table"].replace("CREATE TABLE", "CREATE TEMPORARY TABLE", 1))
+        temporary_bindings(cur)
     db = Mock(wraps=real_db_conn)
     db.close = Mock()
     monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: db)
@@ -579,6 +569,7 @@ async def test_one_published_client_across_public_and_private_resources(pilot, r
     assert (await http.put(path, json=settings | {"redirect_uris": ["https://other.example/cb"]})).status_code == 422
     assert (await http.put(path, json=settings)).status_code == 200
     assert (await http.put(path, json=settings)).status_code == 409
+    assert (await introspect(pilot, public_token["access_token"], a["id"], a["secret"]))["active"]
     assert not (await introspect(pilot, private_token["access_token"], b["id"], b["secret"]))["active"]
     stale = await http.post("/oauth/token", data=dict(grant_type="refresh_token", client_id=PUBLISHED_ID,
         refresh_token=private_token["refresh_token"], resource=private))
@@ -815,6 +806,7 @@ def test_catalog_persists_write_only_credentials_and_optimistic_versions(
         ):
             cur.execute(f"SHOW CREATE TABLE {table}")
             cur.execute(cur.fetchone()["Create Table"].replace("CREATE TABLE", "CREATE TEMPORARY TABLE", 1))
+        temporary_bindings(cur)
     db = Mock(wraps=real_db_conn)
     db.close = Mock()
     monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: db)
@@ -1058,20 +1050,30 @@ async def test_reference_mcp_enforces_its_local_acl_after_http_introspection(pil
 
     from docs.oauth.ejemplo_mcp import create_app
 
-    service = pilot.resources["external"]
+    service = replace(pilot.resources["external"], profiles=("reader.v1",))
+    pilot.resources["external"] = service
+    pilot.clients["codex-cli"] = replace(pilot.clients["codex-cli"], bindings=(
+        Binding("report", "external", profile="reader.v1"),
+    ))
     for name, value in {
         "AUTH_ISSUER": ORIGIN,
         "REPORTS_RESOURCE": service.audience,
+        "REPORTS_PROJECT": "project-a",
         "REPORTS_ID": service.resource_id,
         "REPORTS_SECRET": "external-secret",
     }.items():
         monkeypatch.setenv(name, value)
+    page = await pilot.http.get("/oauth/authorize", params=authorization(
+        resource=service.audience, scope=ACCESS_SCOPE)[0])
+    assert "reader.v1" in page.text
     token = (await issue(pilot, resource=service.audience, scope=ACCESS_SCOPE))["access_token"]
 
     async def attempt(transport, readers):
         monkeypatch.setenv("REPORTS_READERS", json.dumps(readers))
-        app = create_app(http=httpx.AsyncClient(transport=transport))
+        pool = httpx.AsyncClient(transport=transport)
+        app = create_app(http=pool)
         async with (
+            pool,
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=service.audience) as http,
         ):

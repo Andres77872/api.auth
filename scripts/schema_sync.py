@@ -9,6 +9,7 @@ cleanup that can be verified from the checked-out SQL.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -64,6 +65,11 @@ PATCH_FILES = (
 
 # Additive column catch-up for existing DBs (MySQL has no ADD COLUMN IF NOT EXISTS).
 COLUMN_PATCHES = (
+    ("mcp_oauth_resources.profiles", "ALTER TABLE mcp_oauth_resources ADD COLUMN profiles JSON NULL"),
+    ("mcp_oauth_resources.non_revoking_edits",
+     "ALTER TABLE mcp_oauth_resources ADD COLUMN non_revoking_edits BIGINT UNSIGNED NULL"),
+    ("mcp_oauth_clients.non_revoking_edits",
+     "ALTER TABLE mcp_oauth_clients ADD COLUMN non_revoking_edits BIGINT UNSIGNED NULL"),
     ("mcp_oauth_resources.admin_only",
      "ALTER TABLE mcp_oauth_resources ADD COLUMN admin_only BOOLEAN NOT NULL DEFAULT FALSE"),
     ("user_project_api_keys.root_owner_authorized",
@@ -431,11 +437,13 @@ def _apply_enum_patches(cursor, *, dry_run: bool) -> list[str]:
     return changed
 
 
-def _apply_column_patches(cursor, *, dry_run: bool) -> list[str]:
+def _apply_column_patches(cursor, *, dry_run: bool, mcp_only: bool = False) -> list[str]:
     changed: list[str] = []
     for label, sql in COLUMN_PATCHES:
         table, column = label.split(".", 1)
-        if table == "mcp_oauth_resources" and not _table_exists(cursor, table):
+        if mcp_only and not table.startswith("mcp_oauth_"):
+            continue
+        if table in {"mcp_oauth_resources", "mcp_oauth_clients"} and not _table_exists(cursor, table):
             # Older installations may predate OAuth. Table 16 will create it below.
             continue
         if _column_type(cursor, table, column) is not None:
@@ -889,6 +897,55 @@ def _print_drift(drift: Iterable[Drift]) -> bool:
     return has_drift
 
 
+def _backfill_mcp(cursor):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.mcp_auth.bindings import backfill
+    return backfill(cursor)
+
+
+def sync_mcp(*, apply: bool, verify: bool) -> int:
+    """Isolated additive rollout. Never run unrelated DDL or cleanup for an MCP update."""
+    tables = ("mcp_oauth_resources", "mcp_oauth_clients", "mcp_oauth_bindings",
+              "mcp_internal_tool_policies", "mcp_internal_settings")
+    connection = _connect()
+    try:
+        with connection.cursor() as cursor:
+            if apply:
+                cursor.execute("SET SESSION lock_wait_timeout = %s",
+                               (int(os.getenv("SCHEMA_SYNC_LOCK_WAIT_TIMEOUT", "15")),))
+            pending = _apply_column_patches(cursor, dry_run=not apply, mcp_only=True)
+            for action in pending:
+                print(action)
+            missing = [name for name in tables if not _table_exists(cursor, name)]
+            if missing:
+                print("Missing MCP tables", ", ".join(missing))
+            if apply:
+                _run_sql_file(cursor, "tables/16_mcp_oauth.sql")
+                print("Initialized links", _backfill_mcp(cursor))
+            elif pending or missing:
+                return 1 if verify else 0
+            cursor.execute("SELECT client_id, resource_ids, non_revoking_edits FROM mcp_oauth_clients")
+            clients = cursor.fetchall()
+            cursor.execute("SELECT client_id, resource_id FROM mcp_oauth_bindings WHERE enabled=1")
+            actual = {(r["client_id"], r["resource_id"]) for r in cursor.fetchall()}
+            expected = {(r["client_id"], key) for r in clients for key in json.loads(r["resource_ids"])}
+            cursor.execute("SELECT COUNT(*) AS pending FROM mcp_oauth_resources WHERE non_revoking_edits IS NULL")
+            uninitialized = cursor.fetchone()["pending"] + sum(r["non_revoking_edits"] is None for r in clients)
+            print("Active links", len(actual), "unmatched", len(expected ^ actual), "uninitialized", uninitialized)
+            if expected != actual or uninitialized:
+                connection.rollback()
+                return 1
+            if apply:
+                connection.commit()
+            return 0
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def run(*, dry_run: bool, apply: bool, verify: bool) -> int:
     print(f"Target: {_target_label()}")
     connection = _connect()
@@ -903,6 +960,7 @@ def run(*, dry_run: bool, apply: bool, verify: bool) -> int:
                     print(f"  - {action}")
                 for relative_path in PATCH_FILES:
                     print(f"  - execute canonical SQL {relative_path}")
+                print("  - backfill existing MCP client-resource links without rotating credentials")
                 for action in _apply_data_patches(cursor, dry_run=True):
                     print(f"  - {action}")
                 for action in _apply_index_patches(cursor, dry_run=True):
@@ -935,6 +993,7 @@ def run(*, dry_run: bool, apply: bool, verify: bool) -> int:
                     print(f"  - executed {relative_path} ({count} statements)")
                 # Backfill before the index swap: the new unique keys are built over the
                 # namespace column, so it must be populated first.
+                print(f"  - initialized {_backfill_mcp(cursor)} MCP links")
                 for action in _apply_data_patches(cursor, dry_run=False):
                     print(f"  - {action}")
                 for action in _apply_index_patches(cursor, dry_run=False):
@@ -972,6 +1031,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Audit/apply canonical schema cleanup, including retired columns and objects, against a MySQL env file."
     )
     parser.add_argument("--env-file", default=".env", help="Env file with DB_* settings")
+    parser.add_argument("--mcp-only", action="store_true", help="Only additive MCP columns, tables and link migration")
     parser.add_argument("--dry-run", action="store_true", help="Show planned actions")
     parser.add_argument("--apply", action="store_true", help="Apply canonical definitions and retire obsolete schema objects")
     parser.add_argument("--verify", action="store_true", help="Verify object drift and markers")
@@ -989,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         env_path = ROOT / env_path
     _load_env_file(env_path)
 
+    if args.mcp_only:
+        return sync_mcp(apply=args.apply, verify=args.verify)
     dry_run = args.dry_run or not args.apply and not args.verify
     return run(dry_run=dry_run, apply=args.apply, verify=args.verify)
 

@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import AnyHttpUrl
 
+from src.mcp_auth.bindings import Binding
 from src.Util.oauth.url_safety import validate_origin, validate_redirect_uri
 
 PROJECT_SCOPE = "auth.project.read"
@@ -27,6 +28,13 @@ class OAuthClient:
     secret_digest: str | None = field(default=None, repr=False)
     enabled: bool = True
     revision: int = 1
+    security_revision: int | None = None
+    bindings: tuple[Binding, ...] = ()
+
+    def binding(self, resource_id):
+        if resource_id not in self.resource_ids:
+            return None
+        return next((item for item in self.bindings if item.resource_id == resource_id), None)
 
     def check_redirect_uri(self, value: str) -> bool:
         if value in self.redirect_uris:
@@ -99,6 +107,7 @@ def check_callback(url: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     issuer: str
+    internal_enabled: bool = True
 
     @property
     def resource(self) -> str:
@@ -127,4 +136,5 @@ class Settings:
             or parsed.netloc.endswith(":")
         ):
             raise ValueError("PUBLIC_API_BASE_URL must be an HTTPS origin for OAuth")
-        return cls(str(AnyHttpUrl(origin)).removesuffix("/"))
+        internal = os.getenv("MCP_INTERNAL_ENABLED", "true").strip().lower()
+        return cls(str(AnyHttpUrl(origin)).removesuffix("/"), internal in {"true", "1", "yes", "on"})

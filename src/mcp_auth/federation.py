@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import RedirectResponse
 
+from src.mcp_auth.bindings import generations
 from src.mcp_auth.issuer import NO_STORE, fingerprint
 from src.routes.auth_oauth import build_pipeline
 from src.Util.Models import LoginResponse
@@ -48,10 +49,7 @@ async def start(endpoints, request, data, pending):
     issuer = endpoints.issuer
     project = pending["params"]["login_project"]
     grant = await run_in_threadpool(endpoints.validated_grant, pending["params"])
-    if not grant.request.resource.accepts_project(project) or pending["revisions"] != [
-        grant.client.revision,
-        grant.request.resource.revision,
-    ]:
+    if not grant.request.resource.accepts_project(project) or pending["revisions"] != generations(grant.client, grant.request.resource):
         return error("access_denied", 403)
     bindings = await run_in_threadpool(login_bindings, project, issuer.settings.issuer)
     selected = bindings.get(data.get("connection"))
@@ -112,10 +110,7 @@ async def callback(endpoints, request, data):
         return error("invalid_request", 400)
     params = pending["params"]
     grant = await run_in_threadpool(endpoints.validated_grant, params)
-    if not grant.request.resource.accepts_project(params["login_project"]) or pending.get("revisions") != [
-        grant.client.revision,
-        grant.request.resource.revision,
-    ]:
+    if not grant.request.resource.accepts_project(params["login_project"]) or pending.get("revisions") != generations(grant.client, grant.request.resource):
         return error("access_denied", 403)
     if not load_oauth_settings().enabled:
         return error("access_denied", 403)

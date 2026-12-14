@@ -43,7 +43,19 @@ class Version(Input):
     revision: int = Field(ge=1)
 
 
+Profile = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$")]
+
+
 class ResourceFields(Input):
+    profiles: list[Profile] = Field(default_factory=list, max_length=128)
+
+    @field_validator("profiles")
+    @classmethod
+    def unique_profiles(cls, names):
+        if len(set(names)) != len(names):
+            raise ValueError("Profile identifiers must be unique")
+        return sorted(names)
+
     admin_only: bool = Field(
         default=False, strict=True,
         description="External resource requiring a current root or admin in one explicit login project. "
@@ -91,11 +103,42 @@ class ResourceUpdate(ResourceFields, Version):
     pass
 
 
-class ClientFields(Input):
+class HistoricalRestriction(Input):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    legacy_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,100}$")
+    legacy_shared: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def migration_reference(self):
+        if self.legacy_shared and not self.legacy_key:
+            raise ValueError("Missing shared restriction reference")
+        return self
+
+
+class BindingSelection(HistoricalRestriction):
+    resource_id: Identifier
+    profile: Profile | None
+
+
+class ClientLinks(Input):
+    resource_ids: list[Identifier] = Field(min_length=1, max_length=256)
+    bindings: list[BindingSelection] | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def unique_links(self):
+        wanted = set(self.resource_ids)
+        if len(wanted) != len(self.resource_ids):
+            raise ValueError("Repeated resource")
+        if self.bindings is not None and (len(self.bindings) != len(wanted)
+                                         or {b.resource_id for b in self.bindings} != wanted):
+            raise ValueError("One binding per selected resource is required")
+        return self
+
+
+class ClientFields(ClientLinks):
     display_name: Name
     enabled: bool
     redirect_uris: list[str] = Field(min_length=1, max_length=32)
-    resource_ids: list[Identifier] = Field(min_length=1, max_length=256)
 
     @field_validator("redirect_uris")
     @classmethod
@@ -107,12 +150,11 @@ class ClientCreate(ClientFields):
     confidential: bool = False
 
 
-class PublishedClientCreate(Input):
+class PublishedClientCreate(ClientLinks):
     """Import the operator-verified public document once, with explicit service bindings."""
 
     client_metadata_url: str
     document: ClientDocument
-    resource_ids: list[Identifier] = Field(min_length=1, max_length=256)
     enabled: bool
 
     @model_validator(mode="after")
@@ -126,6 +168,7 @@ class PublishedClientCreate(Input):
             display_name=self.document.client_name,
             redirect_uris=self.document.redirect_uris,
             resource_ids=self.resource_ids,
+            bindings=self.bindings,
             enabled=self.enabled,
         )
 
@@ -228,6 +271,7 @@ def overview(request: Request, response: Response):
     if not issuer:
         return {
             "configured": False,
+            "internal_mounted": False,
             "issuer": None,
             "resources": [],
             "clients": [],
@@ -238,7 +282,12 @@ def overview(request: Request, response: Response):
             "permissions": [],
         }
     try:
-        return {"configured": True, "issuer": issuer.settings.issuer, **issuer.catalog.overview()}
+        return {
+            "configured": True,
+            "issuer": issuer.settings.issuer,
+            "internal_mounted": getattr(request.app.state, "mcp_resource", None) is not None,
+            **issuer.catalog.overview(),
+        }
     except pymysql.MySQLError:
         raise HTTPException(503, "MCP registration store is temporarily unavailable") from None
 
@@ -251,7 +300,7 @@ def create_resource(request: Request, response: Response, data: ResourceCreate):
 
 @router.put("/resources/{resource_id}")
 def update_resource(request: Request, response: Response, resource_id: str, data: ResourceUpdate):
-    """Change the login projects, display name or enabled state of a service. Requires its current revision and invalidates earlier grants."""
+    """Change the login projects, display name or enabled state of a service. Only security changes invalidate existing grants."""
     return mutate(
         request, response, "resource.update", issuer_for(request).catalog.save_resource, data, resource_id
     )
@@ -286,7 +335,7 @@ def create_client(request: Request, response: Response, data: ClientCreate | Pub
 def update_client(
     request: Request, response: Response, client_id: str, data: ClientUpdate | PublishedClientUpdate
 ):
-    """Change a registered application’s callbacks, services or enabled state using its current revision. Earlier grants become invalid."""
+    """Change a registered application’s callbacks, services or enabled state using its current revision. Changes to one link invalidate only that link. Callback or status changes affect all grants."""
     if isinstance(data, PublishedClientUpdate):
         return mutate(
             request, response, "client.update", issuer_for(request).catalog.save_published_client, data, client_id

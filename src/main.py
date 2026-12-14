@@ -2,7 +2,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.responses import RedirectResponse
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Optional
 from enum import Enum
@@ -46,12 +46,10 @@ async def lifespan(application: FastAPI):
     # Keeps `is_active` of expired API keys in step with `expires_at` (see api_key_expiry).
     api_key_expiry_sweeper = asyncio.create_task(run_api_key_expiry_sweeper())
     try:
-        mcp_http = getattr(application.state, "mcp_http", None)
-        if mcp_http:
-            issuer = application.state.mcp_issuer
+        issuer = getattr(application.state, "mcp_issuer", None)
+        if issuer:
             await run_in_threadpool(issuer.catalog.bootstrap, issuer.settings)
-        async with mcp_http.router.lifespan_context(mcp_http) if mcp_http else nullcontext():
-            yield
+        yield
     finally:
         api_key_expiry_sweeper.cancel()
         with suppress(asyncio.CancelledError):
@@ -129,7 +127,7 @@ except ValueError:
     mcp_settings = None
 if mcp_settings:
     from src.Util.db_config import redis_client
-    from src.mcp_auth.resource import install
+    from src.mcp_auth.installation import install
 
     install(app, mcp_settings, redis_client)
 
