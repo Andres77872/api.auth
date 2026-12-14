@@ -53,7 +53,7 @@ async def test_platform_login_returns_access_refresh_pair_and_refresh_cookie(
     data = response.json()
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     assert data["project"] is None
     assert data["remember_me"] is False
     assert data["accessible_projects"] == []

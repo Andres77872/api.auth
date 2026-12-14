@@ -85,7 +85,7 @@ def test_issue_project_token_pair_writes_jti_and_family_keys(monkeypatch):
 
     assert pair.access_token
     assert pair.refresh_token
-    assert pair.access_token == pair.access_token
+    assert pair.access_token != pair.refresh_token
     assert pair.remember_me is False
     assert pair.cookie_metadata["access"]["name"] == ACCESS_COOKIE_NAME
     assert pair.cookie_metadata["refresh"]["name"] == REFRESH_COOKIE_NAME

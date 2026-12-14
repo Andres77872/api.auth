@@ -31,26 +31,24 @@ def test_additive_email_schema_files_exist_and_define_canonical_tables():
     assert "uk_user_emails_one_primary" in sql
 
 
-def test_users_email_shadow_syncs_only_from_primary_activation_change_or_removal():
+def _procedure_body(sql: str, name: str) -> str:
+    start = sql.index(f"CREATE PROCEDURE {name}")
+    end = sql.find("CREATE PROCEDURE ", start + 1)
+    return sql[start:end if end != -1 else len(sql)]
+
+
+def test_gdpr_retention_and_anonymization_routines_encode_their_windows():
     sql = (ROOT / "schemas/stored_procedures/14_email_activation.sql").read_text()
 
-    assert "sp_consume_email_activation_token" in sql
-    assert "sp_user_email_set_primary" in sql
-    assert "sp_user_email_remove" in sql
-    assert "UPDATE users" in sql
-    assert "is_primary" in sql
-    assert "email_normalized" in sql
+    # Retention windows live inside the purge procedure itself: 30 days for
+    # terminal messages and spent link tokens, 365 days for the long-lived rows.
+    purge = _procedure_body(sql, "sp_email_retention_purge")
+    assert "INTERVAL 30 DAY" in purge
+    assert "INTERVAL 365 DAY" in purge
 
-
-def test_gdpr_retention_and_anonymization_routines_are_present():
-    sql = (ROOT / "schemas/stored_procedures/14_email_activation.sql").read_text()
-
-    assert "sp_email_retention_purge" in sql
-    assert "sp_anonymize_user_email_data" in sql
-    assert "render_payload_ciphertext = NULL" in sql
-    assert "recipient_email = NULL" in sql
-    assert "365" in sql
-    assert "30" in sql
+    anonymize = _procedure_body(sql, "sp_anonymize_user_email_data")
+    assert "render_payload_ciphertext = NULL" in anonymize
+    assert "recipient_email = NULL" in anonymize
 
 
 def test_email_template_catalog_seed_includes_all_builtin_codes():

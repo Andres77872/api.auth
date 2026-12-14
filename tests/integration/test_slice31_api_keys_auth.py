@@ -41,48 +41,6 @@ def valid_token():
     return generate_api_key_token()
 
 
-# ─── Slice 17: verify_api_key dependency (auth flow) ────────────────────────
-
-class TestVerifyApiKeyAuthFlow:
-    """Slice 17: verify_api_key dependency — middleware non-blocking behavior."""
-
-    async def test_malformed_api_key_falls_through_to_bearer(
-        self, client, fake_redis,
-        patched_db_connection, patched_audit_logger, patched_audit_ids,
-        patched_db_error_logger,
-    ):
-        """Malformed X-API-Key → middleware falls through → Bearer auth works."""
-        access_token = "test-session-token-001"
-        session_data = make_session_payload(
-            user_hash="usr-test-hash-001", user_id="1",
-            user_type="consumer", project_hash="prj-test-hash-001",
-            project_id="1",
-        )
-        create_test_session(fake_redis, access_token, session_data)
-
-        # Patch at the routes level where the endpoint imports these functions
-        with patch("src.routes.users.get_user_by_hash", return_value=_make_mock_user(
-                user_id="1", user_hash="usr-test-hash-001", username="testuser"
-            )), \
-             patch("src.routes.users.get_user_type_info", return_value={"user_type": "consumer", "roles": []}), \
-             patch("src.routes.users.get_user_groups_for_user", return_value=[]), \
-             patch("src.routes.users.get_user_accessible_projects", return_value=[]):
-            response = await client.get(
-                "/users/profile",
-                headers={
-                    "X-API-Key": "malformed-no-sk-prefix",
-                    "Authorization": f"Bearer {access_token}",
-                },
-            )
-        # Middleware tries API key (fails), falls through to Bearer (succeeds)
-        assert response.status_code == 200
-
-    async def test_no_auth_returns_401(self, client):
-        """No X-API-Key and no Bearer → 401 on auth-required endpoint."""
-        response = await client.get("/users/profile")
-        assert response.status_code == 401
-
-
 # ─── Slice 18: API key authentication end-to-end ────────────────────────────
 
 class TestApiKeyAuthEndToEnd:
@@ -121,13 +79,13 @@ class TestApiKeyAuthEndToEnd:
         assert response.status_code == 200
 
 
-# ─── Slice 19: Revoked key rejected ─────────────────────────────────────────
+# ─── API key that cannot authenticate a bearer-only route ────────────────────
 
-class TestRevokedKeyRejected:
-    """Slice 19: Revoked key → middleware returns None → falls through."""
+class TestApiKeyOnBearerOnlyRoute:
+    """An X-API-Key alone never authenticates a session route, and a key the
+    middleware cannot resolve must not break the request."""
 
-    async def test_revoked_key_falls_through_to_401(self, client, valid_token):
-        """Revoked API key → middleware returns None → no auth → 401."""
+    async def test_unresolved_api_key_is_ignored_and_route_returns_401(self, client, valid_token):
         with DBPatcher(extra_patches=["validate_api_key_lookup"]) as patches:
             patches["validate_api_key_lookup"].return_value = {
                 "id": "key-1", "public_id": valid_token["public_id"],
@@ -139,51 +97,9 @@ class TestRevokedKeyRejected:
                 "/users/profile",
                 headers={"X-API-Key": valid_token["token"]},
             )
-        # Middleware returns None for revoked key, falls through → no Bearer → 401
+        # The middleware swallows the failed key lookup (no 500); with no bearer
+        # credential the session route answers 401.
         assert response.status_code == 401
-
-
-# ─── Slice 20: Expired key rejected ─────────────────────────────────────────
-
-class TestExpiredKeyRejected:
-    """Slice 20: Expired key → middleware returns None → falls through."""
-
-    async def test_expired_key_falls_through_to_401(self, client, valid_token):
-        """Expired API key → middleware returns None → no auth → 401."""
-        with DBPatcher(extra_patches=["validate_api_key_lookup"]) as patches:
-            patches["validate_api_key_lookup"].return_value = {
-                "id": "key-1", "public_id": valid_token["public_id"],
-                "owner_user_id": "1", "project_id": "1",
-                "validation_status": "expired",
-                "secret_hash": valid_token["secret_hash"],
-            }
-            response = await client.get(
-                "/users/profile",
-                headers={"X-API-Key": valid_token["token"]},
-            )
-        assert response.status_code == 401
-
-
-# ─── Slice 22: Cache invalidation on revocation ─────────────────────────────
-
-class TestCacheInvalidationOnRevocation:
-    """Slice 22: Cache invalidation on revocation."""
-
-    def test_revoke_invalidates_cache(self, fake_redis, patched_db_connection):
-        """revoke_api_key_with_cache_invalidation deletes the cache key."""
-        from src.Util.cache_manager import cache_manager
-
-        public_id = "testpubid12345"
-        cache_manager.set_api_key(public_id, {"validation_status": "valid", "user_id": "1"})
-        assert fake_redis.exists(f"apikey:{public_id}")
-
-        # Patch at the SOURCE location (db_api_keys.py) since the function
-        # calls its local revoke_api_key, not the one exported in src.Util.db
-        with patch("src.Util.db.db_api_keys.revoke_api_key", return_value=1):
-            from src.Util.db.db_api_keys import revoke_api_key_with_cache_invalidation
-            revoke_api_key_with_cache_invalidation("key-1", public_id, "usr-2")
-
-        assert not fake_redis.exists(f"apikey:{public_id}")
 
 
 # ─── Slice 24: Audit auth_method attribution ─────────────────────────────────

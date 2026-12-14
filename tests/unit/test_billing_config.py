@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import dataclasses
 
-from src.Util.billing.config import BillingConfig, load_billing_config, validate_billing_readiness
+from src.Util.billing.config import load_billing_config, validate_billing_readiness
 
 
 _READY_ENV = {
@@ -16,17 +15,6 @@ _READY_ENV = {
     "BILLING_PROVIDER_REF_ENCRYPTION_KEY": "key",
     "BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID": "key-1",
 }
-
-
-def test_removed_raw_capture_and_stale_window_settings_are_not_modelled():
-    fields = {field.name for field in dataclasses.fields(BillingConfig)}
-
-    assert not fields & {
-        "raw_payload_capture_enabled",
-        "raw_payload_encryption_key",
-        "raw_payload_encryption_key_id",
-        "sync_stale_after_seconds",
-    }
 
 
 def test_a_leftover_raw_capture_flag_no_longer_changes_readiness():

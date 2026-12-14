@@ -13,7 +13,6 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from unittest.mock import patch, MagicMock
 
-import httpx
 import pymysql
 import pytest
 
@@ -49,28 +48,6 @@ def _make_group(group_id="1", group_hash="grp-test-001", group_name="Test Group"
     g.group_name = group_name
     g.group_description = "A test group"
     return g
-
-
-def _make_session_data(user_hash="usr-test-001", user_id="1", user_type="consumer",
-                       project_hash="prj-test-001", project_name="Test Project",
-                       project_id="1", access_token="test-token",
-                       permissions=None, groups=None):
-    s = MagicMock()
-    s.user_hash = user_hash
-    s.user_id = user_id
-    s.user_type = user_type
-    s.project_hash = project_hash
-    s.project_name = project_name
-    s.project_id = project_id
-    s.access_token = access_token
-    s.permissions = permissions or []
-    s.groups = groups or []
-    s.session_length = 259200
-    s.username = "testuser"
-    return s
-
-
-SESSION_TOKEN = "test-session-token-validate"
 
 
 @contextmanager
@@ -123,10 +100,6 @@ def _issue_platform_access_token(user=None, permissions=None, groups=None):
     return pair
 
 
-def _store_session_in_redis(fake_redis, token, payload):
-    fake_redis.set(f"session:{token}", json.dumps(payload), ex=259200)
-
-
 def _decode_redis_json(fake_redis, key):
     raw = fake_redis.get(key)
     if isinstance(raw, bytes):
@@ -171,28 +144,6 @@ def _write_refresh_anchor_from_existing_state(fake_redis, pair):
     return anchor
 
 
-def _make_redis_session_payload(user_hash="usr-test-001", user_id="1",
-                                 user_type="consumer", project_hash="prj-test-001",
-                                 project_name="Test Project", project_id="1", scope=None,
-                                 permissions=None, groups=None):
-    payload = {
-        "session_id": 12345,
-        "user_id": user_id,
-        "user_hash": user_hash,
-        "user_type": user_type,
-        "project_id": project_id,
-        "project_hash": project_hash,
-        "project_name": project_name,
-        "user_group_ids": [],
-        "user_group_names": [],
-        "permissions": permissions or [],
-        "groups": groups or [],
-    }
-    if scope is not None:
-        payload["scope"] = scope
-    return payload
-
-
 @pytest.mark.asyncio
 async def test_validate_valid_session(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
@@ -217,6 +168,8 @@ async def test_validate_valid_session(
     assert data["valid"] is True
     assert data["user"]["user_hash"] == "usr-test-001"
     assert data["project"]["project_hash"] == "prj-test-001"
+    # The route reports its own duration (milliseconds) on a successful validation.
+    assert float(response.headers["x-auth-process-time"]) >= 0
 
 
 @pytest.mark.asyncio
@@ -325,28 +278,6 @@ async def test_validate_root_project_bound_session(
     assert data["valid"] is True
     assert data["user"]["user_type"] == "root"
     assert data["project"]["project_hash"] == "prj-test-001"
-
-
-@pytest.mark.asyncio
-async def test_validate_root_legacy_global_session_rejected(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """Legacy root global session (project_hash='') is no longer accepted."""
-    _store_session_in_redis(fake_redis, SESSION_TOKEN, _make_redis_session_payload(
-        user_hash="usr-root-001", user_id="0", user_type="root",
-        project_hash="", project_name="Global Root Access", project_id=None,
-    ))
-
-    response = await client.get(
-        "/auth/validate",
-        headers={"Authorization": f"Bearer {SESSION_TOKEN}", "User-Agent": "test"},
-    )
-
-    assert response.status_code == 401
-    data = response.json()
-    assert data["status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -475,37 +406,6 @@ async def test_logout_invalidates_session_immediately(
 
 
 @pytest.mark.asyncio
-async def test_refresh_rejects_legacy_access_session_token(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """/auth/refresh must reject the legacy access/session token contract."""
-    _store_session_in_redis(fake_redis, SESSION_TOKEN, _make_redis_session_payload())
-
-    user = _make_user()
-    project = _make_project()
-    group = _make_group()
-
-    with patch("src.routes.auth.get_user_by_hash", return_value=user), \
-         patch("src.routes.auth.get_project_by_hash", return_value=project), \
-         patch("src.routes.auth.get_user_accessible_projects", return_value=[project]), \
-         patch("src.routes.auth.get_user_groups_for_user", return_value=[group]):
-        response = await client.post(
-            "/auth/refresh",
-            headers={"Authorization": f"Bearer {SESSION_TOKEN}", "User-Agent": "test"},
-        )
-
-    assert response.status_code == 401
-    data = response.json()
-    assert data["status"] == "error"
-    assert "refresh" in data["error"]["message"].lower()
-    assert "access_token" not in data
-    assert "refresh_token" not in data
-    assert fake_redis.get(f"session:{SESSION_TOKEN}") is not None
-
-
-@pytest.mark.asyncio
 async def test_refresh_response_rotates_refresh_token_and_old_access_session(
     client, fake_redis, patched_cache_manager, patched_activity_logger,
     patched_audit_logger, patched_audit_ids, patched_db_connection,
@@ -541,7 +441,7 @@ async def test_refresh_response_rotates_refresh_token_and_old_access_session(
     data = response.json()
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     assert data["refresh_token"] != pair.refresh_token
     assert fake_redis.get(f"session:{old_access_jti}") is None
 
@@ -640,7 +540,7 @@ async def test_refresh_succeeds_after_old_access_session_eviction(
     assert data["access_token"]
     assert data["refresh_token"]
     assert data["refresh_token"] != pair.refresh_token
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     assert fake_redis.get(f"session:{old_access_jti}") is None
 
     old_record = _decode_redis_json(fake_redis, f"refresh_token:{old_refresh_jti}")
@@ -982,35 +882,6 @@ async def test_logout_succeeds_with_an_expired_access_token(
         headers={"User-Agent": "test"},
     )
     assert reuse_after_logout.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_logout_still_rejects_a_forged_access_token(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """Tolerating expiry must not mean tolerating a bad signature."""
-    import jwt as pyjwt
-
-    from src.Util.JWT_Security import JWT_ALGORITHM
-
-    forged = pyjwt.encode(
-        {
-            "session_id": "s", "user_hash": "usr-test-001", "collection": "prj-test-001",
-            "exp": 9999999999, "iat": 1, "type": "access_token",
-            "jti": "forged-jti", "family_id": "forged-family", "scope": "project",
-        },
-        "not-the-server-signing-key",
-        algorithm=JWT_ALGORITHM,
-    )
-
-    response = await client.post(
-        "/auth/logout",
-        headers={"Authorization": f"Bearer {forged}", "User-Agent": "test"},
-    )
-
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio

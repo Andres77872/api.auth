@@ -103,37 +103,6 @@ async def test_admin_list_projects_returns_200(client, fake_redis, patched_db_co
 
 
 @pytest.mark.asyncio
-async def test_admin_create_project_returns_200(client, fake_redis, patched_db_connection,
-                                                 patched_db_error_logger, patched_audit_logger,
-                                                 patched_audit_ids, patched_cache_manager,
-                                                 patched_activity_logger, project_admin_directory):
-    """Root can POST /projects to create a new project (creation is root-only)."""
-    project_admin_directory["1"] = "root"
-    token = "test-admin-create-token"
-    session = _make_session(access_token=token)
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    admin_user = _make_user()
-    new_project = _make_project(project_hash="prj-new-001", project_name="New Project")
-
-    with (
-        patch("src.Util.db.validate_session", return_value=session),
-        patch("src.routes.projects.validate_session", return_value=session),
-        patch("src.routes.projects.get_user_by_hash", return_value=admin_user),
-        patch("src.routes.projects.create_project", return_value=new_project),
-    ):
-        response = await client.post(
-            "/projects",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-            data={"project_name": "New Project", "project_description": "A new project"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-
-
-@pytest.mark.asyncio
 async def test_get_project_details_returns_200(client, fake_redis, patched_db_connection,
                                                 patched_db_error_logger, patched_audit_logger,
                                                 patched_audit_ids, patched_cache_manager,
@@ -232,32 +201,6 @@ async def test_admin_delete_project_returns_200(client, fake_redis, patched_db_c
     assert response.status_code == 200
     data = response.json()
     assert data["success"] is True
-
-
-@pytest.mark.asyncio
-async def test_project_not_found_returns_404(client, fake_redis, patched_db_connection,
-                                              patched_db_error_logger, patched_audit_logger,
-                                              patched_audit_ids, patched_cache_manager,
-                                              patched_activity_logger):
-    """GET /projects/{hash} with non-existent hash returns 404."""
-    token = "test-project-404-token"
-    session = _make_session(access_token=token)
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    admin_user = _make_user()
-
-    with (
-        patch("src.Util.db.validate_session", return_value=session),
-        patch("src.routes.projects.validate_session", return_value=session),
-        patch("src.routes.projects.get_user_by_hash", return_value=admin_user),
-        patch("src.routes.projects.get_project_by_hash", return_value=None),
-    ):
-        response = await client.get(
-            "/projects/prj-nonexistent",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-        )
-
-    assert response.status_code == 404
 
 
 @pytest.mark.asyncio

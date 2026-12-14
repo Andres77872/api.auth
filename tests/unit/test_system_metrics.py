@@ -132,7 +132,7 @@ class TestCalculateHealthScore:
         )
         assert score == 100
 
-    def test_boundary_cpu_exactly_80_penalty_20(self):
+    def test_boundary_cpu_exactly_80_penalty_10(self):
         # cpu_percent > 80, so 80 is NOT > 80, but 80 > 60 → -10
         score = SystemMetrics.calculate_health_score(
             cpu_percent=80,
@@ -151,7 +151,7 @@ class TestCalculateHealthScore:
         )
         assert score == 100
 
-    def test_boundary_memory_exactly_90_penalty_20(self):
+    def test_boundary_memory_exactly_90_penalty_10(self):
         # memory_percent > 90, so 90 is NOT > 90, but 90 > 75 → -10
         score = SystemMetrics.calculate_health_score(
             cpu_percent=30,

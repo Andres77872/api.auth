@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 # ─── Step 1: Load .env.test BEFORE any src.* import ─────────────────────────
 ENV_TEST_PATH = Path(__file__).parent.parent / ".env.test"
@@ -197,8 +197,6 @@ for _patreon_env_key, _patreon_env_value in _PATREON_TEST_ENV_DEFAULTS.items():
 # ─── Step 3: Now import test dependencies ────────────────────────────────────
 import pytest
 
-from tests.support import make_db_connection_mock
-
 # ─── Step 3b: Safety rails ───────────────────────────────────────────────────
 # These tests drive real `src.Util.db` code against mock cursors.  That code drains
 # result sets with `while cur.nextset():`, which never terminates against a cursor
@@ -345,12 +343,6 @@ def pytest_collection_modifyitems(items):
         }:
             item.add_marker(pytest.mark.live_provider)
 
-        if (
-            item.path.name == "test_slice11_request_validation.py"
-            and item.name == "test_oversized_post_rejected"
-        ):
-            item.add_marker(pytest.mark.large_payload)
-
 
 @pytest.fixture(autouse=True)
 def _per_test_timeout():
@@ -411,52 +403,7 @@ def _cheap_argon2_for_tests():
 
 
 # ─── Constants ───────────────────────────────────────────────────────────────
-TEST_JWT_SECRET = os.environ["JWT_SECRET_KEY"]
-PATREON_FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "patreon"
-PATREON_MANIFEST_PATH = PATREON_FIXTURE_ROOT / "manifest.json"
-PATREON_REDACTED_VALUE = "[REDACTED]"
 
-_PATREON_SECRET_ENV_NAMES = (
-    "PATREON_CREATOR_ACCESS_TOKEN",
-    "PATREON_CREATOR_REFRESH_TOKEN",
-    "PATREON_CLIENT_SECRET",
-    "PATREON_WEBHOOK_SECRET",
-    "PATREON_S2S_BEARER_TOKEN",
-    "PATREON_PROVIDER_SUB_PEPPER",
-    "PATREON_EMAIL_HASH_PEPPER",
-    "PATREON_PROOF_TOKEN_PEPPER",
-    "PATREON_ID_HMAC_SECRET",
-    "PATREON_HMAC_SECRET",
-    "PATREON_WEBHOOK_DELIVERY_HASH_PEPPER",
-    "PATREON_PROVIDER_TOKEN_ENCRYPTION_KEY",
-)
-_PATREON_SENSITIVE_KEY_FRAGMENTS = (
-    "authorization",
-    "bearer",
-    "token",
-    "secret",
-    "pepper",
-    "signature",
-    "payload",
-    "raw_body",
-    "patreon_email",
-    "raw_patreon_email",
-    "masked_patreon_email",
-    "patreon_user_id",
-    "patreon_member_id",
-    "patreon_campaign_id",
-    "patreon_tier_id",
-    "provider_sub_hash",
-    "provider_sub_fingerprint",
-    "hash_prefix",
-    "audit_rows",
-)
-_PATREON_FIXTURE_ONLY_SECRET_VALUES = (
-    "patreon_webhook_secret_fixture_do_not_use",
-    "s2s_bearer_fixture_do_not_log",
-    "creator_access_token_fixture_do_not_log",
-    "creator_refresh_token_fixture_do_not_log",
-)
 
 _OAUTH_REDIS_PATCH_LOCATIONS = (
     "src.Util.oauth_state.redis_client",
@@ -467,111 +414,6 @@ _OAUTH_REDIS_PATCH_LOCATIONS = (
 def _base64url_json(payload: Mapping[str, Any]) -> str:
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _json_clone(value: Any) -> Any:
-    return json.loads(json.dumps(value))
-
-
-def _patreon_sensitive_values() -> tuple[str, ...]:
-    values = [os.environ.get(name, "") for name in _PATREON_SECRET_ENV_NAMES]
-    values.extend(_PATREON_FIXTURE_ONLY_SECRET_VALUES)
-    return tuple(value for value in values if value)
-
-
-def load_patreon_manifest() -> dict[str, Any]:
-    """Load the sanitized Patreon fixture manifest."""
-    return json.loads(PATREON_MANIFEST_PATH.read_text(encoding="utf-8"))
-
-
-def load_patreon_fixture(relative_path: str, *, as_bytes: bool = False) -> Any:
-    """Load a sanitized Patreon fixture under tests/fixtures/patreon."""
-    path = (PATREON_FIXTURE_ROOT / relative_path).resolve()
-    if PATREON_FIXTURE_ROOT.resolve() not in path.parents and path != PATREON_FIXTURE_ROOT.resolve():
-        raise ValueError("Patreon fixture path must stay under tests/fixtures/patreon")
-    if as_bytes:
-        return path.read_bytes()
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def load_patreon_member_fixture(name: str = "active_mapped") -> dict[str, Any]:
-    manifest = load_patreon_manifest()
-    return load_patreon_fixture(manifest["member_fixtures"][name])
-
-
-def load_patreon_webhook_fixture(name: str = "member_update_active") -> bytes:
-    manifest = load_patreon_manifest()
-    return load_patreon_fixture(manifest["webhook_fixtures"][name], as_bytes=True)
-
-
-def load_patreon_s2s_contract_fixture(name: str = "linked") -> dict[str, Any]:
-    manifest = load_patreon_manifest()
-    return load_patreon_fixture(manifest["s2s_contract_fixtures"][name])
-
-
-def redact_patreon_test_value(value: Any, *, replacement: str = PATREON_REDACTED_VALUE) -> Any:
-    """Return a copy with Patreon server-only values redacted for test assertions."""
-    if isinstance(value, Mapping):
-        redacted: dict[Any, Any] = {}
-        for key, child in value.items():
-            lowered_key = str(key).lower()
-            if any(fragment in lowered_key for fragment in _PATREON_SENSITIVE_KEY_FRAGMENTS):
-                redacted[key] = replacement
-            else:
-                redacted[key] = redact_patreon_test_value(child, replacement=replacement)
-        return redacted
-    if isinstance(value, list):
-        return [redact_patreon_test_value(item, replacement=replacement) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact_patreon_test_value(item, replacement=replacement) for item in value)
-    if isinstance(value, str):
-        sanitized = value
-        for secret_value in _patreon_sensitive_values():
-            sanitized = sanitized.replace(secret_value, replacement)
-        return sanitized
-    return value
-
-
-def assert_no_patreon_secret_leak(value: Any, *, context: str = "Patreon test output") -> None:
-    """Fail if fake/live Patreon secret material appears in captured test output."""
-    serialized = json.dumps(value, sort_keys=True, default=str)
-    for secret_value in _patreon_sensitive_values():
-        assert secret_value not in serialized, f"{context} leaked Patreon secret-like test material"
-
-
-class FakePatreonAPI:
-    """Small in-memory fake for Patreon API seams; never performs network I/O."""
-
-    def __init__(self, members: Optional[Mapping[str, Any]] = None) -> None:
-        default_members = {
-            name: load_patreon_member_fixture(name)
-            for name in load_patreon_manifest()["member_fixtures"]
-        }
-        self.members = _json_clone(dict(members or default_members))
-        self.calls: list[dict[str, Any]] = []
-
-    def list_campaign_members(self, campaign_key: str = "active_mapped", **metadata: Any) -> dict[str, Any]:
-        self.calls.append(redact_patreon_test_value({"operation": "list_campaign_members", **metadata}))
-        return _json_clone(self.members[campaign_key])
-
-    async def async_list_campaign_members(self, campaign_key: str = "active_mapped", **metadata: Any) -> dict[str, Any]:
-        return self.list_campaign_members(campaign_key, **metadata)
-
-    def get_member(self, name: str = "active_mapped") -> dict[str, Any]:
-        self.calls.append({"operation": "get_member", "fixture": name})
-        return _json_clone(self.members[name])
-
-
-def build_fake_google_jwk(kid: str = "test-google-key-1") -> dict:
-    """Return a JWKS-shaped RSA key fixture with non-production key material."""
-    return {
-        "kty": "RSA",
-        "use": "sig",
-        "kid": kid,
-        "alg": "RS256",
-        "n": "vR7testModulusForContractTestsOnlyNotARealKey",
-        "e": "AQAB",
-    }
 
 
 def build_fake_google_claims(
@@ -671,16 +513,6 @@ def mock_redis():
 
 
 @pytest.fixture
-def fake_google_jwk():
-    return build_fake_google_jwk()
-
-
-@pytest.fixture
-def fake_google_jwks(fake_google_jwk):
-    return {"keys": [fake_google_jwk]}
-
-
-@pytest.fixture
 def fake_google_claims():
     return build_fake_google_claims()
 
@@ -699,88 +531,6 @@ def fake_google_token_response(fake_google_id_token):
         "id_token": fake_google_id_token,
         "access_token": "fake-google-access-token-not-real",
     }
-
-
-@pytest.fixture
-def patreon_test_env(monkeypatch):
-    """Apply safe disabled Patreon env defaults for one test."""
-    for key, value in _PATREON_TEST_ENV_DEFAULTS.items():
-        monkeypatch.setenv(key, value)
-    return dict(_PATREON_TEST_ENV_DEFAULTS)
-
-
-@pytest.fixture
-def patreon_fixture_root() -> Path:
-    return PATREON_FIXTURE_ROOT
-
-
-@pytest.fixture
-def patreon_manifest() -> dict[str, Any]:
-    return load_patreon_manifest()
-
-
-@pytest.fixture
-def fake_patreon_member_fixture():
-    return load_patreon_member_fixture
-
-
-@pytest.fixture
-def fake_patreon_webhook_fixture():
-    return load_patreon_webhook_fixture
-
-
-@pytest.fixture
-def fake_patreon_s2s_contract_fixture():
-    return load_patreon_s2s_contract_fixture
-
-
-@pytest.fixture
-def fake_patreon_api() -> FakePatreonAPI:
-    return FakePatreonAPI()
-
-
-@pytest.fixture
-def fake_patreon_s2s_token(monkeypatch) -> str:
-    token = _PATREON_TEST_ENV_DEFAULTS["PATREON_S2S_BEARER_TOKEN"]
-    monkeypatch.setenv("PATREON_S2S_BEARER_TOKEN", token)
-    return token
-
-
-@pytest.fixture
-def fake_patreon_s2s_headers(fake_patreon_s2s_token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {fake_patreon_s2s_token}",
-        "User-Agent": "patreon-s2s-test-fixture",
-    }
-
-
-@pytest.fixture
-def patreon_redaction_helper():
-    return redact_patreon_test_value
-
-
-@pytest.fixture
-def patreon_no_secret_log_guard(caplog):
-    """Opt-in guard: fail if captured logs contain Patreon secret-like values."""
-    yield
-    assert_no_patreon_secret_leak(
-        "\n".join(record.getMessage() for record in caplog.records),
-        context="captured pytest logs",
-    )
-
-
-@pytest.fixture
-def mock_db_connection():
-    """Mock get_connection to return a fake MySQL connection."""
-    mock_conn = make_db_connection_mock()
-    with patch("src.Util.db_config.get_connection", return_value=mock_conn):
-        yield mock_conn
-
-
-@pytest.fixture
-def jwt_secret():
-    """Return the test JWT secret key."""
-    return TEST_JWT_SECRET
 
 
 @pytest.fixture

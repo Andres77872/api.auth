@@ -20,7 +20,6 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Dict, Iterable, Mapping, Optional
 from unittest.mock import patch, MagicMock
-from urllib.parse import urlsplit, urlunsplit
 
 import fakeredis
 import httpx
@@ -37,61 +36,6 @@ from tests.support import make_db_connection_mock, patch_db_connections
 @pytest.fixture
 def app():
     return fastapi_app
-
-
-@pytest.fixture
-def app_with_request_validation():
-    """App with RequestValidationMiddleware but no auth/audit middleware."""
-    from fastapi import FastAPI
-    from fastapi.responses import PlainTextResponse
-    from src.middleware.error_handler import register_exception_handlers
-    from src.middleware.request_validation import RequestValidationMiddleware
-    from src.middleware.body_limit import RequestBodyLimitMiddleware
-    from src.routes import (
-        auth, users, user_types_auth, projects,
-        admin_user_groups, admin_project_groups, admin_dashboard, system, bulk_operations, global_roles, permission_assignments
-    )
-
-    test_app = FastAPI(
-        title='Test App',
-        description='Test',
-        version='1.0.0',
-    )
-    register_exception_handlers(test_app)
-
-    @test_app.get("/ping")
-    async def ping():
-        return PlainTextResponse("", status_code=204)
-
-    test_app.include_router(auth.router, tags=['Authentication'])
-    test_app.include_router(users.router, tags=['User Management'])
-    test_app.include_router(user_types_auth.router, tags=['User Type Management'])
-    test_app.include_router(projects.router, tags=['Project Management'])
-    test_app.include_router(admin_user_groups.router, tags=['Admin - User Groups'])
-    test_app.include_router(admin_project_groups.router, tags=['Admin - Project Groups'])
-    test_app.include_router(admin_dashboard.router, tags=['Admin Dashboard'])
-    test_app.include_router(system.router, tags=['System Information'])
-    test_app.include_router(bulk_operations.router, tags=['Bulk Operations'])
-    test_app.include_router(global_roles.router, tags=['Global Role System'])
-    test_app.include_router(permission_assignments.router, tags=['Permission Assignments'])
-    test_app.add_middleware(RequestValidationMiddleware)
-    test_app.add_middleware(RequestBodyLimitMiddleware)
-    return test_app
-
-
-@pytest.fixture
-async def client_with_request_validation(app_with_request_validation):
-    from src.Util.password_work import PasswordWorkPool
-
-    pool = app_with_request_validation.state.password_work_pool = PasswordWorkPool()
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app_with_request_validation),
-            base_url="http://test",
-        ) as ac:
-            yield ac
-    finally:
-        await pool.aclose()
 
 
 @pytest.fixture
@@ -423,21 +367,6 @@ def _make_mock_user_group(group_id: str = "1", group_hash: str = "grp-test-hash-
     return group
 
 
-@pytest.fixture
-def user_factory():
-    return _make_mock_user
-
-
-@pytest.fixture
-def project_factory():
-    return _make_mock_project
-
-
-@pytest.fixture
-def user_group_factory():
-    return _make_mock_user_group
-
-
 # ─── Session Helpers ─────────────────────────────────────────────────────────
 
 def make_session_payload(
@@ -533,8 +462,6 @@ def db_patcher():
 
 # ─── Google OAuth RED Harness Helpers ────────────────────────────────────────
 
-_DEFAULT_PROJECT_HASH = "test-project-hash-server-side-only"
-_DEFAULT_USER_GROUP_HASH = "test-user-group-hash-server-side-only"
 
 _OAUTH_REDACTED_KEYS = {
     "access_token",
@@ -553,14 +480,6 @@ _OAUTH_REDACTED_KEYS = {
     "refresh_token",
     "state",
     "user_group_hash",
-}
-
-_DEFAULT_FORBIDDEN_OAUTH_SENTINELS = {
-    "project_hash": _DEFAULT_PROJECT_HASH,
-    "user_group_hash": _DEFAULT_USER_GROUP_HASH,
-    "authorization_code": "fake-google-auth-code-not-real",
-    "google_access_token": "fake-google-access-token-not-real",
-    "google_refresh_token": "fake-google-refresh-token-not-real",
 }
 
 
@@ -635,84 +554,6 @@ class FakeGoogleIDTokenVerifier:
         return self.verify(id_token, **kwargs)
 
 
-class OAuthCapture:
-    """Audit/activity capture sink with redacted repr and leak assertions."""
-
-    def __init__(self, name: str):
-        self.name = name
-        self.records = []
-
-    def capture(self, *args, **kwargs):
-        self.records.append({"args": _redact_oauth_value(args), "kwargs": _redact_oauth_value(kwargs)})
-        return None
-
-    async def capture_async(self, *args, **kwargs):
-        return self.capture(*args, **kwargs)
-
-    def assert_no_leaks(self, forbidden_values: Optional[Mapping[str, Any]] = None):
-        assert_no_oauth_sensitive_leaks(self.records, forbidden_values=forbidden_values, context=self.name)
-
-    def __len__(self):
-        return len(self.records)
-
-    def __iter__(self):
-        return iter(self.records)
-
-    def __repr__(self):
-        return f"OAuthCapture(name={self.name!r}, records={len(self.records)})"
-
-
-def _iter_text_surfaces(value: Any, path: str = "$"):
-    if hasattr(value, "headers") and hasattr(value, "text"):
-        yield from _iter_text_surfaces(oauth_response_surface(value), path)
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            yield from _iter_text_surfaces(item, f"{path}.{key}")
-    elif isinstance(value, (list, tuple, set)):
-        for index, item in enumerate(value):
-            yield from _iter_text_surfaces(item, f"{path}[{index}]")
-    elif isinstance(value, bytes):
-        yield path, value.decode("utf-8", errors="replace")
-    elif value is not None:
-        yield path, str(value)
-
-
-def oauth_response_surface(response) -> dict:
-    # ``httpx.Response.url`` is the inbound request URL, not an api.auth
-    # browser-visible response surface.  OAuth callbacks legitimately arrive
-    # with ``code``/``state`` query parameters from Google, so leak assertions
-    # must inspect only the response path plus outbound headers/body/cookies.
-    parsed_url = urlsplit(str(getattr(response, "url", "")))
-    safe_response_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", parsed_url.fragment))
-    return {
-        "url": safe_response_url,
-        "headers": dict(getattr(response, "headers", {})),
-        "cookies": dict(getattr(response, "cookies", {})),
-        "body": getattr(response, "text", ""),
-    }
-
-
-def assert_no_oauth_sensitive_leaks(
-    surface: Any,
-    *,
-    forbidden_values: Optional[Mapping[str, Any]] = None,
-    context: str = "oauth surface",
-):
-    sentinels = dict(_DEFAULT_FORBIDDEN_OAUTH_SENTINELS)
-    if forbidden_values:
-        sentinels.update(forbidden_values)
-
-    leaks = []
-    for path, text in _iter_text_surfaces(surface):
-        for label, raw_value in sentinels.items():
-            if raw_value and str(raw_value) in text:
-                leaks.append((label, path))
-
-    if leaks:
-        safe_locations = ", ".join(f"{label}@{path}" for label, path in leaks[:10])
-        pytest.fail(f"OAuth sensitive leak detected in {context}: {safe_locations}")
-
-
 @pytest.fixture
 def fake_google_token_exchange(fake_google_token_response):
     return FakeGoogleTokenExchange(fake_google_token_response)
@@ -767,20 +608,6 @@ def oauth_state_factory(fake_redis):
         return OAuthStateStore(redis_client=fake_redis).create_state(oauth_binding=binding).state
 
     return _issue
-
-@pytest.fixture
-def oauth_audit_capture():
-    return OAuthCapture("audit")
-
-
-@pytest.fixture
-def oauth_activity_capture():
-    return OAuthCapture("activity")
-
-
-@pytest.fixture
-def oauth_assert_no_leaks():
-    return assert_no_oauth_sensitive_leaks
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -842,11 +669,6 @@ def pytest_runtest_setup(item):
 
 
 # ─── Fixtures ────────────────────────────────────────────────────────────────
-
-@pytest.fixture(scope="session")
-def real_db_available():
-    """Session-scoped check for MySQL availability."""
-    return _check_mysql_available()
 
 
 @pytest.fixture

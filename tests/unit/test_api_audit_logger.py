@@ -23,6 +23,11 @@ class TestShouldLogRequest:
     def test_excluded_paths_return_false(self, path):
         assert APIAuditLogger.should_log_request(path, "GET") is False
 
+    @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
+    def test_auth_validate_is_excluded_for_every_method(self, method):
+        """The auth hot path must stay out of the audit log."""
+        assert APIAuditLogger.should_log_request("/auth/validate", method) is False
+
     def test_excluded_path_subpath_returns_false(self):
         assert APIAuditLogger.should_log_request("/docs/openapi.json", "GET") is False
 

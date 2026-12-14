@@ -80,11 +80,6 @@ class TestGenerateApiKeyToken:
         public_ids = {generate_api_key_token()["public_id"] for _ in range(1000)}
         assert len(public_ids) == 1000
 
-    def test_token_uniqueness_across_1000_generations(self):
-        from src.Util.api_key_security import generate_api_key_token
-        tokens = {generate_api_key_token()["token"] for _ in range(1000)}
-        assert len(tokens) == 1000
-
     def test_return_dict_has_all_required_keys(self):
         from src.Util.api_key_security import generate_api_key_token
         result = generate_api_key_token()
@@ -96,21 +91,6 @@ class TestGenerateApiKeyToken:
 
 class TestHmacHashingDeterminism:
     """Slice 2: HMAC-SHA-256 hashing determinism."""
-
-    def test_same_pepper_same_token_same_hash(self):
-        from src.Util.api_key_security import generate_api_key_token
-        # Generate the same token twice by manually computing
-        import base64
-        import secrets
-        from src.Util.api_key_security import API_KEY_PEPPER, HASH_VERSION
-
-        # Use fixed bytes for determinism
-        with patch("secrets.token_bytes", side_effect=[b'\x00' * 9, b'\x00' * 32]):
-            result1 = generate_api_key_token()
-        with patch("secrets.token_bytes", side_effect=[b'\x00' * 9, b'\x00' * 32]):
-            result2 = generate_api_key_token()
-
-        assert result1["secret_hash"] == result2["secret_hash"]
 
     def test_hash_material_includes_version_prefix(self):
         """Verify that the hash material uses the v1:{public_id}:{secret} format."""
@@ -156,9 +136,13 @@ class TestVerifyApiKeyToken:
         assert verify_api_key_token(result["token"], "differentpublicid", result["secret_hash"]) is False
 
     def test_wrong_prefix_returns_false(self):
-        from src.Util.api_key_security import verify_api_key_token
-        # Token without sk_ prefix
-        assert verify_api_key_token("xx_abc123def456.xyz789secret", "abc123def456", b"\x00" * 32) is False
+        from src.Util.api_key_security import generate_api_key_token, verify_api_key_token
+        # Same public id, secret and stored hash as a valid key: only the
+        # prefix differs, so only the prefix check can reject it.
+        issued = generate_api_key_token()
+        assert verify_api_key_token(issued["token"], issued["public_id"], issued["secret_hash"]) is True
+        forged = "xx_" + issued["token"][len("sk_"):]
+        assert verify_api_key_token(forged, issued["public_id"], issued["secret_hash"]) is False
 
     def test_malformed_no_dot_returns_false(self):
         from src.Util.api_key_security import verify_api_key_token

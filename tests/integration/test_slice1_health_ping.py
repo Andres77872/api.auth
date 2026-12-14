@@ -21,10 +21,12 @@ AUTH_HEADERS = {
 
 @pytest.mark.asyncio
 async def test_ping_returns_204(client):
-    """GET /ping returns 204 No Content."""
+    """GET /ping returns 204 No Content and the request-timing header."""
     response = await client.get("/ping")
     assert response.status_code == 204
     assert response.content == b""
+    # RequestValidationMiddleware stamps every response with its duration.
+    assert float(response.headers["x-process-time"]) >= 0
 
 
 @pytest.mark.asyncio

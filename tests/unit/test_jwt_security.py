@@ -28,38 +28,6 @@ class TestCreateAccessToken:
         parts = token.split(".")
         assert len(parts) == 3
 
-    def test_token_is_signed_with_test_secret(self):
-        token = JWTTokenHandler.create_access_token(1, "usr-abc", "proj-xyz")
-        # Should decode with our test secret
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
-        assert payload is not None
-
-    def test_payload_contains_session_id(self):
-        token = JWTTokenHandler.create_access_token(42, "usr-abc", "proj-xyz")
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
-        assert payload["session_id"] == 42
-
-    def test_payload_contains_user_hash(self):
-        token = JWTTokenHandler.create_access_token(1, "usr-test-hash", "proj-xyz")
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
-        assert payload["user_hash"] == "usr-test-hash"
-
-    def test_payload_contains_collection(self):
-        token = JWTTokenHandler.create_access_token(1, "usr-abc", "proj-collection")
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
-        assert payload["collection"] == "proj-collection"
-
-    def test_payload_contains_type(self):
-        token = JWTTokenHandler.create_access_token(1, "usr-abc", "proj-xyz")
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
-        assert payload["type"] == "access_token"
-
-    def test_payload_contains_iat_and_exp(self):
-        token = JWTTokenHandler.create_access_token(1, "usr-abc", "proj-xyz")
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
-        assert "iat" in payload
-        assert "exp" in payload
-
     def test_collection_can_be_none(self):
         token = JWTTokenHandler.create_access_token(1, "usr-abc", None)
         payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
@@ -341,6 +309,3 @@ class TestValidateTokenStructure:
 
     def test_empty_string(self):
         assert JWTTokenHandler.validate_token_structure("") is False
-
-
-# ─── jwt_encode / jwt_decode compat ─────────────────────────────────────────

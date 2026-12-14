@@ -65,18 +65,6 @@ def _message(worker, *, template_code: str = "ops_notice", variables=None, messa
     }
 
 
-def test_add_email_and_enqueue_procedure_uses_single_transaction_boundary():
-    sql = SP_SQL.read_text()
-
-    assert "sp_user_email_add_and_enqueue" in sql
-    assert "START TRANSACTION" in sql
-    assert "user_emails" in sql
-    assert "user_email_link_tokens" in sql
-    assert "email_messages" in sql
-    assert "COMMIT" in sql
-    assert "ROLLBACK" in sql
-
-
 def test_claim_email_messages_uses_mysql8_skip_locked():
     sql = SP_SQL.read_text()
 
@@ -86,19 +74,18 @@ def test_claim_email_messages_uses_mysql8_skip_locked():
     assert "claimed_by" in sql
 
 
-def test_worker_processes_two_claim_batches_without_duplicate_provider_send(fake_redis):
+def test_drain_with_nothing_to_claim_sends_nothing_and_records_a_heartbeat(fake_redis):
     from src.Util.email.fake_provider import FakeEmailProvider
+    from src.Util.system_metrics import SystemMetrics
     from src.workers.email_worker import EmailWorker
 
     provider = FakeEmailProvider()
-    worker_a = EmailWorker(worker_id="worker-a", provider=provider, redis=fake_redis)
-    worker_b = EmailWorker(worker_id="worker-b", provider=provider, redis=fake_redis)
+    worker = EmailWorker(worker_id="worker-a", provider=provider, redis=fake_redis)
 
-    worker_a.drain_once(limit=50)
-    worker_b.drain_once(limit=50)
-
-    sent_message_ids = [request.message_id for request in provider.sent_messages]
-    assert len(sent_message_ids) == len(set(sent_message_ids))
+    assert worker.drain_once(limit=50) == []
+    assert provider.sent_messages == []
+    # An idle drain still reports liveness, so health can tell idle from dead.
+    assert fake_redis.exists(SystemMetrics.email_worker_heartbeat_key("worker-a"))
 
 
 def test_retry_backoff_dead_letters_after_eight_attempts():

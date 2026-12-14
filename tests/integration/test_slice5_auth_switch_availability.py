@@ -107,7 +107,7 @@ async def test_switch_project_valid(
     assert data["success"] is True
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     assert data["project"]["project_hash"] == "prj-other-002"
     assert data["remember_me"] is True
     assert fake_redis.get(f"session:{old_access_jti}") is None

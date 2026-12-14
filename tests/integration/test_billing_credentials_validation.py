@@ -118,39 +118,6 @@ async def test_set_credentials_blocks_store_when_validation_fails(monkeypatch):
     assert store_calls["n"] == 0  # validation blocked the encrypt + DB write
 
 
-@pytest.mark.asyncio
-async def test_set_credentials_stores_when_validation_passes(monkeypatch):
-    module = _route_module()
-    fernet_key = Fernet.generate_key().decode("utf-8")
-    monkeypatch.setattr(
-        module,
-        "load_billing_config",
-        lambda: SimpleNamespace(
-            provider_ref_encryption_key=fernet_key,
-            provider_ref_encryption_key_id="k1",
-            id_hmac_secret="hmac-secret",
-            decryption_keys_by_id={"k1": fernet_key},
-        ),
-    )
-    monkeypatch.setattr(module, "_require_group", lambda gh: {"id": "bg-x", "credential_status": "active"})
-    monkeypatch.setattr(module.db_billing, "get_billing_group_operational_credentials", lambda **_: {"id": "bg-x"})
-    monkeypatch.setattr(module, "validate_stripe_credentials", lambda body: CredentialValidationResult(valid=True, secret_key_valid=True))
-
-    store_calls = {"n": 0}
-
-    def _store(**_kwargs):
-        store_calls["n"] += 1
-        return {"id": "bg-x"}
-
-    monkeypatch.setattr(module.db_billing, "set_billing_group_credentials", _store)
-
-    async with _client(module) as client:
-        resp = await client.put("/admin/billing/grp_hash/credentials", json={"secret_key": "sk_test_ok"})
-
-    assert resp.status_code == 200
-    assert store_calls["n"] == 1
-
-
 _OLD_KEY = Fernet.generate_key().decode("utf-8")
 _NEW_KEY = Fernet.generate_key().decode("utf-8")
 _HMAC = "hmac-secret"

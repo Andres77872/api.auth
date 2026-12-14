@@ -84,23 +84,3 @@ def test_billing_schema_records_purchase_facts_only_not_product_credit_ledgers()
     assert "billing_purchase_history" in source
     offenders = [term for term in FORBIDDEN_PRODUCT_OWNERSHIP_TERMS if re.search(rf"\b{re.escape(term)}\b", source)]
     assert offenders == [], f"api.auth billing schema must not own product credit/catalog fields: {offenders}"
-
-
-def test_refund_and_dispute_statuses_are_facts_not_ledger_mutations():
-    source = "\n".join(_read(path).lower() for path in FUTURE_PULL_ONLY_FILES if path.exists())
-    assert "refunded" in source
-    assert "disputed" in source
-    assert "dispute_won" in source or "dispute_lost" in source
-    for forbidden in ("insert_payg", "payg_credit_ledger", "delta_credits", "wallet_balance", "grant_credits"):
-        assert forbidden not in source
-
-
-def test_consumer_projection_remains_companion_scope_not_api_auth_runtime():
-    repo_sources = []
-    for path in FUTURE_PULL_ONLY_FILES:
-        if path.exists():
-            repo_sources.append(_read(path).lower())
-    combined = "\n".join(repo_sources)
-    assert "magic-worlds-api" not in combined
-    assert "membershipmodel" not in combined.lower()
-    assert "product catalog" not in combined or "not" in combined

@@ -217,6 +217,29 @@ def test_redaction_preserves_useful_status_and_scrubs_nested_audit_payloads():
     assert result["items"][-1] == {"_truncated_items": 5}
 
 
+def test_review_preview_hides_whole_credential_fields_and_nothing_else():
+    settings = {
+        "token_endpoint": "https://idp.example/token",
+        "provider_params": {"token_endpoint_auth_method": "none", "cookie_domain": "example.com"},
+        # Each of these would lose its destination to a partial text mask.
+        "display_name": "Bearer idp.example/x https://password:@idp.example/ https://eyJx.idp.example/a",
+        "force_password_reset": True,
+    }
+    credentials = {
+        "client_secret": "private-a", "signingKey": "private-b", "secret_key": "private-c",
+        "webhook_secret": "private-d", "new_password": "private-e",
+    }
+    arguments = {"path": {"connection_hash": "c-1"}, "body": {**settings, **credentials, "secrets": ["private-f"]}}
+    preview = tools.redact(arguments, max_items=tools.MAX_ARGUMENT_BYTES, require_complete=True)
+    assert preview == {
+        "path": {"connection_hash": "c-1"},
+        "body": {**settings, **dict.fromkeys(credentials, "[REDACTED]"), "secrets": ["[REDACTED]"]},
+    }
+    # Model context keeps the broader heuristic, which now also covers a signing key.
+    model = tools.redact(arguments, tools.sensitive_values(arguments))
+    assert "private-" not in json.dumps(model) and "idp.example/x" not in model["body"]["display_name"]
+
+
 @pytest.mark.asyncio
 async def test_real_patreon_read_switch_skips_catalog_refresh(monkeypatch):
     from src.routes import admin_patreon

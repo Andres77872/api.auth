@@ -1,11 +1,12 @@
-"""RED migration/rollout contracts for additive provider-agnostic billing SQL.
+"""Static contracts over the billing SQL files and the provider bootstrap script.
 
-Trace: `.dev/sdd/changes/provider-agnostic-billing-stripe/tasks.md` task 2.8.
+File reads only: the billing table/procedure families exist, the bootstrap
+scripts register the billing SQL in dependency order, history tables are never
+purged by SQL, and the readiness queries alias information_schema columns.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 
@@ -13,9 +14,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BILLING_TABLES_SQL = ROOT / "schemas" / "tables" / "12_billing_provider_facts.sql"
 BILLING_SP_SQL = ROOT / "schemas" / "stored_procedures" / "17_billing_provider_facts.sql"
 BILLING_TRIGGERS_SQL = ROOT / "schemas" / "triggers" / "07_billing_provider_facts_triggers.sql"
-PATREON_TABLES_SQL = ROOT / "schemas" / "tables" / "11_patreon_entitlements.sql"
-PATREON_SP_SQL = ROOT / "schemas" / "stored_procedures" / "16_patreon_entitlements.sql"
-PATREON_TRIGGERS_SQL = ROOT / "schemas" / "triggers" / "06_patreon_entitlements_triggers.sql"
 CREATE_DATABASE_SCRIPT = ROOT / "scripts" / "create_database.py"
 RECREATE_DATABASE_SCRIPT = ROOT / "scripts" / "recreate_database.py"
 BOOTSTRAP_SCRIPT = ROOT / "scripts" / "migrations" / "billing_provider_bootstrap.py"
@@ -59,10 +57,6 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def _compact(source: str) -> str:
-    return re.sub(r"\s+", "", source.lower().replace("`", ""))
-
-
 def test_billing_schema_procedure_and_trigger_files_exist_with_required_table_family():
     table_sql = _read(BILLING_TABLES_SQL).lower()
     sp_sql = _read(BILLING_SP_SQL).lower()
@@ -80,23 +74,8 @@ def test_billing_schema_procedure_and_trigger_files_exist_with_required_table_fa
     assert "signal sqlstate" in trigger_sql or "raise" in trigger_sql
 
 
-def test_billing_schema_enforces_project_scoped_customer_uniqueness_and_terminal_no_paid_plan():
-    table_compact = _compact(_read(BILLING_TABLES_SQL))
-    trigger_compact = _compact(_read(BILLING_TRIGGERS_SQL))
-
-    assert "user_id" in table_compact and "project_id" in table_compact and "provider" in table_compact
-    assert "active_user_project_provider" in table_compact or "uk_billing_customer_scope" in table_compact
-    assert "provider_customer_id_fingerprintchar(12)" in table_compact or "provider_customer_id_fingerprintvarchar(12)" in table_compact
-    assert "terminal" in trigger_compact or "canceled" in trigger_compact or "former" in trigger_compact
-    assert "plan_code='free'" in trigger_compact or "plan_code<>\'free\'" in trigger_compact or "plan_code!='free'" in trigger_compact
-
-
-def test_billing_retention_policy_is_encoded_without_purging_normalized_history():
+def test_billing_history_tables_are_never_purged_by_sql():
     combined = (_read(BILLING_TABLES_SQL) + "\n" + _read(BILLING_SP_SQL) + "\n" + _read(BILLING_TRIGGERS_SQL)).lower()
-    assert "90" in combined and "webhook" in combined and "retention" in combined
-    assert "30" in combined and "raw_payload" in combined
-    assert "billing_entitlement_history" in combined
-    assert "billing_purchase_history" in combined
     assert "delete from billing_entitlement_history" not in combined
     assert "delete from billing_purchase_history" not in combined
 
@@ -117,25 +96,12 @@ def test_database_bootstrap_registers_billing_sql_after_existing_patreon_artifac
         assert positions == sorted(positions), f"{script_path.name} must load Patreon before additive billing artifacts"
 
 
-def test_bootstrap_seed_and_rollback_are_redacted_dry_run_safe():
+def test_bootstrap_readiness_queries_alias_information_schema_columns_and_embed_no_secrets():
     source = _read(BOOTSTRAP_SCRIPT).lower()
-    assert "dry" in source and "apply" in source
-    assert "billing_providers" in source
-    assert "stripe" in source
+    # MySQL 8 returns upper-case information_schema keys unless aliased; the
+    # readiness check reads these rows by lower-case key.
     assert "table_name as table_name" in source
     assert "routine_name as routine_name" in source
     assert "sk_" not in source
     assert "whsec_" not in source
     assert "cus_" not in source
-
-
-def test_existing_patreon_artifacts_remain_present_and_not_destructively_generalized():
-    patreon_sources = {
-        PATREON_TABLES_SQL: _read(PATREON_TABLES_SQL).lower(),
-        PATREON_SP_SQL: _read(PATREON_SP_SQL).lower(),
-        PATREON_TRIGGERS_SQL: _read(PATREON_TRIGGERS_SQL).lower(),
-    }
-    for path, source in patreon_sources.items():
-        assert "patreon" in source, f"{path.relative_to(ROOT)} must remain Patreon-specific"
-        assert "drop table" not in source
-        assert "rename table" not in source

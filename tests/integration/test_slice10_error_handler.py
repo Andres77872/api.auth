@@ -1,19 +1,14 @@
 """
-Slice 10 — Middleware: Error Handler Contract
+Error envelope contract, through the real app with all middleware active.
 
-Tests: Verify all exception handlers produce standardized responses.
-AppException → structured error with code/category.
-HTTPException → mapped to standard format.
-RequestValidationError → field-level errors.
-Generic Exception → 500 with masked UUID.
-Uses the REAL app with all middleware active.
+Every handled error returns {status: "error", error: {code, category, message}}.
+One case per category: validation (400), authentication (401),
+authorization (403) and not_found (404).
 """
 
 from unittest.mock import patch, MagicMock
 
 import pytest
-
-from src.Util.error_handler import AppException, ErrorCode, ErrorCategory
 
 
 @pytest.mark.asyncio
@@ -29,16 +24,14 @@ async def test_validation_error_returns_standardized_shape(client, fake_redis, p
         headers={"User-Agent": "test", "Content-Type": "application/json"},
     )
 
-    # Request validation middleware returns 400 for invalid content type
-    # FastAPI validation errors return 422
-    assert response.status_code in (400, 422)
+    # validation_exception_handler maps RequestValidationError to 400, never 422.
+    assert response.status_code == 400
     data = response.json()
     assert data["status"] == "error"
-    assert "error" in data
     error = data["error"]
-    assert "code" in error
-    assert "category" in error
-    assert "message" in error
+    assert error["code"] == "VAL_3001"
+    assert error["category"] == "validation"
+    assert error["message"]
 
 
 @pytest.mark.asyncio
@@ -115,20 +108,6 @@ async def test_403_forbidden_standardized_shape(client, fake_redis, patched_db_c
     assert error["category"] == "authorization"
 
 
-@pytest.mark.asyncio
-async def test_x_request_id_header_present(client, fake_redis, patched_db_connection,
-                                            patched_db_error_logger, patched_audit_logger,
-                                            patched_audit_ids, patched_cache_manager,
-                                            patched_activity_logger):
-    """Error responses should include X-Request-ID header."""
-    response = await client.get(
-        "/users/profile",
-        headers={"User-Agent": "test"},
-    )
-
-    # The request validation middleware or error handler should set X-Request-ID
-    # Note: this depends on the middleware chain; verify it exists
-    assert response.status_code == 401
     # X-Request-ID may be set by the error handler or audit middleware
     # At minimum, the response should be a proper JSON error
 

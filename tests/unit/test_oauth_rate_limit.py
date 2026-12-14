@@ -242,8 +242,3 @@ def test_scope_dimension_separates_tenants_without_changing_unscoped_keys():
     assert _bucket_key("p:", "start", "ip", "fp", scope=None) == unscoped
     assert len({unscoped, _bucket_key("p:", "start", "ip", "fp", scope=scope_a), _bucket_key("p:", "start", "ip", "fp", scope=scope_b)}) == 3
     assert "project-a" not in scope_a, "the raw project hash never appears in a Redis key"
-
-
-def test_removed_google_rate_settings_have_no_effect():
-    assert load_oauth_rate_limit_policy(env={"GOOGLE_OAUTH_START_RATE_LIMIT": "7"}).start_limit == 20
-    assert load_oauth_rate_limit_policy(env={"OAUTH_START_RATE_LIMIT": "9"}).start_limit == 9

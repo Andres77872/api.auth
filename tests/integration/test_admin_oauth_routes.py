@@ -338,19 +338,6 @@ async def test_an_empty_string_clears_one_secret_but_never_the_last(client, oaut
 
 
 @pytest.mark.asyncio
-async def test_retired_redeem_bridge_is_absent_even_for_root(client, oauth_db):
-    with _as(oauth_db, root=True):
-        response = await client.put(
-            "/admin/oauth/projects/ph-1/bindings/google/legacy-redeem",
-            headers=AUTH,
-            json={"redeem_url": "https://companion.example/redeem", "redeem_token": "retired-secret"},
-        )
-    assert response.status_code == 404
-    assert "retired-secret" not in response.text
-    assert oauth_db.bindings == {}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "overrides",
     [

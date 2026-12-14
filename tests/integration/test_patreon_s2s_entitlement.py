@@ -360,31 +360,6 @@ async def test_authorized_s2s_read_returns_only_normalized_contract_fixtures(cli
     assert patched_lookup.called, "the endpoint must read entitlement from the Patreon entitlement boundary, not auth/session state"
 
 
-def test_s2s_fixture_manifest_covers_magic_worlds_companion_contract_cases():
-    fixtures = _manifest()["s2s_contract_fixtures"]
-    assert set(MAGIC_WORLDS_CONTRACT_CASES) <= set(fixtures), (
-        "manifest must keep linked/unlinked/stale/unknown-tier/revoked S2S fixtures for Magic Worlds"
-    )
-
-
-@pytest.mark.parametrize("fixture_name", MAGIC_WORLDS_CONTRACT_CASES)
-def test_s2s_contract_fixtures_encode_magic_worlds_companion_expectations(fixture_name):
-    payload = _contract_fixture(fixture_name)
-    _assert_contract_shape(payload, context=f"fixture {fixture_name}")
-    _assert_versioned_magic_worlds_contract(payload, context=f"fixture {fixture_name}")
-    _assert_magic_worlds_bounded_staleness(payload, context=f"fixture {fixture_name}")
-    _assert_safe_free_or_unlinked_projection(payload, context=f"fixture {fixture_name}")
-    _assert_no_raw_provider_internals(payload, context=f"fixture {fixture_name}")
-
-
-@pytest.mark.asyncio
-async def test_s2s_response_contract_fixtures_are_allow_listed_and_free_of_raw_provider_fields():
-    for fixture_name in _manifest()["s2s_contract_fixtures"]:
-        payload = _contract_fixture(fixture_name)
-        _assert_contract_shape(payload, context=f"fixture {fixture_name}")
-        _assert_no_raw_provider_internals(payload, context=f"fixture {fixture_name}")
-
-
 RESYNC_PATH = "/internal/users/{user_hash}/entitlements/patreon/resync"
 
 

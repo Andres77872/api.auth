@@ -346,93 +346,19 @@ async def test_link_request_requires_recent_local_reauthentication_before_creati
 
 
 @pytest.mark.asyncio
-async def test_email_match_confirmation_can_activate_link_but_never_issues_local_session(client):
-    harness = PatreonProofHarness("active_mapped")
-
-    payload = {
-        "patreon_email_hint": "patron-linked@example.test",
-        "explicit_user_intent": True,
-        "confirm_email_match": True,
-    }
-    with _patched_link_seams(harness):
-        response = await _post_link_request(client, payload)
-
-    _assert_patreon_route_exists(response, "POST", LINK_REQUEST_PATH)
-    assert response.status_code in {200, 202}
-    data = _json_or_empty(response)
-    assert data.get("link_status") in {"pending", "linked", None}
-    _assert_no_session_material(response)
-    _assert_no_raw_patreon_leaks(response, context="email-match confirmation")
-
-
-@pytest.mark.asyncio
-async def test_mismatched_email_requires_email_loop_proof_to_patreon_api_email_only(client):
-    harness = PatreonProofHarness("mismatched_email")
-
-    payload = {
-        "patreon_email_hint": "local-owner@example.test",
-        "explicit_user_intent": True,
-    }
-    with _patched_link_seams(harness):
-        response = await _post_link_request(client, payload)
-
-    _assert_patreon_route_exists(response, "POST", LINK_REQUEST_PATH)
-    assert response.status_code in {200, 202}
-    assert harness.activations == [], "mismatched email must not grant entitlement before email-loop proof succeeds"
-    if harness.proof_emails:
-        assert harness.proof_emails[-1]["recipient_email"] == "patron-different@example.test"
-    _assert_no_session_material(response)
-    _assert_no_raw_patreon_leaks(response, context="mismatched email proof request")
-
-
-@pytest.mark.asyncio
-async def test_hidden_or_null_patreon_email_blocks_v1_proof_without_user_supplied_fallback(client):
-    harness = PatreonProofHarness("hidden_email")
-
-    payload = {
-        "patreon_email_hint": "attacker-supplied@example.test",
-        "explicit_user_intent": True,
-    }
-    with _patched_link_seams(harness):
-        response = await _post_link_request(client, payload)
-
-    _assert_patreon_route_exists(response, "POST", LINK_REQUEST_PATH)
-    assert response.status_code in {200, 202, 409}
-    data = _json_or_empty(response)
-    assert data.get("link_status") in {"blocked", "pending", None}
-    assert not any(item.get("recipient_email") == "attacker-supplied@example.test" for item in harness.proof_emails)
-    assert harness.activations == []
-    _assert_no_session_material(response)
-
-
-@pytest.mark.asyncio
-async def test_valid_proof_consumes_once_and_confirm_response_contains_no_login_material(client):
-    harness = PatreonProofHarness("mismatched_email")
-
-    with _patched_link_seams(harness):
-        first = await _post_confirm(client, {"lookup_id": "plp-fixture-001", "secret": "valid-fixture-secret"})
-        second = await _post_confirm(client, {"lookup_id": "plp-fixture-001", "secret": "valid-fixture-secret"})
-
-    _assert_patreon_route_exists(first, "POST", LINK_CONFIRM_PATH)
-    _assert_patreon_route_exists(second, "POST", LINK_CONFIRM_PATH)
-    assert first.status_code in {200, 202}
-    assert second.status_code in {200, 202, 400, 401, 409}
-    assert len(harness.activations) <= 1, "proof replay must not repeat link activation or entitlement side effects"
-    _assert_no_session_material(first)
-    _assert_no_session_material(second)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload",
     [
         {"token": "malformed"},
         {"lookup_id": "unknown-proof", "secret": "wrong-secret"},
-        {"lookup_id": "expired-proof", "secret": "expired-secret"},
-        {"lookup_id": "replayed-proof", "secret": "already-consumed-secret"},
     ],
+    ids=["malformed-token", "unknown-lookup-and-secret"],
 )
-async def test_invalid_expired_or_replayed_proof_is_generic_and_non_mutating(client, payload):
+async def test_unusable_proof_is_generic_and_non_mutating(client, payload):
+    # One case per accepted payload shape. Expired and replayed proofs reach the
+    # same "not consumed" exit as an unknown one; that exit is asserted with the
+    # real proof in
+    # test_email_link_origin_security.py::test_patreon_confirmation_keeps_requester_binding.
     harness = PatreonProofHarness("mismatched_email")
     harness.db.activate_link.side_effect = AssertionError("invalid proof must not activate a Patreon link")
 
@@ -444,21 +370,6 @@ async def test_invalid_expired_or_replayed_proof_is_generic_and_non_mutating(cli
     assert harness.activations == []
     _assert_no_session_material(response)
     _assert_no_raw_patreon_leaks(response, context="invalid proof response")
-
-
-@pytest.mark.asyncio
-async def test_provider_identity_conflict_is_blocked_without_revealing_existing_user(client):
-    harness = PatreonProofHarness("active_mapped")
-
-    with _patched_link_seams(harness, conflict=True):
-        response = await _post_confirm(client, {"lookup_id": "plp-conflict", "secret": "valid-fixture-secret"})
-
-    _assert_patreon_route_exists(response, "POST", LINK_CONFIRM_PATH)
-    assert response.status_code in {202, 400, 401, 403, 409}
-    forbidden_disclosures = {"user a", "existing owner", "usr-conflict", "linked user", "patron-linked@example.test"}
-    body = response.text.lower()
-    assert not any(disclosure in body for disclosure in forbidden_disclosures)
-    _assert_no_session_material(response)
 
 
 @pytest.mark.asyncio

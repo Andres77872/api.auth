@@ -127,10 +127,3 @@ def test_reauth_adds_prompt_login_but_never_consent_or_offline_access():
     assert login["prompt"] == "login"
     assert "prompt" not in consent
     assert "access_type" not in login
-
-
-def test_oauth_settings_ignore_removed_provider_environment_names():
-    settings = load_oauth_settings(env={"GOOGLE_OAUTH_ENABLED": "true", "GOOGLE_OAUTH_PROVIDER_SUB_PEPPER": GOLDEN_PEPPER})
-    assert settings.enabled is False
-    assert settings.provider_sub_pepper == ""
-    assert load_oauth_settings(env={"OAUTH_ENABLED": "true"}).enabled is True

@@ -12,7 +12,7 @@ Proof layer: Layer 2 (integration, mocked DB)
 Trace: explore.md RISK 4, Gap 2
 """
 
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 
 import pytest
 
@@ -63,42 +63,6 @@ def _make_register_result(user_hash="usr-reg-001", username="reguser",
         r.access_token = ""
         r.refresh_token = None
     return r
-
-
-@pytest.mark.asyncio
-async def test_registration_calls_check_username_first(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """Registration must check username availability before anything else."""
-    group = _make_user_group()
-    project = _make_project()
-    result = _make_register_result()
-
-    call_order = []
-
-    def track_check(val):
-        call_order.append(("check_username_email_available", val))
-        return True
-
-    with patch("src.routes.auth.check_username_email_available", side_effect=track_check), \
-         patch("src.routes.auth.get_user_group_by_hash", return_value=group), \
-         patch("src.routes.auth.get_projects_for_user_group", return_value=[project]), \
-         patch("src.routes.auth.enhanced_register", return_value=result):
-        response = await client.post(
-            "/auth/register",
-            data={
-                "username": "reguser",
-                "password": "SecureP@ss123",
-                "user_group_hash": "grp-ug-001",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    # Username check must have been called
-    assert any(c[0] == "check_username_email_available" for c in call_order)
 
 
 @pytest.mark.asyncio
@@ -183,45 +147,6 @@ async def test_registration_passes_correct_group_hash(
 
     assert response.status_code == 200
     assert captured_hash == "grp-specific-hash-xyz"
-
-
-@pytest.mark.asyncio
-async def test_registration_passes_group_id_to_projects_lookup(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """enhanced_register receives the group_hash and internally resolves projects.
-
-    Note: get_projects_for_user_group is called inside enhanced_register,
-    not at the route level. This test verifies the route passes the correct
-    group_hash to enhanced_register.
-    """
-    group = _make_user_group(group_id="ug-id-42")
-    result = _make_register_result()
-
-    captured_hash = None
-
-    def capture_hash(*args):
-        nonlocal captured_hash
-        captured_hash = args[2]  # group_hash is the third argument
-        return result
-
-    with patch("src.routes.auth.check_username_email_available", return_value=True), \
-         patch("src.routes.auth.get_user_group_by_hash", return_value=group), \
-         patch("src.routes.auth.enhanced_register", side_effect=capture_hash):
-        response = await client.post(
-            "/auth/register",
-            data={
-                "username": "reguser",
-                "password": "SecureP@ss123",
-                "user_group_hash": "grp-ug-001",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    assert captured_hash == "grp-ug-001"
 
 
 @pytest.mark.asyncio

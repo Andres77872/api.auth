@@ -295,6 +295,38 @@ def test_interrupt_redacts_sensitive_arguments():
     assert pending["id"] == "action"
 
 
+def test_approval_interrupt_shows_every_argument_except_credential_fields():
+    settings = {
+        "email": "eve@idp.example",
+        "token_endpoint": "https://idp.example/token",
+        "user_hashes": [f"u-{number}" for number in range(150)],
+        "display_name": "x" * 5000 + " https://password:@idp.example/",
+    }
+    # Reusing a visible value as a credential must not mask it elsewhere, and a
+    # credential the framework's repr escapes must not survive in the description.
+    args = {"body": {**settings, "password": "idp.example", "client_secret": "back\\slash-private"}}
+    value = {
+        "action_requests": [{"name": "change", "args": args,
+                             "description": f"Tool execution requires approval\n\nTool: change\nArgs: {args}"}],
+        "review_configs": [{"action_name": "change", "allowed_decisions": ["approve", "reject"]}],
+    }
+    pending = runtime.normalize_interrupt(SimpleNamespace(id="action", value=value))
+    assert pending["type"] == "approval" and pending["review_configs"] == value["review_configs"]
+    assert pending["action_requests"] == pending["value"]["action_requests"] == [{
+        "name": "change",
+        "args": {"body": {**settings, "password": "[REDACTED]", "client_secret": "[REDACTED]"}},
+        "description": "Tool execution requires approval",
+    }]
+    assert "slash-private" not in str(pending)
+    nested = {}
+    for _ in range(14):
+        nested = {"items": nested}
+    with pytest.raises(ValueError):
+        runtime.normalize_interrupt(SimpleNamespace(id="deep", value={"action_requests": [{"name": "change", "args": nested}]}))
+    question = runtime.normalize_interrupt(SimpleNamespace(id="ask", value={"type": "ask_user", "question": "password=private"}))
+    assert question["type"] == "ask_user" and "private" not in question["question"]
+
+
 async def test_cancellation_closes_graph_and_allows_an_independent_recovery_run(environment, monkeypatch):
     import asyncio
     context, count, _, emit = environment

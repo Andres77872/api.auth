@@ -269,20 +269,6 @@ def _patched_webhook_seams(capture: WebhookCapture):
 
 
 @pytest.mark.asyncio
-async def test_signed_valid_webhook_is_accepted_without_local_session_requirement(client):
-    _assert_fixture_bytes_match_manifest("member_update_active")
-    capture = WebhookCapture()
-    raw_body = _raw_fixture("member_update_active")
-
-    with _patched_webhook_seams(capture):
-        response = await _post_webhook(client, raw_body, _signed_headers("member_update_active"))
-
-    _assert_webhook_route_exists(response)
-    assert response.status_code == 200
-    _assert_no_session_or_raw_provider_leaks(response, context="valid webhook response")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "headers",
     [

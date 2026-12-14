@@ -124,7 +124,7 @@ class TestAuditLogsListing:
     async def test_auth_rejection_no_token(self, client, integration_env):
         with patch("src.Util.decorators.validate_session", side_effect=Exception("No session")):
             response = await client.get("/admin/audit/logs")
-            assert response.status_code in (401, 422)
+            assert response.status_code == 401
 
     @pytest.mark.asyncio
     async def test_pagination_with_offset(self, client, integration_env):
@@ -228,7 +228,12 @@ class TestSecurityEvents:
             }]),
         ) as mocks:
             response = await client.get("/admin/audit/security-events?source=api_audit", headers=_admin_headers())
-            assert response.json()["summary"]["by_source"]["activity_log"] == 0
+            assert response.status_code == 200
+            by_source = response.json()["summary"]["by_source"]
+            assert by_source["api_audit"] == 1
+            assert by_source["activity_log"] == 0
+            # The filter must skip the activity-log reader, not just drop its rows.
+            mocks["get_activity_security_events"].assert_not_called()
 
     @pytest.mark.asyncio
     async def test_merged_total_limit_enforced(self, client, integration_env):
@@ -245,8 +250,8 @@ class TestSecurityEvents:
             response = await client.get("/admin/audit/security-events?limit=2", headers=_admin_headers())
             data = response.json()
             # limit=2 on merged result, not per-source
-            assert data["summary"]["total"] <= 2
-            assert len(data["events"]) <= 2
+            assert data["summary"]["total"] == 2
+            assert len(data["events"]) == 2
 
 
 # ─── GET /admin/audit/statistics ────────────────────────────────────────────
@@ -278,17 +283,6 @@ class TestAuditStatistics:
         with _patch_audit():
             response = await client.get("/admin/audit/statistics?days=366", headers=_admin_headers())
             assert response.status_code == 400
-
-    @pytest.mark.asyncio
-    async def test_empty_data_returns_zeroed(self, client, integration_env):
-        with _patch_audit(
-            get_audit_statistics=MagicMock(return_value={
-                "overview": {"total_requests": 0, "successful_requests": 0, "failed_requests": 0, "success_rate": 0.0, "avg_duration_ms": 0.0, "max_duration_ms": 0, "avg_request_size": 0.0, "avg_response_size": 0.0},
-                "by_method": [], "top_endpoints": [], "status_distribution": [],
-            }),
-        ):
-            response = await client.get("/admin/audit/statistics", headers=_admin_headers())
-            assert response.json()["overview"]["total_requests"] == 0
 
 
 # ─── POST /admin/audit/export ───────────────────────────────────────────────

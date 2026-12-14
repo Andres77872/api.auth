@@ -1,9 +1,8 @@
 """
-Slice 8 — User Management (Admin Operations)
-
-Tests: GET /users/list, GET /users/{hash}, PUT /users/{hash}/status,
-DELETE /users/{hash}, POST /users/{hash}/reset-password.
-Uses the REAL app with all middleware active.
+User management through the real app with all middleware active: admin
+GET /users/{hash}, root DELETE /users/{hash} and root
+POST /users/{hash}/reset-password. Listing, search and the status route are
+covered by test_user_management_regressions.py.
 
 NOTE: users.py uses HTTPBearerOrCookie (Seccurity.validate_session) for auth
 and @log_and_handle_errors (decorators.validate_session) for log context.
@@ -48,42 +47,6 @@ def _make_user(user_type="admin", user_id="1", user_hash="usr-admin-001",
 
 
 @pytest.mark.asyncio
-async def test_admin_list_users_returns_200(client, fake_redis, patched_db_connection,
-                                             patched_db_error_logger, patched_audit_logger,
-                                             patched_audit_ids, patched_cache_manager,
-                                             patched_activity_logger):
-    """Admin can GET /users/list with paginated results."""
-    token = "test-admin-list-token"
-    session = _make_session(access_token=token, user_type="admin", permissions=["admin"])
-    create_test_session(fake_redis, token, make_session_payload(
-        user_type="admin", access_token=token, permissions=["admin"]))
-
-    admin_user = _make_user(user_type="admin")
-
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", return_value=admin_user),
-        patch("src.routes.users.get_user_by_hash", return_value=admin_user),
-        patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="admin"),
-        patch("src.Util.db.get_admin_assigned_projects", return_value=["1"]),
-        patch("src.routes.users.directory_page", return_value=([], 0)),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[]),
-        patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
-        patch("src.routes.users.get_user_permissions", return_value=["admin"]),
-        patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
-    ):
-        response = await client.get(
-            "/users/list?page=1&per_page=10",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "users" in data or "data" in data
-
-
-@pytest.mark.asyncio
 async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db_connection,
                                                    patched_db_error_logger, patched_audit_logger,
                                                    patched_audit_ids, patched_cache_manager,
@@ -125,88 +88,11 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
 
 
 @pytest.mark.asyncio
-async def test_root_update_user_status_returns_200(client, fake_redis, patched_db_connection,
-                                                     patched_db_error_logger, patched_audit_logger,
-                                                     patched_audit_ids, patched_cache_manager,
-                                                     patched_activity_logger):
-    """Admin can PUT /users/{hash}/status to activate/deactivate."""
-    token = "test-admin-status-token"
-    session = _make_session(access_token=token, user_type="root")
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    admin_user = _make_user(user_type="root")
-    target_user = _make_user(user_id="2", user_hash="usr-target-001")
-    shared_project = MagicMock()
-    shared_project.id = "1"
-    shared_project.project_hash = "prj-test-001"
-    shared_project.project_name = "Shared Project"
-    shared_project.project_description = "A shared project"
-
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="root"),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
-        patch("src.routes.users.set_user_active_status", return_value=True),
-        patch("src.Util.db.invalidate_user_sessions", return_value=True),
-        patch("src.Util.cache_manager.cache_manager.invalidate_user_cache", return_value=True),
-    ):
-        response = await client.put(
-            "/users/usr-target-001/status",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-            params={"is_active": "false"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-
-
-@pytest.mark.asyncio
-async def test_root_deactivate_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
-                                                              patched_db_error_logger, patched_audit_logger,
-                                                              patched_audit_ids, patched_cache_manager,
-                                                              patched_activity_logger):
-    """Deactivation must call lifecycle user-wide auth revocation, not just legacy sessions."""
-    token = "test-admin-status-revoke-token"
-    session = _make_session(access_token=token, user_type="root")
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    admin_user = _make_user(user_type="root")
-    target_user = _make_user(user_id="2", user_hash="usr-target-001")
-    shared_project = MagicMock()
-    shared_project.id = "1"
-    shared_project.project_hash = "prj-test-001"
-    shared_project.project_name = "Shared Project"
-
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="root"),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
-        patch("src.routes.users.set_user_active_status", return_value=True),
-        patch("src.routes.users.revoke_user_auth_state", create=True) as revoke_auth_state,
-    ):
-        response = await client.put(
-            "/users/usr-target-001/status",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-            params={"is_active": "false"},
-        )
-
-    assert response.status_code == 200
-    revoke_auth_state.assert_called_once_with("2", reason="user_deactivated")
-
-
-@pytest.mark.asyncio
 async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_connection,
                                                   patched_db_error_logger, patched_audit_logger,
                                                   patched_audit_ids, patched_cache_manager,
                                                   patched_activity_logger):
-    """POST /users/{hash}/reset-password returns 200 WITHOUT temporary_password."""
+    """Root POST /users/{hash}/reset-password queues a reset link and returns no secret."""
     token = "test-admin-reset-token"
     session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
@@ -222,11 +108,6 @@ async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_c
         patch("src.routes.users.is_root_user", return_value=False),
         patch("src.Util.db.get_admin_assigned_projects", return_value=["proj-1"]),
         patch("src.Util.db.get_user_accessible_projects", return_value=[MagicMock(id="proj-1")]),
-        patch("src.routes.users.update_user", return_value={
-             "success": True,
-             "expires_at": "2026-04-16T00:00:00Z",
-             "must_change_on_login": True,
-         }),
     ):
         response = await client.post(
             "/users/usr-target-001/reset-password",
@@ -235,52 +116,18 @@ async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_c
 
     assert response.status_code == 200
     data = response.json()
-    # KEY SECURITY ASSERTION: no plaintext password in response
-    reset_data = data.get("reset_data", data)
-    assert "temporary_password" not in reset_data, "SECURITY: temporary_password must not be in response"
+    # The reset is delivered as an emailed link: the response never carries a
+    # password, token or link, only the delivery outcome.
+    assert set(data["reset_data"]) == {"expires_at", "delivery_status", "has_delivery_target"}
+    assert data["reset_data"]["delivery_status"] == "accepted"
+    body = response.text.lower()
+    assert "temporary_password" not in body
+    assert "token" not in body
+    assert "http" not in body
 
 
 @pytest.mark.asyncio
-async def test_root_delete_user_returns_200(client, fake_redis, patched_db_connection,
-                                              patched_db_error_logger, patched_audit_logger,
-                                              patched_audit_ids, patched_cache_manager,
-                                              patched_activity_logger):
-    """Admin can DELETE /users/{hash} (soft delete)."""
-    token = "test-admin-delete-token"
-    session = _make_session(access_token=token, user_type="root")
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    admin_user = _make_user(user_type="root")
-    target_user = _make_user(user_id="2", user_hash="usr-target-001")
-    shared_project = MagicMock()
-    shared_project.id = "1"
-    shared_project.project_hash = "prj-test-001"
-    shared_project.project_name = "Shared Project"
-    shared_project.project_description = "A shared project"
-
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
-        patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="root"),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
-        patch("src.Util.db.delete_user", return_value={"success": True}),
-        patch("src.Util.db.invalidate_user_sessions", return_value=True),
-        patch("src.Util.cache_manager.cache_manager.invalidate_user_cache", return_value=True),
-    ):
-        response = await client.delete(
-            "/users/usr-target-001",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-
-
-@pytest.mark.asyncio
-async def test_root_delete_user_revokes_refresh_families(client, fake_redis, patched_db_connection,
+async def test_root_delete_user_succeeds_and_revokes_auth_state(client, fake_redis, patched_db_connection,
                                                           patched_db_error_logger, patched_audit_logger,
                                                           patched_audit_ids, patched_cache_manager,
                                                           patched_activity_logger):
@@ -312,4 +159,5 @@ async def test_root_delete_user_revokes_refresh_families(client, fake_redis, pat
         )
 
     assert response.status_code == 200
+    assert response.json()["success"] is True
     revoke_auth_state.assert_called_once_with("2", reason="user_deleted")

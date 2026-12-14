@@ -227,17 +227,6 @@ class TestAppException:
         assert d["error"]["category"] == "internal"
         assert d["error"]["message"] == "Test error"
 
-    def test_to_dict_with_details(self):
-        exc = AppException(
-            message="Test error",
-            error_code=ErrorCode.INTERNAL_ERROR,
-            category=ErrorCategory.INTERNAL,
-            details={"key": "value"},
-        )
-        d = exc.to_dict()
-        # In debug mode, details should be present.
-        assert "details" in d["error"]
-
     def test_to_dict_sanitizes_details_uuids(self):
         exc = AppException(
             message="Test",

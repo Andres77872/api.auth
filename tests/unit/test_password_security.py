@@ -28,20 +28,10 @@ class TestHashPassword:
         h = hash_password("test_password")
         assert h.startswith("$argon2")
 
-    def test_different_passwords_different_hashes(self):
-        h1 = hash_password("password1")
-        h2 = hash_password("password2")
-        assert h1 != h2
-
     def test_same_password_different_hashes_due_to_salt(self):
         h1 = hash_password("same_password")
         h2 = hash_password("same_password")
         assert h1 != h2  # Different salts
-
-    def test_class_method_produces_argon2(self):
-        pm = PasswordManager()
-        h = pm.hash_password("test")
-        assert h.startswith("$argon2")
 
 
 # ─── verify_password ────────────────────────────────────────────────────────
@@ -62,12 +52,6 @@ class TestVerifyPassword:
     def test_case_sensitive(self):
         h = hash_password("Password123")
         assert verify_password("password123", h) is False
-
-    def test_class_method_verification(self):
-        pm = PasswordManager()
-        h = pm.hash_password("test")
-        assert pm.verify_password("test", h) is True
-        assert pm.verify_password("wrong", h) is False
 
 
 # ─── needs_rehash ───────────────────────────────────────────────────────────

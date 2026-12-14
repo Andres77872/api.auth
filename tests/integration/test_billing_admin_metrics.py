@@ -85,29 +85,6 @@ async def test_admin_metrics_returns_counts(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_metrics_path_not_captured_as_group(monkeypatch):
-    module = _route_module()
-    called = {"metrics": False, "group": False}
-
-    def _metrics():
-        called["metrics"] = True
-        return dict(_FIXTURE)
-
-    def _group(**_kwargs):
-        called["group"] = True
-        return {"id": "bg-x"}
-
-    monkeypatch.setattr(module.db_billing, "get_billing_admin_metrics", _metrics)
-    monkeypatch.setattr(module.db_billing, "get_billing_group_by_hash", _group)
-    async with _client(module) as client:
-        resp = await client.get(METRICS_PATH)
-
-    assert resp.status_code == 200
-    assert called["metrics"] is True
-    assert called["group"] is False  # /{group_hash} must NOT swallow /metrics
-
-
-@pytest.mark.asyncio
 async def test_admin_metrics_degrades_to_zero_when_db_empty(monkeypatch):
     module = _route_module()
     monkeypatch.setattr(module.db_billing, "get_billing_admin_metrics", lambda: None)

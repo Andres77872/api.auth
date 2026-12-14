@@ -16,17 +16,6 @@ GENERIC_ACCEPTED_BODY = {
 }
 
 
-def test_account_creation_uses_dedicated_email_enrollment():
-    from src.Util.Models import CreateAdminUserRequest, CreateRootUserRequest, RegisterRequest
-
-    register = RegisterRequest(username="person", password="SecureP@ss123", user_group_hash="grp-1")
-    admin = CreateAdminUserRequest(username="admin", password="SecureP@ss123")
-    root = CreateRootUserRequest(username="root", password="SecureP@ss123")
-
-    for model in (RegisterRequest, CreateAdminUserRequest, CreateRootUserRequest):
-        assert "email" not in model.model_fields
-
-
 @pytest.mark.asyncio
 async def test_authenticated_email_add_returns_generic_202(client, integration_env):
     response = await client.post(

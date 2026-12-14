@@ -92,24 +92,6 @@ def test_pool_returns_usable_connection_object():
         mock_cursor.execute.assert_called_once_with("SELECT 1")
 
 
-def test_pool_env_vars_control_config():
-    """
-    Verify DB_POOL_MAXUSAGE and DB_POOL_PING env vars are read correctly.
-    Defaults should be 1000 and 1 respectively.
-    """
-    import src.Util.db_config as db_config
-
-    # Check defaults are set from module constants (not env-sensitive in test)
-    assert hasattr(db_config, 'DB_POOL_MAXUSAGE'), "DB_POOL_MAXUSAGE constant must exist"
-    assert hasattr(db_config, 'DB_POOL_PING'), "DB_POOL_PING constant must exist"
-
-    # Values are read at import time; we just verify they're ints with sensible defaults
-    assert isinstance(db_config.DB_POOL_MAXUSAGE, int)
-    assert isinstance(db_config.DB_POOL_PING, int)
-    assert db_config.DB_POOL_MAXUSAGE >= 0
-    assert db_config.DB_POOL_PING in (0, 1)
-
-
 def test_pool_lazy_init_on_first_call():
     """The pool is built on the first get_connection(), not at import."""
     import src.Util.db_config as db_config

@@ -1,8 +1,7 @@
 """
-Slice 7 — User Profile & Access Summary
-
-Tests: GET /users/profile, GET /users/access-summary, PUT /users/profile.
-Uses the REAL app with all middleware active.
+User profile and access summary: GET /users/profile and GET /users/access-summary
+return the caller's own identity, groups and projects. Uses the real app with all
+middleware active. PUT /users/profile is covered by test_password_profile_compatibility.py.
 
 NOTE: users.py uses HTTPBearerOrCookie (Seccurity.validate_session) for auth
 and @log_and_handle_errors (decorators.validate_session) for log context.
@@ -98,22 +97,13 @@ async def test_get_user_profile_returns_200(client, fake_redis, patched_db_conne
 
     assert response.status_code == 200
     data = response.json()
-    # Profile response shape: {user: {...}, groups: [...], accessible_projects: [...]}
-    # or may be wrapped differently
-    assert "user" in data or "profile" in data or "username" in str(data)
-
-
-@pytest.mark.asyncio
-async def test_get_user_profile_unauthenticated_returns_401(client, fake_redis, patched_db_connection,
-                                                             patched_db_error_logger, patched_audit_logger,
-                                                             patched_audit_ids, patched_cache_manager,
-                                                             patched_activity_logger):
-    """GET /users/profile without auth returns 401."""
-    response = await client.get(
-        "/users/profile",
-        headers={"User-Agent": "test"},
-    )
-    assert response.status_code == 401
+    assert data["success"] is True
+    assert data["user_hash"] == "usr-test-001"
+    assert data["username"] == "testuser"
+    assert data["user_type"] == "consumer"
+    assert [g["group_hash"] for g in data["groups"]] == ["grp-001"]
+    assert [p["project_hash"] for p in data["projects"]] == ["prj-001"]
+    assert "password" not in response.text.lower()
 
 
 @pytest.mark.asyncio
@@ -171,38 +161,10 @@ async def test_get_access_summary_returns_200(client, fake_redis, patched_db_con
 
     assert response.status_code == 200
     data = response.json()
-    assert "access_summary" in data or "user" in data
-
-
-@pytest.mark.asyncio
-async def test_update_user_profile_returns_200(client, fake_redis, patched_db_connection,
-                                                patched_db_error_logger, patched_audit_logger,
-                                                patched_audit_ids, patched_cache_manager,
-                                                patched_activity_logger):
-    """PUT /users/profile returns 200 with updated profile."""
-    token = "test-update-token"
-    session = _make_session(access_token=token)
-    create_test_session(fake_redis, token, make_session_payload(access_token=token))
-
-    user = _make_user()
-
-    updated_user = MagicMock()
-    updated_user.user_hash = "usr-test-001"
-    updated_user.username = "newname"
-    updated_user.email = "newemail@example.com"
-    updated_user.user_type = "consumer"
-    updated_user.id = "1"
-
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", return_value=user),
-        patch("src.routes.users.get_user_by_hash", return_value=user),
-        patch("src.routes.users.update_user", return_value=updated_user),
-    ):
-        response = await client.put(
-            "/users/profile",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-            data={"username": "newname"},
-        )
-
-    assert response.status_code == 200
+    summary = data["access_summary"]
+    assert summary["user"]["user_hash"] == "usr-test-001"
+    assert [g["group_hash"] for g in summary["user_groups"]] == ["grp-001"]
+    assert summary["user_groups"][0]["projects_count"] == 1
+    assert [p["project_hash"] for p in summary["accessible_projects"]] == ["prj-001"]
+    assert summary["current_session"]["project_hash"] == "prj-test-001"
+    assert summary["summary"] == {"total_groups": 1, "total_projects": 1, "is_admin": False}

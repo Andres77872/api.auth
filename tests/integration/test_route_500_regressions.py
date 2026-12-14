@@ -330,11 +330,6 @@ async def test_direct_assignment_of_unknown_permission_group_is_404(db):
     assert _error(response)["code"] == "NF_4011"
 
 
-def test_new_error_codes_have_stable_wire_values():
-    assert ErrorCode.PERMISSION_GROUP_NOT_FOUND.value == "NF_4011"
-    assert ErrorCode.OPERATION_NOT_ALLOWED.value == "AUTHZ_2009"
-
-
 # ─── 4. The all-sources permission check calls a procedure that exists ───────
 
 def test_extended_permission_check_calls_the_schema_procedure(db):

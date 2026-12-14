@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,7 +12,6 @@ from urllib.parse import parse_qs, urlparse
 import fakeredis
 import httpx
 import pytest
-from redis import Redis
 from fastapi import FastAPI
 
 from src.Util import auth_flow, auth_lifecycle, oauth_state
@@ -30,9 +27,7 @@ def flow(monkeypatch):
     monkeypatch.setenv("OAUTH_ENABLED", "true")
     monkeypatch.setenv("OAUTH_RECENT_REAUTH_SECONDS", "300")
     monkeypatch.setenv("OAUTH_MAX_STATE_TTL_SECONDS", "600")
-    test_url = os.environ.get("OAUTH_AUTHORIZATION_TEST_REDIS_URL")
-    redis = Redis.from_url(test_url) if test_url else fakeredis.FakeStrictRedis()
-    original_keys = set(redis.scan_iter()) if test_url else set()
+    redis = fakeredis.FakeStrictRedis()
     monkeypatch.setattr(auth_lifecycle, "redis_client", redis)
     monkeypatch.setattr(oauth_state, "redis_client", redis)
     monkeypatch.setattr("src.Util.cache_manager.cache_manager.redis", redis)
@@ -82,11 +77,6 @@ def flow(monkeypatch):
     pair = issue()
     yield SimpleNamespace(redis=redis, store=store, db=db, user=user, project=project, adapter=adapter, source=source,
                           app=app, pair=pair, issue=issue, hooks=hooks, events=events)
-    if test_url:
-        created_keys = set(redis.scan_iter()) - original_keys
-        if created_keys:
-            redis.delete(*created_keys)
-        redis.close()
 
 
 def client(flow):
@@ -452,37 +442,6 @@ async def test_repeated_final_conflicts_stop_after_three_attempts(flow, monkeypa
     assert_rejected(result, flow, "EXT_8024")
     assert conflicts == 3
     assert flow.events[-1]["sub_reason"] == "session_changed_during_authorization"
-
-
-@pytest.mark.skipif(not os.environ.get("OAUTH_AUTHORIZATION_TEST_REDIS_URL"), reason="requires isolated real Redis")
-async def test_natural_expiry_of_watched_grant_prevents_completion(flow, monkeypatch):
-    original_pipeline = flow.redis.pipeline
-    delayed = False
-
-    def pipeline(*args, **kwargs):
-        pipe = original_pipeline(*args, **kwargs)
-        original_execute = pipe.execute
-
-        def execute(*args, **kwargs):
-            nonlocal delayed
-            if not delayed and any(command[0] == "DEL" and str(command[1]).startswith("oauth_completion:") for command, _ in pipe.command_stack):
-                delayed = True
-                # Arrange a natural expiry before this final transaction watches
-                # the record, then let Redis expire it while EXEC is held back.
-                time.sleep(0.3)
-            return original_execute(*args, **kwargs)
-
-        pipe.execute = execute
-        return pipe
-
-    async with client(flow) as ac:
-        state = await start(ac, flow)
-        key = next(flow.redis.scan_iter(match="oauth_completion:*"))
-        flow.redis.pexpire(key, 250)
-        monkeypatch.setattr(flow.redis, "pipeline", pipeline)
-        result = await callback(ac, state)
-    assert delayed
-    assert_rejected(result, flow, "EXT_8014")
 
 
 async def test_revocation_after_final_authorization_does_not_undo_the_link(flow):

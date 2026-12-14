@@ -27,9 +27,15 @@ MAX_RESPONSE_BYTES = 512_000
 MAX_OUTPUT_CHARS = 32_000
 MAX_ITEMS = 100
 _SECRET_KEYS = re.compile(
-    r"(?:^|_)(?:passwords?|passwd|secrets?|tokens?|authorization|cookies?|private_key|api_keys?|credentials?)(?:$|_)", re.I
+    r"(?:^|_)(?:passwords?|passwd|secrets?|tokens?|authorization|cookies?|private_key|signing_key|api_keys?|credentials?)(?:$|_)", re.I
 )
 _SAFE_SECRET_SUFFIXES = ("_status", "_configured", "_present", "_fingerprint", "_count", "_type", "_set_at", "_key_id", "_expires_at")
+# A human reviewer must see every setting an operation changes. In a review only a
+# name ending in the credential itself is hidden: client_secret and secret_key, but
+# never token_endpoint, cookie_domain or force_password_reset.
+_CREDENTIAL_KEYS = re.compile(
+    r"(?:^|_)(?:passwords?|passwd|secrets?|tokens?|authorization|cookies?|credentials?|(?:private|signing|secret|api)_keys?)$"
+)
 _CREDENTIAL_TEXT = re.compile(
     r"\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk_[A-Za-z0-9_.-]{12,}|sk-(?:ant-)?[A-Za-z0-9_-]{12,})",
     re.I,
@@ -39,8 +45,10 @@ _SECRET_ASSIGNMENT = re.compile(
 )
 
 
-def _secret_key(key: str) -> bool:
+def _secret_key(key: str, *, review: bool = False) -> bool:
     normalized = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).lower().replace("-", "_")
+    if review:
+        return bool(_CREDENTIAL_KEYS.search(normalized))
     return bool(_SECRET_KEYS.search(normalized)) and not normalized.endswith(_SAFE_SECRET_SUFFIXES)
 
 
@@ -63,7 +71,12 @@ def redact(
     value: Any, secrets: tuple[str, ...] | list[str] = (), *,
     max_items: int = MAX_ITEMS, require_complete: bool = False,
 ) -> Any:
-    """Recursively redact credentials before results enter model context or logs."""
+    """Recursively redact credentials before results enter model context or logs.
+
+    ``require_complete`` builds the preview a person approves. It raises instead of
+    truncating, hides whole credential fields only, and never masks part of a text:
+    a partial mask would let a caller conceal what the reviewer is authorizing.
+    """
     def clean(item: Any, depth: int = 0, sensitive_context: bool = False) -> Any:
         if depth > 12:
             if require_complete:
@@ -77,7 +90,7 @@ def redact(
                 # Preserve booleans/numbers such as credentials-present and token
                 # usage. Actual credential strings are never sent to the model.
                 public_status = str(key).lower().endswith(_SAFE_SECRET_SUFFIXES) or str(key).lower() in {"status", "configured", "present", "fingerprint", "type", "provider", "key_id", "set_at"}
-                secret = _secret_key(str(key)) or (sensitive_context and not public_status)
+                secret = _secret_key(str(key), review=require_complete) or (sensitive_context and not public_status)
                 if secret and child is not None and not isinstance(child, (bool, int, float, dict, list)):
                     result[str(key)] = "[REDACTED]"
                 else:
@@ -104,10 +117,10 @@ def redact(
                     pass
                 else:
                     return clean(parsed, depth + 1)
-            item = _CREDENTIAL_TEXT.sub("[REDACTED]", item)
-            item = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", item)
             if require_complete:
                 return item
+            item = _CREDENTIAL_TEXT.sub("[REDACTED]", item)
+            item = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", item)
             return item[:4000] + ("… [truncated]" if len(item) > 4000 else "")
         return item if item is None or isinstance(item, (bool, int, float)) else str(item)[:4000]
 

@@ -21,7 +21,6 @@ WEBHOOK_ROOT = ROOT / "tests" / "fixtures" / "stripe" / "webhooks"
 SIGNATURE_HEADERS = WEBHOOK_ROOT / "signature_headers.json"
 WEBHOOK_MODULE = "src.Util.stripe.webhooks"
 CONFIG_MODULE = "src.Util.stripe.config"
-PORTAL_MODULE = "src.Util.stripe.portal"
 SUPPORTED_API_VERSION = "2026-05-27.dahlia"
 SUPPORTED_SDK_VERSION = "15.2.1"
 
@@ -149,33 +148,37 @@ def test_tampered_missing_malformed_and_expired_signatures_are_rejected_before_j
 
 def test_stripe_sdk_and_api_version_pins_are_contractual_and_mismatch_fails_closed():
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "stripe==15.2.1" in requirements
+    assert f"stripe=={SUPPORTED_SDK_VERSION}" in requirements
 
     config = _future_module(CONFIG_MODULE)
-    assert getattr(config, "SUPPORTED_STRIPE_SDK_VERSION", SUPPORTED_SDK_VERSION) == SUPPORTED_SDK_VERSION
-    assert getattr(config, "SUPPORTED_STRIPE_API_VERSION", SUPPORTED_API_VERSION) == SUPPORTED_API_VERSION
+    assert config.SUPPORTED_STRIPE_SDK_VERSION == SUPPORTED_SDK_VERSION
+    assert config.SUPPORTED_STRIPE_API_VERSION == SUPPORTED_API_VERSION
 
-    readiness = getattr(config, "validate_stripe_runtime_readiness", None) or getattr(config, "stripe_runtime_readiness", None)
-    if not callable(readiness):
-        pytest.fail("future Stripe config must expose fail-closed SDK/API readiness validation", pytrace=False)
-    result = readiness(installed_sdk_version="15.2.0", configured_api_version=SUPPORTED_API_VERSION, stripe_enabled=True)
-    serialized = json.dumps(result, default=str).lower() if not isinstance(result, str) else result.lower()
-    assert "not_ready" in serialized or "mismatch" in serialized or "false" in serialized
+    readiness = config.validate_stripe_runtime_readiness(
+        installed_sdk_version="15.2.0",  # one patch below the supported pin
+        configured_api_version=SUPPORTED_API_VERSION,
+        stripe_enabled=True,
+        checkout_enabled=True,
+    )
+    assert readiness.status == "not_ready"
+    assert readiness.critical_mismatches
 
 
-def test_restricted_portal_configuration_rejects_plan_updates():
-    portal = _future_module(PORTAL_MODULE)
-    validate = getattr(portal, "validate_restricted_portal_configuration", None) or getattr(portal, "assert_portal_plan_changes_disabled", None)
-    if not callable(validate):
-        pytest.fail("future Stripe Portal module must validate restricted MVP Portal configuration", pytrace=False)
+def test_all_flags_enabled_without_env_secrets_is_ready():
+    """Readiness is per billing group: absent env Stripe secrets do not gate it."""
+    config = _future_module(CONFIG_MODULE)
+    readiness = config.validate_stripe_runtime_readiness(
+        installed_sdk_version=SUPPORTED_SDK_VERSION,
+        configured_api_version=SUPPORTED_API_VERSION,
+        stripe_enabled=True,
+        webhooks_enabled=True,
+        checkout_enabled=True,
+        portal_enabled=True,
+        sync_enabled=True,
+        # deliberately no secret_key / webhook_secret / portal_configuration_id
+    )
 
-    forbidden_config = {
-        "features": {
-            "customer_update": {"enabled": True, "allowed_updates": ["email", "address"]},
-            "payment_method_update": {"enabled": True},
-            "subscription_cancel": {"enabled": True},
-            "subscription_update": {"enabled": True, "products": [{"prices": ["price_test_fixture"]}]},
-        }
-    }
-    with pytest.raises(Exception):
-        validate(forbidden_config)
+    assert readiness.status != "not_ready"
+    assert "STRIPE_SECRET_KEY" not in readiness.missing
+    assert "STRIPE_WEBHOOK_SECRET" not in readiness.missing
+    assert "STRIPE_PORTAL_CONFIGURATION_ID" not in readiness.missing

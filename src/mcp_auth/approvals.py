@@ -1,4 +1,8 @@
-"""Short-lived human approvals for the built-in MCP. Never persist raw tool arguments."""
+"""Short-lived human approvals for the built-in MCP. Never persist a credential argument.
+
+The stored preview is what the reviewer approves. It hides credential fields and
+shows every other argument exactly as it will be executed.
+"""
 
 import hashlib
 import hmac

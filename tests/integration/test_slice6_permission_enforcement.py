@@ -1,9 +1,10 @@
 """
-Slice 6 — Permission Enforcement (Auth Boundary Tests)
+Permission enforcement at the HTTP boundary, through the real app and middleware.
 
-Tests: Unauthenticated → 401 on protected endpoints. Consumer → 403 on admin endpoints.
-Admin → 403 on root-only endpoints. Root → 200 everywhere.
-Uses the REAL app with all middleware active.
+Unauthenticated callers get 401 on protected routes, an admin gets 403 on
+root-only routes, and root is allowed. The consumer 403 cases and the 401 on
+/users/profile live in test_slice10_error_handler.py, which also asserts the
+error envelope.
 """
 
 from unittest.mock import patch, MagicMock
@@ -45,91 +46,16 @@ def _make_user(user_type="consumer", user_id="1", user_hash="usr-test-001",
 
 # ─── Unauthenticated → 401 ───────────────────────────────────────────────────
 
+
 @pytest.mark.asyncio
-async def test_unauthenticated_profile_returns_401(client, fake_redis, patched_db_connection,
+@pytest.mark.parametrize("path", ["/projects", "/users/list"])
+async def test_unauthenticated_request_returns_401(path, client, fake_redis, patched_db_connection,
                                                     patched_db_error_logger, patched_audit_logger,
                                                     patched_audit_ids, patched_cache_manager,
                                                     patched_activity_logger):
-    """GET /users/profile without auth returns 401."""
-    response = await client.get("/users/profile", headers={"User-Agent": "test"})
+    """A protected route without credentials returns 401."""
+    response = await client.get(path, headers={"User-Agent": "test"})
     assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_unauthenticated_projects_returns_401(client, fake_redis, patched_db_connection,
-                                                     patched_db_error_logger, patched_audit_logger,
-                                                     patched_audit_ids, patched_cache_manager,
-                                                     patched_activity_logger):
-    """GET /projects without auth returns 401."""
-    response = await client.get("/projects", headers={"User-Agent": "test"})
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_unauthenticated_users_list_returns_401(client, fake_redis, patched_db_connection,
-                                                       patched_db_error_logger, patched_audit_logger,
-                                                       patched_audit_ids, patched_cache_manager,
-                                                       patched_activity_logger):
-    """GET /users/list without auth returns 401."""
-    response = await client.get("/users/list", headers={"User-Agent": "test"})
-    assert response.status_code == 401
-
-
-# ─── Consumer → 403 on admin endpoints ───────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_consumer_cannot_list_users(client, fake_redis, patched_db_connection,
-                                           patched_db_error_logger, patched_audit_logger,
-                                           patched_audit_ids, patched_cache_manager,
-                                           patched_activity_logger):
-    """Consumer user gets 403 on GET /users/list."""
-    token = "test-consumer-token"
-    session = _make_session(user_type="consumer", access_token=token)
-    create_test_session(fake_redis, token, make_session_payload(
-        user_type="consumer", access_token=token))
-
-    # users.py uses HTTPBearerOrCookie → Seccurity.validate_session
-    # and @log_and_handle_errors → decorators.validate_session
-    with (
-        patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.Util.decorators.get_user_by_hash", return_value=_make_user(user_type="consumer")),
-        patch("src.routes.users.get_user_by_hash", return_value=_make_user(user_type="consumer")),
-        patch("src.routes.users.is_root_user", return_value=False),
-        patch("src.Util.db.get_user_type", return_value="consumer"),
-    ):
-        response = await client.get(
-            "/users/list",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-        )
-
-    assert response.status_code == 403
-
-
-@pytest.mark.asyncio
-async def test_consumer_cannot_create_project(client, fake_redis, patched_db_connection,
-                                               patched_db_error_logger, patched_audit_logger,
-                                               patched_audit_ids, patched_cache_manager,
-                                               patched_activity_logger):
-    """Consumer user gets 403 on POST /projects."""
-    token = "test-consumer-token2"
-    session = _make_session(user_type="consumer", access_token=token)
-    create_test_session(fake_redis, token, make_session_payload(
-        user_type="consumer", access_token=token))
-
-    # projects.py directly imports validate_session from src.Util.db
-    # Admin check is done via session_data.permissions, not is_admin_user
-    with (
-        patch("src.Util.db.validate_session", return_value=session),
-        patch("src.routes.projects.validate_session", return_value=session),
-        patch("src.routes.projects.get_user_by_hash", return_value=_make_user(user_type="consumer")),
-    ):
-        response = await client.post(
-            "/projects",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
-            data={"project_name": "Test", "project_description": "Test"},
-        )
-
-    assert response.status_code == 403
 
 
 # ─── Admin → 403 on root-only endpoints ──────────────────────────────────────
@@ -230,18 +156,3 @@ async def test_root_can_change_user_type(client, fake_redis, patched_db_connecti
         )
 
     assert response.status_code == 200
-
-
-# ─── verify_session dependency rejects missing tokens ────────────────────────
-
-@pytest.mark.asyncio
-async def test_missing_bearer_on_protected_endpoint(client, fake_redis, patched_db_connection,
-                                                     patched_db_error_logger, patched_audit_logger,
-                                                     patched_audit_ids, patched_cache_manager,
-                                                     patched_activity_logger):
-    """No Authorization header on protected endpoint → 401."""
-    response = await client.get(
-        "/users/profile",
-        headers={"User-Agent": "test"},
-    )
-    assert response.status_code == 401

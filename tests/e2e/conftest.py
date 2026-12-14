@@ -14,9 +14,7 @@ than a skipped green build.
 
 import json
 import os
-import uuid
 from functools import lru_cache
-from typing import Any, Dict, Optional
 from unittest.mock import patch, MagicMock
 
 import fakeredis
@@ -125,16 +123,6 @@ _REAL_REDIS_CONFIG = {
 def _get_live_redis():
     """Get a live Redis client for tests."""
     return redis.StrictRedis(**_REAL_REDIS_CONFIG)
-
-
-def _check_redis_available():
-    """Check if live Redis is available."""
-    try:
-        r = _get_live_redis()
-        r.ping()
-        return True
-    except Exception:
-        return False
 
 
 @pytest.fixture
@@ -314,37 +302,6 @@ def e2e_env(fake_redis, patched_cache_manager, patched_activity_logger,
 
 
 # ─── Factories ───────────────────────────────────────────────────────────────
-
-def make_e2e_session(user_type="consumer", user_id="1", user_hash="usr-e2e-001",
-                     project_hash="prj-e2e-001", project_id="1", permissions=None,
-                     access_token=None):
-    if access_token is None:
-        access_token = f"e2e-token-{uuid.uuid4().hex[:16]}"
-    s = MagicMock()
-    s.user_id = user_id
-    s.user_hash = user_hash
-    s.user_type = user_type
-    s.project_hash = project_hash
-    s.project_name = "E2E Test Project"
-    s.project_id = project_id
-    s.permissions = permissions or []
-    s.groups = []
-    s.access_token = access_token
-    s.session_length = 259200
-    s.username = "e2euser"
-    return s
-
-
-def make_e2e_user(user_type="consumer", user_id="1", user_hash="usr-e2e-001",
-                  username="e2euser", email="e2e@test.com"):
-    u = MagicMock()
-    u.id = user_id
-    u.user_hash = user_hash
-    u.username = username
-    u.email = email
-    u.user_type = user_type
-    u.is_active = True
-    return u
 
 
 def create_e2e_session(fake_redis, token: str, user_type="consumer",

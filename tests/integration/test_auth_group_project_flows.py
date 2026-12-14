@@ -217,35 +217,6 @@ class TestLoginProjectScopedMultiGroup:
         assert "granting_user_group" not in str(data)
         assert "access_path" not in str(data)
 
-    @pytest.mark.asyncio
-    async def test_login_without_project_hash_rejected_for_non_root(
-        self, client, fake_redis, patched_cache_manager, patched_activity_logger,
-        patched_audit_logger, patched_audit_ids, patched_db_connection,
-        patched_db_error_logger,
-    ):
-        """Non-root user login without project_hash → 400/422.
-        Auto-selection is no longer supported; project_hash is mandatory.
-        """
-        user = _make_user(user_type="consumer")
-        project_a = _make_project(project_hash="prj-e2e-a", project_name="Project A")
-        project_b = _make_project(project_hash="prj-e2e-b", project_name="Project B")
-
-        with patch("src.routes.auth.get_user_by_credentials", return_value=user), \
-             patch("src.routes.auth.get_user_accessible_projects", return_value=[project_a, project_b]):
-            response = await client.post(
-                "/auth/login",
-                data={
-                    "username": "multiuser",
-                    "password": "correctpass",
-                    # NO project_hash
-                },
-                headers={"User-Agent": "e2e-test-client"},
-            )
-
-        assert response.status_code in (400, 422)
-        data = response.json()
-        assert data["status"] == "error"
-
 
 class TestLoginProjectGroupCrossLoginHardening:
     """Regression tests for the project-group cross-login hardening contract."""

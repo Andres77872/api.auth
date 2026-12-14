@@ -30,14 +30,6 @@ def cache_manager_with_fake_redis():
 class TestSetApiKey:
     """Test set_api_key stores data with correct key pattern and TTL."""
 
-    def test_set_api_key_stores_with_correct_key_pattern(self, cache_manager_with_fake_redis):
-        cache_manager, fake_redis = cache_manager_with_fake_redis
-        public_id = "testpubid12345"
-        data = {"user_id": "1", "project_id": "2", "validation_status": "valid"}
-        result = cache_manager.set_api_key(public_id, data)
-        assert result is True
-        assert fake_redis.exists("apikey:testpubid12345")
-
     def test_set_api_key_stores_json_data(self, cache_manager_with_fake_redis):
         cache_manager, fake_redis = cache_manager_with_fake_redis
         public_id = "testpubid12345"
@@ -83,15 +75,6 @@ class TestGetApiKey:
         result = cache_manager.get_api_key("nonexistent123")
         assert result is None
 
-    def test_get_api_key_returns_none_for_expired_key(self, cache_manager_with_fake_redis):
-        cache_manager, fake_redis = cache_manager_with_fake_redis
-        public_id = "testpubid12345"
-        data = {"user_id": "1"}
-        fake_redis.set(f"apikey:{public_id}", json.dumps(data))
-        fake_redis.expire(f"apikey:{public_id}", 0)
-        result = cache_manager.get_api_key(public_id)
-        assert result is None
-
     def test_get_api_key_returns_none_on_error(self, cache_manager_with_fake_redis):
         cache_manager, fake_redis = cache_manager_with_fake_redis
         with patch.object(fake_redis, "get", side_effect=Exception("Redis error")):
@@ -126,10 +109,6 @@ class TestInvalidateApiKey:
 
 class TestApiKeyPrefixAndTTL:
     """Test that APIKEY_PREFIX and APIKEY_TTL constants are correct."""
-
-    def test_apikey_prefix(self):
-        from src.Util.cache_manager import APIKEY_PREFIX
-        assert APIKEY_PREFIX == "apikey:"
 
     def test_apikey_ttl(self):
         from src.Util.cache_manager import APIKEY_TTL

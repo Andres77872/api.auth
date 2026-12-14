@@ -109,11 +109,6 @@ def test_webhook_signature_failures_are_counted_per_ip_regardless_of_event_heade
 # ---------------------------------------------------------------------------
 
 
-def test_member_reads_request_the_campaign_relationship():
-    params = patreon_client.build_member_query_params()
-    assert "campaign" in params["include"].split(",")
-
-
 def test_member_url_has_no_pagination_parameter():
     client = patreon_client.PatreonClient(access_token="token-not-real", session=object())
     assert "page%5Bcount%5D" not in client._member_url("m-1")

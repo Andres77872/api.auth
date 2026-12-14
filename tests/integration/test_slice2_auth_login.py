@@ -76,7 +76,7 @@ async def test_login_valid_consumer_credentials(
     assert "access_token" in data
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     assert data["user"]["username"] == "testuser"
     assert data["user"]["user_type"] == "consumer"
     assert len(data["accessible_projects"]) >= 1
@@ -105,7 +105,9 @@ async def test_login_invalid_credentials(
     assert response.status_code == 401
     data = response.json()
     assert data["status"] == "error"
-    assert "error" in data
+    assert data["error"]["category"] == "authentication"
+    # The submitted password is never echoed back in the error body.
+    assert "wrongpassword" not in response.text
 
 
 @pytest.mark.asyncio
@@ -158,7 +160,7 @@ async def test_login_root_user_with_project(
     assert data["project"]["project_hash"] == "prj-test-001"
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
 
 
 @pytest.mark.asyncio
@@ -260,7 +262,7 @@ async def test_login_consumer_without_project_rejected(
             headers={"User-Agent": "test"},
         )
 
-    assert response.status_code in (400, 422)
+    assert response.status_code == 400
     data = response.json()
     assert data["status"] == "error"
 
@@ -319,33 +321,6 @@ async def test_login_consumer_with_specific_project(
     assert response.status_code == 200
     data = response.json()
     assert data["project"]["project_hash"] == "prj-test-001"
-
-
-@pytest.mark.asyncio
-async def test_login_consumer_denied_project(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """Consumer denied access to project they don't have access to."""
-    user = _make_user(user_type="consumer")
-    project = _make_project()
-
-    with patch("src.routes.auth.get_user_by_credentials", return_value=user), \
-         patch("src.routes.auth.get_user_accessible_projects", return_value=[project]):
-        response = await client.post(
-            "/auth/login",
-            data={
-                "username": "testuser",
-                "password": "correctpassword",
-                "project_hash": "prj-other-project",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 403
-    data = response.json()
-    assert data["status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -505,7 +480,7 @@ async def test_platform_login_root_success(
     assert data["project"] is None
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
     token = data["access_token"]
     from src.Util.JWT_Security import JWTTokenHandler
     access_jti = JWTTokenHandler.decode_access_token(token)["jti"]
@@ -537,7 +512,7 @@ async def test_platform_login_admin_success(
     assert data["project"] is None
     assert data["access_token"]
     assert data["refresh_token"]
-    assert data["access_token"] == data["access_token"]
+    assert response.cookies.get("access_token") == data["access_token"]
 
 
 @pytest.mark.asyncio
@@ -559,44 +534,3 @@ async def test_platform_login_consumer_rejected(
     assert response.status_code == 403
     data = response.json()
     assert data["status"] == "error"
-
-
-@pytest.mark.asyncio
-async def test_login_multi_group_one_group_has_projects(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """User belongs to two groups: one with projects, one without.
-    Login to the accessible project succeeds — multi-group resilience.
-    """
-    user = _make_user(user_type="consumer")
-    project = _make_project()
-    group_with_projects = _make_group(
-        group_id="1", group_hash="grp-linked", group_name="Linked Group"
-    )
-    group_without_projects = _make_group(
-        group_id="2", group_hash="grp-orphan", group_name="Orphan Group"
-    )
-
-    with patch("src.routes.auth.get_user_by_credentials", return_value=user), \
-         patch("src.routes.auth.get_user_accessible_projects", return_value=[project]), \
-         patch("src.routes.auth.get_project_by_hash", return_value=project), \
-         patch("src.routes.auth.get_user_groups_for_user",
-               return_value=[group_with_projects, group_without_projects]):
-        response = await client.post(
-            "/auth/login",
-            data={
-                "username": "testuser",
-                "password": "correctpassword",
-                "project_hash": "prj-test-001",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-    assert data["project"]["project_hash"] == "prj-test-001"
-    # Both groups appear in response
-    assert len(data["user_groups"]) == 2

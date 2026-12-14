@@ -61,17 +61,6 @@ class TestValidateExportRequest:
         assert is_valid is True
         assert limit == EXPORT_DEFAULT_LIMIT
 
-    def test_valid_api_audit_source(self):
-        """Regression: spec-defined source 'api_audit' must be accepted (verify issue 2.1)."""
-        is_valid, msg, limit = validate_export_request("api_audit", "json")
-        assert is_valid is True
-        assert limit == EXPORT_DEFAULT_LIMIT
-
-    def test_valid_api_audit_csv(self):
-        is_valid, msg, limit = validate_export_request("api_audit", "csv", limit=500)
-        assert is_valid is True
-        assert limit == 500
-
     def test_valid_with_custom_limit(self):
         is_valid, msg, limit = validate_export_request("api_audit", "json", limit=500)
         assert is_valid is True

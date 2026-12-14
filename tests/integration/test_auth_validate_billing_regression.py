@@ -120,12 +120,6 @@ def _assert_names_are_billing_free(names: set[str], *, context: str) -> None:
     assert offenders == [], f"{context} leaked billing/provider fields: {offenders}"
 
 
-def test_future_billing_forbidden_field_constants_cover_auth_boundary_terms():
-    forbidden = _future_billing_forbidden_fields()
-    missing_terms = sorted(BASE_FORBIDDEN_AUTH_FIELD_FRAGMENTS - forbidden)
-    assert missing_terms == [], "billing forbidden-field constants must cover every auth/session boundary term"
-
-
 def test_auth_response_models_and_session_context_remain_billing_free():
     from src.Util import Models
 

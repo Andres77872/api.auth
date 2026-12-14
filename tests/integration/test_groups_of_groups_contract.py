@@ -1,12 +1,9 @@
 """
-Slice 6 (Strategy Slice 6) — Groups-of-Groups Endpoint Contracts
+User group -> project group links: endpoint contracts.
 
-Contract tests for POST/DELETE /admin/user-groups/{hash}/project-groups,
-GET /admin/user-groups/{hash}/project-groups, verifying request/response shapes,
-validation errors, and 404/403 scenarios.
-
-Proof layer: Layer 3 (ASGI integration, mocked DB)
-Trace: explore.md Gap 3
+POST/DELETE/GET /admin/user-groups/{hash}/project-groups through the real app
+with the DB mocked, called as root: request/response shapes, the arguments
+handed to the grant and revoke DB functions, validation errors, 401 and 404.
 """
 
 from unittest.mock import patch, MagicMock
@@ -77,7 +74,7 @@ async def test_grant_ug_pg_valid_response_shape(
          patch("src.routes.admin_user_groups.get_user_group_by_hash", return_value=ug), \
          patch("src.routes.admin_user_groups.get_project_group_by_hash", return_value=pg), \
          patch("src.routes.admin_user_groups.get_user_by_hash", return_value=MagicMock(id="admin-1")), \
-         patch("src.routes.admin_user_groups.grant_user_group_project_group_access", return_value=access_result):
+         patch("src.routes.admin_user_groups.grant_user_group_project_group_access", return_value=access_result) as grant:
         response = await client.post(
             "/admin/user-groups/grp-ug-contract-001/project-groups",
             data={"project_group_hash": "grp-pg-contract-001"},
@@ -85,6 +82,8 @@ async def test_grant_ug_pg_valid_response_shape(
         )
 
     assert response.status_code == 200
+    # The link is written with the internal ids and the caller as grantor.
+    grant.assert_called_once_with("ug-1", "pg-1", granted_by="admin-1")
     data = response.json()
 
     # Response shape contract
@@ -102,6 +101,40 @@ async def test_grant_ug_pg_valid_response_shape(
     # Project group shape
     assert data["project_group"]["group_hash"] == "grp-pg-contract-001"
     assert data["project_group"]["group_name"] == "Contract PG"
+
+
+@pytest.mark.asyncio
+async def test_grant_ug_pg_404_missing_project_group(
+    client, fake_redis, patched_cache_manager, patched_activity_logger,
+    patched_audit_logger, patched_audit_ids, patched_db_connection,
+    patched_db_error_logger,
+):
+    """Grant with a non-existent project group returns 404 and writes nothing.
+
+    Regression: this path once raised AttributeError (ErrorCode.NOT_FOUND) and
+    surfaced as a 500.
+    """
+    ug = _make_user_group()
+    token = "grant-404-pg-token"
+    admin_session = _make_admin_session(access_token=token)
+    create_test_session(fake_redis, token, make_session_payload(access_token=token))
+
+    with patch("src.routes.admin_user_groups.validate_session", return_value=admin_session), \
+         patch("src.routes.admin_user_groups.get_user_group_by_hash", return_value=ug), \
+         patch("src.routes.admin_user_groups.get_project_group_by_hash", return_value=None), \
+         patch("src.routes.admin_user_groups.grant_user_group_project_group_access") as grant:
+        response = await client.post(
+            "/admin/user-groups/grp-ug-contract-001/project-groups",
+            data={"project_group_hash": "nonexistent-pg"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 404
+    data = response.json()
+    assert data["status"] == "error"
+    assert data["error"]["code"] == "NF_4004"
+    assert "not found" in data["error"]["message"].lower()
+    grant.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -162,7 +195,7 @@ async def test_revoke_ug_pg_valid_response_shape(
          patch("src.routes.admin_user_groups.get_user_group_by_hash", return_value=ug), \
          patch("src.routes.admin_user_groups.get_project_group_by_hash", return_value=pg), \
          patch("src.routes.admin_user_groups.get_user_by_hash", return_value=MagicMock(id="admin-1")), \
-         patch("src.routes.admin_user_groups.revoke_user_group_project_group_access", return_value=True):
+         patch("src.routes.admin_user_groups.revoke_user_group_project_group_access", return_value=True) as revoke:
         response = await client.request(
             "DELETE",
             "/admin/user-groups/grp-ug-contract-001/project-groups/grp-pg-contract-001",
@@ -170,6 +203,7 @@ async def test_revoke_ug_pg_valid_response_shape(
         )
 
     assert response.status_code == 200
+    revoke.assert_called_once_with("ug-1", "pg-1", revoked_by="admin-1")
     data = response.json()
 
     # Response shape contract

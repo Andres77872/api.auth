@@ -25,9 +25,6 @@ PATREON_SP_SQL = ROOT / "schemas" / "stored_procedures" / "16_patreon_entitlemen
 PATREON_TRIGGERS_SQL = ROOT / "schemas" / "triggers" / "06_patreon_entitlements_triggers.sql"
 PATREON_ROLLBACK_RUNBOOK = ROOT / "docs" / "RUNBOOKS" / "patreon-link.md"
 SCHEMA_SYNC_SCRIPT = ROOT / "scripts" / "schema_sync.py"
-CREATE_DATABASE_SCRIPT = ROOT / "scripts" / "create_database.py"
-RECREATE_DATABASE_SCRIPT = ROOT / "scripts" / "recreate_database.py"
-COMPOSE_TEST = ROOT / "docker-compose.test.yml"
 
 FORBIDDEN_PER_USER_TOKEN_COLUMNS = {
     "access_token",
@@ -137,55 +134,6 @@ def _procedure_block(source: str, procedure_name: str) -> str:
     return match.group(0).lower()
 
 
-def _rollback_count_terms(preflight_block: str) -> tuple[tuple[str, str], ...]:
-    pattern = r"select\s+count\(\*\)\s+from\s+`?(?P<table>[a-z0-9_]+)`?(?:\s+where\s+(?P<where>[^)]+?))?\s*\)"
-    return tuple(
-        (
-            match.group("table").lower(),
-            re.sub(r"\s+", " ", (match.group("where") or "").replace("`", "").lower()).strip(),
-        )
-        for match in re.finditer(pattern, preflight_block, flags=re.IGNORECASE | re.DOTALL)
-    )
-
-
-def _sql_like_matches(value: str, pattern: str) -> bool:
-    regex = "^" + "".join(
-        ".*" if char == "%" else "." if char == "_" else re.escape(char)
-        for char in pattern
-    ) + "$"
-    return re.match(regex, value) is not None
-
-
-def _row_matches_where(row: dict[str, str], where_clause: str) -> bool:
-    if not where_clause:
-        return True
-
-    equality_checks = re.findall(r"([a-z0-9_]+)\s*=\s*'([^']+)'", where_clause)
-    like_checks = re.findall(r"([a-z0-9_]+)\s+like\s+'([^']+)'", where_clause)
-    if not equality_checks and not like_checks:
-        raise AssertionError(f"unsupported rollback preflight WHERE clause in test helper: {where_clause}")
-
-    for column, expected in equality_checks:
-        if str(row.get(column, "")).lower() != expected:
-            return False
-    for column, like_pattern in like_checks:
-        if not _sql_like_matches(str(row.get(column, "")).lower(), like_pattern):
-            return False
-    return True
-
-
-def _preflight_count_for_rows(
-    terms: tuple[tuple[str, str], ...],
-    rows_by_table: dict[str, list[dict[str, str]]],
-) -> int:
-    live_rows = 0
-    for table_name, where_clause in terms:
-        for row in rows_by_table.get(table_name, []):
-            if _row_matches_where(row, where_clause):
-                live_rows += 1
-    return live_rows
-
-
 def _has_forbidden_column(source: str, column_name: str) -> bool:
     column_pattern = rf"(?:^|[,(]\s*)`?{re.escape(column_name)}`?\s+(?:var)?char|(?:^|[,(]\s*)`?{re.escape(column_name)}`?\s+(?:long)?blob|(?:^|[,(]\s*)`?{re.escape(column_name)}`?\s+text|(?:^|[,(]\s*)`?{re.escape(column_name)}`?\s+json|(?:^|[,(]\s*)`?{re.escape(column_name)}`?\s+binary"
     return re.search(column_pattern, source, flags=re.IGNORECASE | re.MULTILINE) is not None
@@ -268,35 +216,6 @@ def test_patreon_terminal_entitlement_triggers_reject_paid_grants_even_if_status
     assert "new.entitlement_status<>'active'andnew.plan_code<>'free'andnew.link_statusin('unlinked','revoked')" not in trigger_sql
 
 
-def test_fresh_bootstrap_scripts_and_compose_mount_patreon_sql_in_dependency_order():
-    required_files = (
-        "tables/11_patreon_entitlements.sql",
-        "stored_procedures/16_patreon_entitlements.sql",
-        "triggers/06_patreon_entitlements_triggers.sql",
-    )
-
-    for script_path in (CREATE_DATABASE_SCRIPT, RECREATE_DATABASE_SCRIPT):
-        source = _read(script_path)
-        positions = [source.find(file_name) for file_name in required_files]
-        assert all(pos >= 0 for pos in positions), f"{script_path.name} must register all Patreon SQL files"
-        assert positions == sorted(positions), f"{script_path.name} must load Patreon table -> SP -> trigger in order"
-
-    compose = _read(COMPOSE_TEST)
-    for mounted_path in (
-        "./schemas/tables/11_patreon_entitlements.sql",
-        "./schemas/stored_procedures/16_patreon_entitlements.sql",
-        "./schemas/triggers/06_patreon_entitlements_triggers.sql",
-    ):
-        assert mounted_path in compose, f"docker-compose.test.yml must mount {mounted_path}"
-    for env_name in (
-        "PATREON_LINKING_ENABLED",
-        "PATREON_WEBHOOKS_ENABLED",
-        "PATREON_SYNC_ENABLED",
-        "PATREON_S2S_ENTITLEMENT_ENABLED",
-    ):
-        assert env_name in compose, f"compose test env must define disabled fake {env_name}"
-
-
 def test_no_per_user_patreon_token_columns_in_link_membership_or_entitlement_tables():
     external_accounts = _read(EXTERNAL_ACCOUNTS_SQL)
     patreon_schema = _read(PATREON_TABLES_SQL)
@@ -316,7 +235,6 @@ def test_no_per_user_patreon_token_columns_in_link_membership_or_entitlement_tab
 def test_patreon_activity_catalog_range_is_seeded():
     source = _read(ACTIVITY_SQL).lower()
 
-    assert "google_oauth_started" not in source
     for number in range(75, 75 + len(PATREON_ACTIVITY_CODES)):
         assert f"act-cat-{number:03d}" in source, f"missing Patreon activity catalog id act-cat-{number:03d}"
     for code in PATREON_ACTIVITY_CODES:
@@ -336,25 +254,6 @@ def test_patreon_link_proof_email_outbox_purpose_is_supported_without_reusing_lo
     assert "patreon_link_proof" in email_sp, "email outbox procedures must permit the Patreon proof purpose"
     assert "patreon_link_proof" in patreon_sp, "Patreon proof procedure must enqueue the Patreon proof email"
     assert "email_messages" in patreon_sp, "Patreon proof creation must use durable email outbox"
-
-
-def test_destructive_rollback_is_refused_when_live_patreon_rows_exist():
-    source = _read(PATREON_ROLLBACK_RUNBOOK).lower()
-
-    assert "rollback" in source
-    assert "destructive" in source
-    for table in (
-        "user_external_accounts",
-        "patreon_link_proofs",
-        "patreon_entitlements_current",
-        "patreon_entitlement_history",
-        "patreon_webhook_deliveries",
-        "patreon_memberships",
-    ):
-        assert table in source, f"rollback preflight must inspect live data in {table}"
-    assert "refuse" in source, (
-        "rollback path must fail closed when live Patreon history exists"
-    )
 
 
 def test_destructive_rollback_runbook_refuses_each_live_like_patreon_evidence_scenario():

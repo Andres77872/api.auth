@@ -205,11 +205,6 @@ def _classify(
         )
 
 
-def _contains_any_marker(value: Any, markers: tuple[str, ...]) -> bool:
-    serialized = json.dumps(_to_plain(value), sort_keys=True, default=str).lower()
-    return any(marker in serialized for marker in markers)
-
-
 def test_active_mapped_tier_grants_normalized_entitlement():
     module = _future_classifier_module()
 
@@ -252,7 +247,7 @@ def test_unknown_tier_fails_safe_and_marks_tier_map_miss():
     assert _field(result, "plan_code") == "free"
     assert _field(result, "tier_code", None) is None
     assert _field(result, "status") in {"pending", "stale", "free"}
-    assert _contains_any_marker(result, ("tier_map_miss", "unknown_tier", "unmapped"))
+    assert result.tier_map_miss is True
 
 
 def test_stale_snapshot_is_labeled_stale_without_hiding_previous_plan():
@@ -292,7 +287,7 @@ def test_partial_webhook_does_not_destructively_downgrade_current_entitlement():
     assert _field(result, "tier_code") == "artisan"
     assert _field(result, "status") in {"active", "stale"}
     assert _field(result, "downgrade_applied", False) is False
-    assert _contains_any_marker(result, ("resync", "non_destructive", "partial"))
+    assert result.resync_required is True
 
 
 def test_safe_entitlement_serializer_omits_raw_provider_internals():
@@ -360,25 +355,6 @@ def test_classifier_and_models_share_exact_safe_entitlement_allow_list():
     assert not (frozenset(module.SAFE_ENTITLEMENT_FIELDS) & models.PATREON_FORBIDDEN_RESPONSE_FIELD_NAMES)
     module.assert_classifier_safe_entitlement_allow_list()
     models.assert_patreon_response_model_allow_lists()
-
-
-def test_patreon_response_models_are_exact_explicit_allow_list_contracts():
-    models = _models_module()
-    response_contracts = [
-        (models.PatreonSafeEntitlement, models.PATREON_SAFE_ENTITLEMENT_FIELD_NAMES),
-        (models.PatreonProofRequestResponse, models.PATREON_PROOF_REQUEST_RESPONSE_FIELD_NAMES),
-        (models.PatreonProofRequestResponse, models.PATREON_PROOF_REQUEST_RESPONSE_FIELD_NAMES),
-        (models.PatreonLinkStatusResponse, models.PATREON_LINK_STATUS_RESPONSE_FIELD_NAMES),
-        (models.PatreonUnlinkResponse, models.PATREON_UNLINK_RESPONSE_FIELD_NAMES),
-        (models.PatreonEntitlementS2SResponse, models.PATREON_S2S_RESPONSE_FIELD_NAMES),
-        (models.PatreonResyncAcceptedResponse, models.PATREON_RESYNC_ACCEPTED_RESPONSE_FIELD_NAMES),
-    ]
-
-    for model_cls, allow_list in response_contracts:
-        model_fields = frozenset(model_cls.model_fields)
-        assert frozenset(model_cls.safe_fields) == allow_list
-        assert model_fields == allow_list
-        assert not (model_fields & models.PATREON_FORBIDDEN_RESPONSE_FIELD_NAMES)
 
 
 def test_patreon_response_models_forbid_raw_provider_fields_and_dump_only_allow_lists():

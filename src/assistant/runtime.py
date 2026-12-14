@@ -136,13 +136,30 @@ def build_model(profile: dict[str, Any]) -> Any:
     raise ValueError("Unsupported assistant provider.")
 
 
+def _approval_preview(value: dict[str, Any]) -> dict[str, Any]:
+    """Show the administrator every argument of each proposed action except credential fields.
+
+    The framework's own description embeds a repr of the raw arguments, which text
+    scrubbing cannot reliably clean. Replace it: the arguments are the review.
+    """
+    from .tools import MAX_ARGUMENT_BYTES, redact
+    actions = [{
+        "name": action.get("name"),
+        # Raises rather than offer an approval whose arguments cannot be shown in full.
+        "args": redact(action.get("args") or {}, max_items=MAX_ARGUMENT_BYTES, require_complete=True),
+        "description": "Tool execution requires approval",
+    } for action in value["action_requests"]]
+    rest = {key: item for key, item in value.items() if key != "action_requests"}
+    return {**redact(rest), "action_requests": actions}
+
+
 def normalize_interrupt(item: Any) -> dict[str, Any]:
     value = getattr(item, "value", {})
     item_id = getattr(item, "id", "")
     if not isinstance(value, dict):
         value = {"question": str(value)}
     from .tools import redact, sensitive_values
-    value = redact(value, sensitive_values(value))
+    value = _approval_preview(value) if "action_requests" in value else redact(value, sensitive_values(value))
     return {**value, "id": item_id,
             "type": "approval" if "action_requests" in value else "ask_user",
             "value": value}

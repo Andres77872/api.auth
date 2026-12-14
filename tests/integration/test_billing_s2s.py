@@ -231,14 +231,21 @@ async def test_authorized_billing_read_returns_project_scoped_free_default_and_s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", [CHECKOUT_PATH, PORTAL_PATH, RESYNC_PATH])
-async def test_mutating_billing_s2s_routes_require_dedicated_bearer_and_user_agent(monkeypatch, path: str):
+@pytest.mark.parametrize("route", ["checkout", "portal", "resync"])
+async def test_mutating_billing_s2s_routes_require_dedicated_bearer(monkeypatch, route: str):
     monkeypatch.setenv("BILLING_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
+    # Each body is valid for its route, so the only thing wrong with the request
+    # is the missing bearer: a 422 here would mean validation ran instead of auth.
+    path, body = {
+        "checkout": (CHECKOUT_PATH, _checkout_body()),
+        "portal": (PORTAL_PATH, {"project_hash": PROJECT_HASH, "provider": "stripe", "return_url": "https://app.example.test/billing"}),
+        "resync": (RESYNC_PATH, {"project_hash": PROJECT_HASH, "provider": "stripe", "reason": "contract_test"}),
+    }[route]
     async with _billing_client() as client:
-        response = await client.post(path, json={"project_hash": PROJECT_HASH})
-    assert response.status_code in {401, 403, 422}
+        response = await client.post(path, json=body, headers={"Idempotency-Key": f"idem-no-bearer-{route}"})
+    assert response.status_code == 401
     _assert_no_raw_provider_leaks(_json_or_text(response), context=f"{path} denial")
 
 

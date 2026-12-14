@@ -124,9 +124,8 @@ def test_partial_refund_normalizes_to_partially_refunded_without_credit_ledger_s
 def test_valid_unsupported_event_is_ignored_noop_without_mutation():
     module = _future_classifier_module()
     result = _classify(module, _event("unsupported_customer_updated.json"))
-    serialized = json.dumps(result, default=str).lower()
-    assert "ignored" in serialized or "unsupported" in serialized or "noop" in serialized
-    assert "mutation" not in serialized or "no_mutation" in serialized
+    assert result.ignored is True
+    assert result.no_mutation is True
 
 
 def test_label_or_price_evidence_mismatch_fails_closed_to_unknown_or_stale():

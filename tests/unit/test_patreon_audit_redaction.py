@@ -150,9 +150,3 @@ def test_patreon_route_tags_are_specific_and_security_relevant():
     assert "patreon" in s2s_tags
     assert "s2s" in s2s_tags or "internal" in s2s_tags
     assert "security_event" in s2s_tags
-
-
-def test_patreon_webhook_metadata_remains_auditable_without_raw_body_capture():
-    # `/webhooks/patreon` should still be metadata-auditable for security and
-    # operations, but the middleware must not persist the raw provider payload.
-    assert APIAuditLogger.should_log_request("/webhooks/patreon", "POST") is True

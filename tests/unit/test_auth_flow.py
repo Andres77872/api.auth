@@ -35,7 +35,6 @@ def _make_full_project(project_id="1", project_hash="prj-001",
 # ─── No accessible projects ─────────────────────────────────────────────────
 
 class TestResolveTargetProjectNoAccess:
-
     def test_raises_when_accessible_list_is_empty(self):
         """User with zero accessible projects → AuthorizationError."""
         with pytest.raises(AuthorizationError) as exc_info:
@@ -52,7 +51,6 @@ class TestResolveTargetProjectNoAccess:
 # ─── Requested project: access granted ───────────────────────────────────────
 
 class TestResolveTargetProjectRequestedAccess:
-
     def test_returns_project_when_requested_hash_is_accessible(self):
         """Requested project is in accessible set → returns full project."""
         accessible = [_make_project_summary("prj-001")]
@@ -85,7 +83,6 @@ class TestResolveTargetProjectRequestedAccess:
 # ─── Requested project: access denied ────────────────────────────────────────
 
 class TestResolveTargetProjectRequestedDenied:
-
     def test_raises_when_requested_hash_not_in_accessible_set(self):
         """Requested project is NOT accessible → AuthorizationError."""
         accessible = [_make_project_summary("prj-001")]
@@ -131,7 +128,6 @@ class TestResolveTargetProjectRequestedDenied:
 # ─── Default project selection (no longer supported) ─────────────────────────
 
 class TestResolveTargetProjectDefault:
-
     def test_raises_when_no_project_requested(self):
         """No project_hash → AuthorizationError (auto-select removed)."""
         accessible = [
@@ -147,47 +143,10 @@ class TestResolveTargetProjectDefault:
 
         assert exc_info.value.error_code.value == "VAL_3002"
 
-    def test_raises_without_db_fns_when_no_project_requested(self):
-        """No project_hash and no DB functions → AuthorizationError."""
-        accessible = [
-            _make_project_summary("prj-first"),
-            _make_project_summary("prj-second"),
-        ]
-
-        with pytest.raises(AuthorizationError):
-            resolve_target_project(
-                accessible_projects=accessible,
-            )
-
 
 # ─── Multi-group scenario (accessibility is pre-computed union) ──────────────
 
 class TestResolveTargetProjectMultiGroup:
-
-    def test_access_granted_when_project_reachable_via_any_group(self):
-        """accessible_projects is the union of all group→project links.
-        If the requested project is in that union, access is granted.
-        """
-        # Simulates: user in group-A (links to prj-A) and group-B (no links)
-        accessible = [_make_project_summary("prj-A")]
-
-        result = resolve_target_project(
-            accessible_projects=accessible,
-            requested_project_hash="prj-A",
-        )
-
-        assert result.project_hash == "prj-A"
-
-    def test_access_denied_when_project_not_in_union(self):
-        """Requested project not in any group's link set → denied."""
-        accessible = [_make_project_summary("prj-A")]
-
-        with pytest.raises(AuthorizationError):
-            resolve_target_project(
-                accessible_projects=accessible,
-                requested_project_hash="prj-B",
-            )
-
     def test_hash_in_accessible_union_does_not_require_grant_chain_metadata(self):
         """Only hash membership in the accessible union matters.
 

@@ -101,13 +101,3 @@ async def test_deleting_a_group_that_still_has_dependants_is_a_409(monkeypatch):
         resp = await client.delete(GROUP_PATH)
 
     _assert_conflict(resp, message_fragment="active subscriptions")
-
-
-def test_the_billing_routes_name_only_real_error_codes():
-    """``ErrorCode.<NAME>`` with a name the enum lacks only fails when that line finally runs."""
-    import re
-    from pathlib import Path
-
-    source = Path(_route_module().__file__).read_text(encoding="utf-8")
-    unknown = sorted({name for name in re.findall(r"\bErrorCode\.([A-Z][A-Z0-9_]*)\b", source) if not hasattr(ErrorCode, name)})
-    assert unknown == []

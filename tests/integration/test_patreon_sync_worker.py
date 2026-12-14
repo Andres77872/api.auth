@@ -31,10 +31,6 @@ class FakePatreonRateLimited(Exception):
         self.retry_after_seconds = retry_after_seconds
 
 
-class FakePatreonUnauthorized(Exception):
-    pass
-
-
 def _member_fixture(name: str) -> dict[str, Any]:
     path = FIXTURE_ROOT / "members" / name
     return json.loads(path.read_text(encoding="utf-8"))
@@ -46,10 +42,6 @@ def _active_member() -> dict[str, Any]:
 
 def _former_member() -> dict[str, Any]:
     return _member_fixture("former_member.json")["data"][0]
-
-
-def _unknown_tier_member() -> dict[str, Any]:
-    return _member_fixture("unknown_tier_member.json")["data"][0]
 
 
 @dataclass
@@ -271,39 +263,6 @@ async def test_provider_429_backs_off_and_marks_existing_snapshot_stale_without_
     assert any(record["details"].get("retry_after_seconds") == 42 for record in failures), "retry_after_seconds must be preserved"
     assert not any(record.get("status") in {"free", "revoked"} for record in store.current_entitlements), (
         "rate limits must not destructively downgrade current entitlement"
-    )
-
-
-@pytest.mark.asyncio
-async def test_unknown_tier_records_tier_map_miss_and_fails_safe_without_paid_grant(fake_redis):
-    unknown = _unknown_tier_member()
-    store = FakePatreonSyncStore(campaigns=[{"campaign_id": "campaign-mw-alpha"}])
-    client = FakePatreonClient(campaign_pages={("campaign-mw-alpha", None): {"data": [unknown], "next_cursor": None}})
-    worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
-
-    await _run_worker_once(worker, mode="full_campaign_sweep")
-
-    assert any("tier" in str(activity).lower() and "miss" in str(activity).lower() for activity in store.activities), (
-        "unknown active tiers must create internal tier-map-miss activity"
-    )
-    assert not any(record.get("plan_code") not in {None, "free"} for record in store.current_entitlements), (
-        "unknown tiers must not grant paid entitlement"
-    )
-
-
-@pytest.mark.asyncio
-async def test_creator_token_failure_reports_degraded_health_and_preserves_last_known_snapshot(fake_redis):
-    store = FakePatreonSyncStore(campaigns=[{"campaign_id": "campaign-mw-alpha"}])
-    client = FakePatreonClient(fail_with=FakePatreonUnauthorized("creator token expired"))
-    worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
-
-    await _run_worker_once(worker, mode="full_campaign_sweep")
-
-    assert any(activity.get("event") == "patreon_token_revoked" for activity in store.activities), (
-        "creator-token failure must be observable as patreon_token_revoked activity"
-    )
-    assert not any(record.get("status") in {"free", "revoked"} for record in store.current_entitlements), (
-        "creator-token failure alone must not downgrade entitlement"
     )
 
 

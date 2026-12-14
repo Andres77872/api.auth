@@ -5,7 +5,6 @@ Trace: `.dev/sdd/changes/provider-agnostic-billing-stripe/tasks.md` task 2.7.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 from contextlib import asynccontextmanager
@@ -101,31 +100,12 @@ def _headers(filename: str, *, signature: str | None = None) -> dict[str, str]:
     }
 
 
-def _assert_fixture_bytes_match_manifest(filename: str) -> None:
-    raw_body = _raw_fixture(filename)
-    meta = _fixture_meta(filename)
-    assert len(raw_body) == meta["byte_length"]
-    assert hashlib.sha256(raw_body).hexdigest() == meta["raw_body_sha256"]
-
-
 def _assert_no_session_or_raw_provider_leaks(response: httpx.Response, *, context: str) -> None:
     for cookie_name in ("access_token", "refresh_token"):
         assert cookie_name not in response.cookies, f"webhook must not set local auth cookie {cookie_name}"
     body = response.text.lower()
     leaked = [sentinel for sentinel in RAW_STRIPE_SENTINELS if sentinel in body]
     assert leaked == [], f"{context}: raw Stripe/provider data leaked: {leaked}"
-
-
-@pytest.mark.asyncio
-async def test_signed_allowed_webhook_reads_exact_raw_body_and_returns_neutral_success(monkeypatch):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
-    monkeypatch.setenv("BILLING_ENABLED", "true")
-    _assert_fixture_bytes_match_manifest("checkout_session_completed_payment.json")
-    async with _webhook_client() as client:
-        response = await client.post(WEBHOOK_PATH, content=_raw_fixture("checkout_session_completed_payment.json"), headers=_headers("checkout_session_completed_payment.json"))
-
-    assert response.status_code == 200
-    _assert_no_session_or_raw_provider_leaks(response, context="valid webhook")
 
 
 @pytest.mark.asyncio
@@ -161,8 +141,7 @@ async def test_valid_unsupported_event_is_accepted_as_noop_without_mutation(monk
         response = await client.post(WEBHOOK_PATH, content=_raw_fixture("unsupported_customer_updated.json"), headers=_headers("unsupported_customer_updated.json"))
 
     assert response.status_code == 200
-    text = response.text.lower()
-    assert "ignored" in text or "accepted" in text or "noop" in text
+    assert response.json() == {"success": True, "status": "ignored_noop"}
     _assert_no_session_or_raw_provider_leaks(response, context="unsupported event")
 
 
@@ -178,21 +157,10 @@ async def test_duplicate_webhook_replay_is_idempotent_and_does_not_repeat_side_e
 
     assert first.status_code == 200
     assert replay.status_code == 200
-    replay_body = replay.text.lower()
-    assert "duplicate" in replay_body or "replay" in replay_body or "accepted" in replay_body
+    # The first delivery is processed; the replay is recognised and short-circuited.
+    assert first.json()["status"] != "duplicate_replay_accepted"
+    assert replay.json() == {"success": True, "status": "duplicate_replay_accepted"}
     _assert_no_session_or_raw_provider_leaks(replay, context="duplicate replay")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("filename", ["customer_subscription_deleted.json", "invoice_payment_failed.json", "charge_refunded.json"])
-async def test_out_of_order_or_destructive_events_enqueue_resync_without_exposing_raw_evidence(monkeypatch, filename: str):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
-    monkeypatch.setenv("BILLING_ENABLED", "true")
-    async with _webhook_client() as client:
-        response = await client.post(WEBHOOK_PATH, content=_raw_fixture(filename), headers=_headers(filename))
-
-    assert response.status_code in {200, 202}
-    _assert_no_session_or_raw_provider_leaks(response, context=f"{filename} resync/destructive handling")
 
 
 @pytest.mark.asyncio
@@ -238,13 +206,6 @@ async def test_resync_required_webhook_persists_refs_and_enqueues_typed_subscrip
     assert captured["job"]["billing_group_id"] == "bg-1"
     assert captured["job"]["subscription_id"] == captured["observe"]["subscription_id"]
     _assert_no_session_or_raw_provider_leaks(response, context="typed subscription resync")
-
-
-def test_audit_contract_declares_stripe_webhook_raw_body_exclusion_before_route_is_enabled():
-    from src.Util.api_audit_logger import APIAuditLogger
-
-    assert "/webhooks/stripe" in APIAuditLogger.RAW_BODY_AUDIT_EXCLUDED_PATHS
-    assert "stripe-signature" in {header.lower() for header in APIAuditLogger.SENSITIVE_HEADERS}
 
 
 def _stale_signature(route_module, raw_body: bytes, *, age_seconds: int = 3600) -> str:

@@ -375,7 +375,7 @@ def update_settings(request: Request, response: Response, data: InternalSettings
 
 @router.get("/internal/approvals")
 def list_approvals(request: Request, response: Response, session: RootSession):
-    """List pending MCP changes requested by this root account. Arguments are redacted."""
+    """List pending MCP changes requested by this root account. Credential arguments are hidden."""
     response.headers["Cache-Control"] = "no-store"
     try:
         return ApprovalQueue(issuer_for(request), session.user_hash).pending()

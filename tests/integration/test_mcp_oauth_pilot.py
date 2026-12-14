@@ -1425,6 +1425,28 @@ async def test_approval_preview_includes_targets_beyond_normal_model_output_limi
     assert len(queue.pending()) == 1
 
 
+async def test_approval_preview_shows_every_setting_and_stores_no_credential(pilot):
+    from src.mcp_auth.approvals import ApprovalQueue
+
+    queue = ApprovalQueue(pilot.issuer, "user-a")
+    identity = {"grant_id": "grant", "client_id": "codex-cli", "project_hash": "project-a"}
+    settings = {
+        "token_endpoint": "https://idp.example/token",
+        "provider_params": {"token_endpoint_auth_method": "none"},
+        "display_name": "Bearer idp.example/x https://password:@idp.example/",
+    }
+    credentials = {"client_secret": "secret-fixture-A", "signing_key": "secret-fixture-B"}
+    arguments = {"path": {"connection_hash": "c-1"}, "body": settings | credentials}
+    assert queue.check(identity, "admin_oauth__update_connection", arguments, 1, 1) == "pending"
+    assert queue.pending()[0]["arguments"] == {
+        "path": {"connection_hash": "c-1"},
+        "body": settings | dict.fromkeys(credentials, "[REDACTED]"),
+    }
+    store = pilot.issuer.redis
+    stored = [store.get(key) for key in store.keys() if store.type(key) == b"string"]
+    assert stored and not any(b"secret-fixture" in value for value in stored)
+
+
 async def test_approval_owned_by_root_and_bound_to_arguments_revision_and_grant(pilot):
     from src.mcp_auth.approvals import ApprovalQueue
     from src.routes.admin_oauth import require_oauth_root
@@ -1544,6 +1566,27 @@ def test_mcp_uses_the_entire_reviewed_assistant_catalog(app):
     assert set(server.permitted(state)[1]) == {"get_current_project"} | {
         name for name, spec in operations.items() if not spec.mutates
     }
+
+
+def test_every_sensitive_argument_name_has_a_reviewed_approval_visibility(app):
+    """A new argument that looks sensitive needs an explicit decision: hidden or shown to the reviewer."""
+    from src.assistant.catalog import build_catalog
+    from src.assistant.tools import _secret_key
+
+    def names(schema):
+        if isinstance(schema, dict):
+            for key, value in schema.items():
+                if key == "properties" and isinstance(value, dict):
+                    yield from value
+                yield from names(value)
+        elif isinstance(schema, list):
+            for item in schema:
+                yield from names(item)
+
+    seen = {name for tool in build_catalog(app).values() if tool.mutates for name in names(tool.input_schema)}
+    hidden = {name for name in seen if _secret_key(name, review=True)}
+    assert hidden == {"client_secret", "password", "secret_key", "signing_key", "webhook_secret"}
+    assert {name for name in seen if _secret_key(name)} - hidden == {"force_password_reset", "token_endpoint"}
 
 
 @pytest.mark.parametrize("role", ["root", "admin"])

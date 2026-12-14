@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import fakeredis
 import pytest
 
-from src.Util.Models import ProfileProjectInfo, UserProfileResponse, UserTypeInfo
 from src.Util.admin_scope import AdminScope, user_in_scope
 from src.Util.bulk_operations import _target_denial
 from src.Util.cache_manager import CacheManager
@@ -250,20 +249,3 @@ def test_bulk_target_denials():
 
 
 # ── 6. Response fields that used to be dropped ───────────────────────────────
-
-def test_profile_projects_keep_permissions():
-    response = UserProfileResponse(
-        success=True,
-        projects=[ProfileProjectInfo(project_hash="ph-A", project_name="A", permissions=["read", "write"])],
-    )
-
-    assert response.model_dump()["projects"][0]["permissions"] == ["read", "write"]
-
-
-def test_user_type_info_keeps_total_assigned_projects():
-    info = UserTypeInfo(
-        user_id="u-admin", user_hash="uh-admin", username="admin", user_type="admin",
-        assigned_projects=[{"project_id": "prj-A"}], total_assigned_projects=1,
-    )
-
-    assert info.model_dump()["total_assigned_projects"] == 1

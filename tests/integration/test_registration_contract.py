@@ -249,69 +249,6 @@ async def test_registration_invalid_group_hash_404(
 
 
 @pytest.mark.asyncio
-async def test_registration_group_no_projects_succeeds(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """User group with no linked projects returns 200 with project=null.
-
-    Batch registration before any project exists is valid per domain rules.
-    """
-    group = _make_user_group()
-    result = _make_register_result(project_hash=None, project_name=None)
-
-    with patch("src.routes.auth.check_username_email_available", return_value=True), \
-         patch("src.routes.auth.get_user_group_by_hash", return_value=group), \
-         patch("src.routes.auth.get_projects_for_user_group", return_value=[]), \
-         patch("src.routes.auth.enhanced_register", return_value=result):
-        response = await client.post(
-            "/auth/register",
-            data={
-                "username": "newuser",
-                "password": "SecureP@ss123",
-                "user_group_hash": "grp-contract-001",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-    assert data["project"] is None
-
-
-@pytest.mark.asyncio
-async def test_registration_without_email_succeeds(
-    client, fake_redis, patched_cache_manager, patched_activity_logger,
-    patched_audit_logger, patched_audit_ids, patched_db_connection,
-    patched_db_error_logger,
-):
-    """Registration without email field should still succeed (email is optional)."""
-    group = _make_user_group()
-    project = _make_project()
-    result = _make_register_result(email=None)
-
-    with patch("src.routes.auth.check_username_email_available", return_value=True), \
-         patch("src.routes.auth.get_user_group_by_hash", return_value=group), \
-         patch("src.routes.auth.get_projects_for_user_group", return_value=[project]), \
-         patch("src.routes.auth.enhanced_register", return_value=result):
-        response = await client.post(
-            "/auth/register",
-            data={
-                "username": "noemailuser",
-                "password": "SecureP@ss123",
-                "user_group_hash": "grp-contract-001",
-            },
-            headers={"User-Agent": "test"},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["success"] is True
-
-
-@pytest.mark.asyncio
 async def test_registration_rejects_retired_email_input(client, integration_env):
     with patch("src.routes.auth.enhanced_register") as create:
         response = await client.post("/auth/register", data={
@@ -321,3 +258,41 @@ async def test_registration_rejects_retired_email_input(client, integration_env)
     assert response.status_code == 400
     assert "/users/me/emails" in response.text
     create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_registration_falls_back_to_submitted_username_when_result_has_none(
+    client, fake_redis, patched_cache_manager, patched_activity_logger,
+    patched_audit_logger, patched_audit_ids, patched_db_connection,
+    patched_db_error_logger,
+):
+    """A register result without a username falls back to the submitted one (no crash)."""
+    group = _make_user_group()
+    project = _make_project()
+    result = MagicMock()
+    result.user_hash = "usr-none-001"
+    result.username = None
+    result.email = None
+    result.user_type = "consumer"
+    result.access_token = "tok-none"
+    result.project_hash = "prj-test-001"
+    result.project_name = "Test Project"
+    result.user_id = "102"
+
+    with patch("src.routes.auth.check_username_email_available", return_value=True), \
+         patch("src.routes.auth.get_user_group_by_hash", return_value=group), \
+         patch("src.routes.auth.get_projects_for_user_group", return_value=[project]), \
+         patch("src.routes.auth.enhanced_register", return_value=result):
+        response = await client.post(
+            "/auth/register",
+            data={
+                "username": "alice",
+                "password": "SecureP@ss123",
+                "user_group_hash": "grp-test-001",
+            },
+            headers={"User-Agent": "test"},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["user"]["username"] == "alice"

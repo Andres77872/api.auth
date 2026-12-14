@@ -54,18 +54,12 @@ async def _call(caller, method, path, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_admin_cannot_send_a_password_reset_to_a_user_outside_its_projects():
-    foreign, seams = await _call(ADMIN, "post", f"/users/{MEMBER_B.user_hash}/reset-password")
+@pytest.mark.parametrize("target", [MEMBER_A, MEMBER_B], ids=["own-project", "foreign-project"])
+async def test_admin_cannot_replace_recovery_credentials_of_any_user(target):
+    """Admin password reset is root-only, whichever project the target is in."""
+    response, seams = await _call(ADMIN, "post", f"/users/{target.user_hash}/reset-password")
 
-    assert foreign.status_code == 403, foreign.text
-    seams["db_email"].enqueue_admin_password_reset_link.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_admin_cannot_replace_recovery_credentials_in_its_project():
-    own, seams = await _call(ADMIN, "post", f"/users/{MEMBER_A.user_hash}/reset-password")
-
-    assert own.status_code == 403, own.text
+    assert response.status_code == 403, response.text
     seams["db_email"].enqueue_admin_password_reset_link.assert_not_called()
 
 
@@ -90,22 +84,6 @@ async def test_root_manages_any_user():
     assert listed.status_code == 200, listed.text
 
 
-@pytest.mark.asyncio
-async def test_admin_search_only_returns_users_in_its_projects():
-    rows = [vars(user) for user in (ADMIN, CONSUMER_ADMIN, MEMBER_A)]
-    query = MagicMock(return_value=(rows, len(rows)))
-    extra = [(f"{USERS}.directory_page", query)]
-    with directory(session_for(ADMIN), extra=extra):
-        async with router_client(USERS) as client:
-            response = await client.get("/users/search/query", params={"q": "u"}, headers=AUTH)
-
-    assert response.status_code == 200, response.text
-    found = {user["user_hash"] for user in response.json()["users"]}
-    assert found == {ADMIN.user_hash, CONSUMER_ADMIN.user_hash, MEMBER_A.user_hash}
-    assert response.json()["total_results"] == 3
-    assert query.call_args.args[0].project_ids == frozenset({"prj-A"})
-
-
 # ── /user-types ───────────────────────────────────────────────────────────────
 
 def _user_type_seams():
@@ -120,11 +98,15 @@ def _user_type_seams():
 
 @pytest.mark.asyncio
 async def test_admin_type_listing_is_restricted_to_its_projects():
-    with directory(session_for(ADMIN), extra=_user_type_seams()):
+    seams = _user_type_seams()
+    directory_page = seams[0][1]
+    with directory(session_for(ADMIN), extra=seams):
         async with router_client(USER_TYPES) as client:
             response = await client.get("/user-types/users/consumer", headers=AUTH)
 
     assert response.status_code == 200, response.text
+    # The scope is applied in the directory query, so that is what must carry it.
+    assert directory_page.call_args.args[0].project_ids == frozenset({"prj-A"})
     assert {user["user_hash"] for user in response.json()["users"]} == {CONSUMER_ADMIN.user_hash, MEMBER_A.user_hash}
     assert response.json()["pagination"]["total"] == 2
 
