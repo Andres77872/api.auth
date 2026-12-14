@@ -23,6 +23,7 @@ from src.Util.error_handler import (
     build_error_response, log_error, sanitize_error_message
 )
 from src.Util.activity_logger import ActivityLogger, ActivityType
+from src.Util.auth_perf import log_auth_timing
 from src.Util.db import validate_session, get_user_by_hash
 
 logger = logging.getLogger(__name__)
@@ -142,7 +143,7 @@ def log_and_handle_errors(
                     if REQUEST_STATE_PASSTHROUGH and request is not None:
                         session_data = getattr(request.state, 'session_validation', None)
                         if session_data is None:
-                            logger.info("AUTH_PERF|decorator_state_miss|fallback_to_direct")
+                            logger.debug("AUTH_PERF|decorator_state_miss|fallback_to_direct")
                             session_data = validate_session(access_token)
                     else:
                         session_data = validate_session(access_token)
@@ -189,9 +190,7 @@ def log_and_handle_errors(
                             timestamp=start_time
                         )
                     
-                    # Phase 0.4: Log decorator auth timing
-                    auth_duration_ms = (time.monotonic() - t_auth) * 1000
-                    logger.info(f"AUTH_PERF|decorator_auth|{auth_duration_ms:.3f}")
+                    log_auth_timing(logger, "decorator_auth", time.monotonic() - t_auth)
                     
                     # Inject log_context into kwargs for the function to use if needed
                     kwargs['log_context'] = log_context

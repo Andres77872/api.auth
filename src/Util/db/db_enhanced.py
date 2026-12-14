@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from src.Util.Models import EnhancedUserLogin
 from src.Util.auth_lifecycle import issue_project_token_pair, validate_access_session
+from src.Util.auth_perf import log_auth_timing
 # -- Database helpers --------------------------------------------------------
 from src.Util.db.db_projects import (
     # Project operations
@@ -197,5 +198,5 @@ def validate_session(access_token: str) -> Optional[EnhancedUserLogin]:
         get_user_groups_in_project_by_hash_fn=get_user_groups_in_project_by_hash,
         get_user_accessible_projects_fn=get_user_accessible_projects,
     )
-    logger.info('AUTH_PERF|validate_session|canonical|%.3f', (time.monotonic() - started) * 1000)
+    log_auth_timing(logger, "validate_session|canonical", time.monotonic() - started)
     return result

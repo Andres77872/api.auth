@@ -10,10 +10,14 @@ APIAudit, AuthContext). No workaround app is used.
 
 import json
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from unittest.mock import patch, MagicMock
 
 import httpx
+import pymysql
 import pytest
+
+from tests.support import make_db_connection_mock, make_db_cursor_mock
 
 
 def _make_user(user_type="consumer", user_id="1", user_hash="usr-test-001",
@@ -540,6 +544,50 @@ async def test_refresh_response_rotates_refresh_token_and_old_access_session(
     assert data["access_token"] == data["access_token"]
     assert data["refresh_token"] != pair.refresh_token
     assert fake_redis.get(f"session:{old_access_jti}") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+async def test_refresh_when_mysql_recycle_fails_after_request_audit(
+    client, fake_redis, patched_db_error_logger, monkeypatch, caplog, live,
+):
+    from src.Util import db_config
+
+    user = _make_user(user_type="admin")
+    pair = _issue_platform_access_token(user)
+    token_key = f"refresh_token:{pair.refresh_claims['jti']}"
+    original = fake_redis.get(token_key)
+    cursor = make_db_cursor_mock(fetchone=(
+        user.id, user.user_hash, user.username, user.email, "hash", user.user_type,
+        None, datetime.now(timezone.utc), None, None, 1,
+    ))
+    session = make_db_connection_mock(cursor)
+    session.ping.side_effect = [None, None if live else pymysql.OperationalError(2006, "gone")]
+    failure = pymysql.OperationalError(1040, "private connection details")
+    recovered = make_db_connection_mock()
+    monkeypatch.setattr(db_config, "_pool", None)
+    monkeypatch.setattr(db_config, "DB_POOL_MAXUSAGE", 1)
+    monkeypatch.setattr(db_config, "DB_POOL_PING", 1)
+    with patch.object(pymysql, "connect", side_effect=[session, failure, recovered]):
+        response = await client.post(
+            "/auth/refresh", data={"refresh_token": pair.refresh_token}, headers={"User-Agent": "test"},
+        )
+
+    assert cursor.callproc.call_args_list[0].args[0] == "sp_log_api_request"
+    assert recovered.cursor.return_value.callproc.call_args.args[0] == "sp_update_api_response"
+    assert "1040" in caplog.text
+    assert "private connection details" not in response.text + caplog.text
+    if live:
+        assert response.status_code == 200
+        cursor.callproc.assert_called_with("sp_get_user_by_hash", [user.user_hash, 1])
+        assert _decode_redis_json(fake_redis, token_key)["status"] == "used"
+        assert response.json()["refresh_token"] != pair.refresh_token
+    else:
+        assert response.status_code == 500
+        assert _error_code(response) == "DB_6002"
+        assert cursor.callproc.call_count == 1
+        assert fake_redis.get(token_key) == original
+        assert "set-cookie" not in response.headers
 
 
 @pytest.mark.asyncio

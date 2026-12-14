@@ -17,6 +17,7 @@ from functools import wraps
 from contextvars import ContextVar
 
 from src.Util.admin_scope import call_audit_reader
+from src.Util.auth_perf import log_auth_timing
 from src.Util.error_handler import DatabaseError
 from src.Util.db_config import get_connection
 from src.Util.uuid_generator import generate_activity_log_id
@@ -643,11 +644,10 @@ class ActivityLogger:
                     cur.execute("UPDATE activity_logs SET affected_project_id = %s WHERE id = %s",
                                 (affected_project_id, activity_id))
                 con.commit()
-                logger.info(f"AUTH_PERF|activity_log|{(time.monotonic() - t0) * 1000:.3f}")
+                log_auth_timing(logger, "activity_log", time.monotonic() - t0)
                 return True
 
         except Exception as e:
-            logger.info(f"AUTH_PERF|activity_log|{(time.monotonic() - t0) * 1000:.3f}")
             logger.error(f"Failed to log activity: {str(e)}")
             return False
 

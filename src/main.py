@@ -34,6 +34,9 @@ from src.mcp_auth.config import Settings as MCPSettings
 from src.mcp_auth import admin as mcp_admin
 from starlette.concurrency import run_in_threadpool
 
+# Use INFO for the API unless the host already configured logging.
+logging.basicConfig(level=logging.INFO)
+
 # The OpenAPI description is src/README.md, resolved relative to this file so
 # the app does not depend on the working directory it is started from.
 description = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")

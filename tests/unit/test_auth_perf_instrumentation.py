@@ -1,23 +1,51 @@
-"""
-Unit tests for AUTH_PERF instrumentation emitted by application code.
-"""
+"""Routine timings are diagnostic. Slow and failed connections remain visible."""
 
 import logging
-import re
-from unittest.mock import MagicMock, patch
+import runpy
+from unittest.mock import patch
+
+import pytest
+
+from src.Util import cache_manager, db_config
+from src.Util.db import db_enhanced
 
 
-AUTH_PERF_RE = re.compile(r"^AUTH_PERF\|db_connection\|\d+\.?\d*$")
+def test_cache_import_does_not_configure_root_logging():
+    with patch.object(logging, "basicConfig") as configure:
+        runpy.run_path(cache_manager.__file__)
+    configure.assert_not_called()
 
 
-def test_db_connection_emits_auth_perf_log(caplog):
-    """Calling get_connection emits a formatted AUTH_PERF db_connection line."""
-    from src.Util.db_config import get_connection
+@pytest.mark.parametrize(("level", "seconds", "expected"), [
+    (logging.INFO, 0.000581, []),
+    (logging.INFO, 0.099999, []),
+    (logging.DEBUG, 0.000581, [(logging.DEBUG, "AUTH_PERF|db_connection|0.581")]),
+    (logging.INFO, 0.100, [(logging.WARNING, "AUTH_PERF|db_connection|100.000")]),
+])
+def test_db_connection_timing(caplog, level, seconds, expected):
+    caplog.set_level(level)
+    with patch.object(db_config, "_pool") as pool, patch.object(db_config, "time") as clock:
+        clock.monotonic.side_effect = [0, seconds]
+        assert db_config.get_connection() is pool.connection.return_value
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == expected
 
+
+def test_db_failure_is_logged_once_and_propagated(caplog):
     caplog.set_level(logging.INFO)
+    failure = ConnectionError("private connection details")
+    with patch.object(db_config, "_pool") as pool:
+        pool.connection.side_effect = failure
+        with pytest.raises(ConnectionError) as exc:
+            db_config.get_connection()
+    assert exc.value is failure
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert "ConnectionError" in caplog.text
+    assert str(failure) not in caplog.text
 
-    with patch("src.Util.db_config.pymysql.connect", return_value=MagicMock()):
-        get_connection()
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(AUTH_PERF_RE.match(message) for message in messages)
+def test_routine_session_validation_is_quiet_at_info(caplog):
+    caplog.set_level(logging.INFO)
+    with patch.object(db_enhanced, "validate_access_session") as validate, patch.object(db_enhanced, "time") as clock:
+        clock.monotonic.side_effect = [0, 0.007299]
+        assert db_enhanced.validate_session("a.b.c") is validate.return_value
+    assert "AUTH_PERF" not in caplog.text

@@ -15,6 +15,7 @@ from datetime import datetime
 
 from src.Util.db_config import get_connection
 from src.Util.audit_session_id import audit_session_id
+from src.Util.auth_perf import log_auth_timing
 from src.Util.auth_constants import (
     BILLING_INTERNAL_ROUTE_PREFIX,
     BILLING_INTERNAL_PROJECT_ROUTE_PREFIX,
@@ -656,11 +657,10 @@ class APIAuditLogger:
                 conn.commit()
 
             logger.debug(f"Successfully logged API request: {audit_id}")
-            logger.info(f"AUTH_PERF|api_audit_log|{(time.monotonic() - t0) * 1000:.3f}")
+            log_auth_timing(logger, "api_audit_log", time.monotonic() - t0)
             return True
 
         except Exception as e:
-            logger.info(f"AUTH_PERF|api_audit_log|{(time.monotonic() - t0) * 1000:.3f}")
             logger.error(
                 f"Failed to log API request [audit_id={audit_id}, endpoint={endpoint_path}]: {e}",
                 exc_info=True,

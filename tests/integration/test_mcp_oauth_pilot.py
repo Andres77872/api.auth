@@ -633,6 +633,30 @@ async def test_independent_services_receive_identity_and_enforce_their_own_polic
     assert await introspect(pilot, external) == identity
 
 
+async def test_internal_resource_accepts_rotated_access_not_browser_or_refresh_tokens(pilot):
+    http = pilot.http
+    pair = await issue(pilot, scope=f"{PROJECT_SCOPE} {OFFLINE_SCOPE}")
+    initial = await call_tool(http, pair["access_token"])
+    assert initial.json()["result"]["structuredContent"]["project_hash"] == "project-a"
+    assert pilot.store.expire(pilot.issuer.key("access", pair["access_token"]), 0)
+
+    stale = await call_tool(http, pair["access_token"])
+    assert stale.status_code == 401
+    assert 'error="invalid_token"' in stale.headers["www-authenticate"]
+    assert ORIGIN + PRM_PATH in stale.headers["www-authenticate"]
+    request = {"grant_type": "refresh_token", "client_id": "codex-cli",
+               "refresh_token": pair["refresh_token"], "resource": RESOURCE}
+    endpoint = (await http.get("/.well-known/oauth-authorization-server")).json()["token_endpoint"]
+    response = await http.post(endpoint, data=request)
+    assert response.status_code == 200
+    renewed = response.json()
+    assert renewed["refresh_token"] != pair["refresh_token"]
+    for forbidden in (pair["access_token"], renewed["refresh_token"], pilot.pair.access_token):
+        assert (await call_tool(http, forbidden)).status_code == 401
+    reply = await call_tool(http, renewed["access_token"])
+    assert reply.json()["result"]["structuredContent"] == initial.json()["result"]["structuredContent"]
+
+
 async def test_refresh_rotation_replay_revocation_and_client_isolation(pilot):
     ext = pilot.resources["external"].audience
 

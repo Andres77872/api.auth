@@ -8,7 +8,7 @@ import pytest
 
 from tests.integration.mcp_catalog import temporary_bindings
 from fastapi import FastAPI
-from magic_auth_client import MagicAuthClient, MCPPolicy, MCPResource, ResourceMetadata
+from magic_auth_client import AccessDenied, MagicAuthClient, MCPPolicy, MCPResource, ResourceMetadata
 
 from src.mcp_auth import admin
 from src.mcp_auth.bindings import Binding, backfill, check_history
@@ -241,12 +241,75 @@ async def test_resource_ids_projection_never_authorizes_a_missing_pair(pilot):
     assert response.status_code == 302 and "invalid_target" in response.headers["location"]
 
 
-@pytest.mark.parametrize(("identifier", "registered", "callback"), [
+PUBLISHED_CLIENTS = [
     ("https://claude.ai/oauth/mcp-oauth-client-metadata", ["https://claude.ai/api/mcp/auth_callback"],
      "https://claude.ai/api/mcp/auth_callback"),
     ("https://chatgpt.com/oauth/codex/client.json", ["http://127.0.0.1/callback", "http://localhost/callback"],
      "http://127.0.0.1:51099/callback"),
-])
+]
+
+
+@pytest.mark.parametrize(("identifier", "registered", "callback"), PUBLISHED_CLIENTS)
+@pytest.mark.parametrize("admin_only", [False, True])
+async def test_discovered_token_endpoint_rotates_twice_after_access_expiry(
+    pilot, monkeypatch, identifier, registered, callback, admin_only
+):
+    """Use the real token endpoint and SDK verifier, with local test identities and storage."""
+    from src.Util import auth_lifecycle
+    from src.mcp_auth.config import OAuthClient
+
+    resource = replace(pilot.resources["external"], profiles=(PROFILE,), admin_only=admin_only)
+    pilot.resources["external"] = resource
+    link = Binding("bnd_reader", resource.resource_id, revision=2, profile=PROFILE)
+    pilot.clients[identifier] = OAuthClient(
+        identifier, tuple(registered), resource_ids=(resource.resource_id,), bindings=(link,)
+    )
+    if admin_only:
+        monkeypatch.setattr(auth_lifecycle, "_default_check_admin_project_access", lambda *_: True)
+        pilot.user.user_type = "admin"
+        session = auth_lifecycle.issue_platform_token_pair(user=pilot.user)
+        pilot.http.cookies.set("access_token", session.access_token)
+
+    metadata = (await pilot.http.get("/.well-known/oauth-authorization-server")).json()
+    assert metadata["issuer"] == ORIGIN
+    assert OFFLINE_SCOPE in metadata["scopes_supported"]
+    assert "refresh_token" in metadata["grant_types_supported"]
+    assert "S256" in metadata["code_challenge_methods_supported"]
+    code = await approved(
+        pilot.http, client_id=identifier, redirect_uri=callback, resource=resource.audience, scope=SCOPE
+    )
+    endpoint = metadata["token_endpoint"]
+    response = await pilot.http.post(endpoint, data=code)
+    assert response.status_code == 200
+    service = MCPResource(issuer=ORIGIN, resource_id=resource.resource_id, secret="external-secret")
+    policy = MCPPolicy(
+        ResourceMetadata(ORIGIN, resource.audience), "project-a", frozenset({PROFILE}),
+        roles=frozenset({"admin", "root"}) if admin_only else frozenset(),
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pilot.app)) as pool:
+        sdk = MagicAuthClient(http_client=pool)
+        pair = response.json()
+        for _ in range(2):
+            previous = pair
+            assert pilot.store.expire(pilot.issuer.key("access", previous["access_token"]), 0)
+            with pytest.raises(AccessDenied) as denied:
+                await sdk.verify_mcp_token(previous["access_token"], resource=service, policy=policy)
+            assert (denied.value.status, denied.value.reason) == (401, "invalid_token")
+            refreshed = await pilot.http.post(endpoint, data={
+                "grant_type": "refresh_token", "refresh_token": previous["refresh_token"],
+                "client_id": identifier, "resource": resource.audience,
+            })
+            assert refreshed.status_code == 200 and refreshed.headers["cache-control"] == "no-store"
+            pair = refreshed.json()
+            assert pair["refresh_token"] != previous["refresh_token"]
+            assert pair["access_token"] != previous["access_token"]
+            identity = await sdk.verify_mcp_token(pair["access_token"], resource=service, policy=policy)
+            assert identity.client_id == identifier and identity.sub == pilot.user.user_hash
+            assert identity.binding.id == link.id and identity.binding.revision == link.revision
+            assert identity.user_type == ("admin" if admin_only else None)
+
+
+@pytest.mark.parametrize(("identifier", "registered", "callback"), PUBLISHED_CLIENTS)
 @pytest.mark.real_db
 async def test_published_hosts_two_resources_login_renew_revoke(pilot, catalog_db, identifier, registered, callback):
     """Exercise the registered return conventions without following a redirect or contacting a host."""
