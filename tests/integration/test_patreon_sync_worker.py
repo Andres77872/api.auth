@@ -12,7 +12,7 @@ from __future__ import annotations
 import inspect
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,17 +125,16 @@ class FakePatreonSyncStore:
         self.completed_jobs.append(dict(kwargs))
         return {"status": kwargs.get("status", "completed"), **kwargs}
 
-    def purge_expired_patreon_proofs(self, **kwargs) -> dict[str, Any]:
-        self.purge_calls.append({"kind": "proofs", **kwargs})
-        return {"purged": 1}
-
-    def purge_expired_webhook_deliveries(self, **kwargs) -> dict[str, Any]:
-        self.purge_calls.append({"kind": "webhook_hashes", **kwargs})
-        return {"purged": 1}
-
-    def purge_expired_raw_payloads(self, **kwargs) -> dict[str, Any]:
-        self.purge_calls.append({"kind": "raw_payloads", **kwargs})
-        return {"purged": 1}
+    def run_patreon_retention_purge(self, **kwargs) -> dict[str, Any]:
+        """Same keyword contract and result row as ``db_patreon.run_patreon_retention_purge``."""
+        self.purge_calls.append(dict(kwargs))
+        return {
+            "proof_requests_purged": 2,
+            "webhook_delivery_hashes_purged": 3,
+            "raw_payloads_purged": 4,
+            "sync_jobs_purged": 0,
+            "history_retention_status": "link_snapshot_unlink_history_preserved_indefinitely",
+        }
 
     def delete_patreon_history(self, **kwargs) -> None:
         self.destructive_delete_attempts.append(dict(kwargs))
@@ -286,21 +285,23 @@ async def test_worker_records_heartbeat_after_one_shot_processing(fake_redis, mo
 
 
 @pytest.mark.asyncio
-async def test_retention_purge_preserves_history_and_caps_proofs_webhook_hashes_and_raw_payloads(fake_redis):
+async def test_retention_purge_passes_the_configured_windows_and_never_deletes_history(fake_redis):
     store = FakePatreonSyncStore()
     client = FakePatreonClient()
     worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
 
-    await _run_worker_once(worker, mode="retention_only", now=datetime(2026, 6, 15, tzinfo=timezone.utc))
+    run = await _run_worker_once(worker, mode="retention_only", now=datetime(2026, 6, 15, tzinfo=timezone.utc))
 
-    purge_kinds = {call["kind"] for call in store.purge_calls}
-    assert {"proofs", "webhook_hashes", "raw_payloads"} <= purge_kinds
+    assert store.purge_calls == [
+        {
+            "proof_retention_after_expiry_hours": 24,
+            "webhook_delivery_retention_days": 90,
+            "raw_payload_retention_days": 30,
+        }
+    ]
     assert not store.destructive_delete_attempts, "retention must never delete link/snapshot/unlink history"
 
-    proof_call = next(call for call in store.purge_calls if call["kind"] == "proofs")
-    webhook_call = next(call for call in store.purge_calls if call["kind"] == "webhook_hashes")
-    raw_payload_call = next(call for call in store.purge_calls if call["kind"] == "raw_payloads")
-    serialized_retention = str((proof_call, webhook_call, raw_payload_call)).lower()
-    assert "24" in serialized_retention or str(timedelta(hours=24)) in serialized_retention
-    assert "90" in serialized_retention
-    assert "30" in serialized_retention
+    (result,) = run.results
+    assert result.status == "completed"
+    assert (result.proof_requests_purged, result.webhook_delivery_hashes_purged, result.raw_payloads_purged) == (2, 3, 4)
+    assert [activity["event"] for activity in store.activities] == ["patreon_retention_purged"]

@@ -25,10 +25,6 @@ from src.Util.error_handler import (
     DatabaseError,
     InternalError,
     build_error_response,
-    get_http_exception_details,
-    create_validation_error,
-    create_not_found_error,
-    create_access_denied_error,
     create_weak_password_error,
     mask_debug_param,
 )
@@ -315,42 +311,21 @@ class TestSpecificExceptions:
         assert exc.error_code == ErrorCode.INTERNAL_ERROR
 
 
-# ─── Helper functions ───────────────────────────────────────────────────────
+# ─── log_error ──────────────────────────────────────────────────────────────
 
-class TestHelperFunctions:
-    def test_create_validation_error(self):
-        exc = create_validation_error("email", "Invalid format", "bad@email")
-        assert isinstance(exc, ValidationError)
-        assert "email" in exc.message
-        assert exc.details["field"] == "email"
+class TestLogError:
+    def test_unexpected_exception_is_logged_sanitized_with_traceback_and_context(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(error_handler_module.logger, "error", lambda *args, **kwargs: calls.append((args, kwargs)))
 
-    def test_create_not_found_error_user(self):
-        exc = create_not_found_error("user", "usr-550e8400-e29b-41d4-a716-446655440000")
-        assert isinstance(exc, NotFoundError)
-        assert exc.error_code == ErrorCode.USER_NOT_FOUND
-        assert "usr-[550e]...[0000]" in exc.message
+        error_handler_module.log_error(
+            RuntimeError("lookup failed for usr-550e8400-e29b-41d4-a716-446655440000"),
+            {"operation": "unit"},
+        )
 
-    def test_create_not_found_error_project(self):
-        exc = create_not_found_error("project", "proj-abc")
-        assert exc.error_code == ErrorCode.PROJECT_NOT_FOUND
-
-    def test_create_not_found_error_unknown_resource(self):
-        exc = create_not_found_error("widget", "wid-123")
-        assert exc.error_code == ErrorCode.RESOURCE_NOT_FOUND
-
-    def test_create_access_denied_error_project(self):
-        exc = create_access_denied_error("project", "read", "proj-abc")
-        assert isinstance(exc, AuthorizationError)
-        assert exc.error_code == ErrorCode.PROJECT_ACCESS_DENIED
-        assert "read" in exc.message
-
-    def test_create_access_denied_error_group(self):
-        exc = create_access_denied_error("group", "delete", "ug-abc")
-        assert exc.error_code == ErrorCode.GROUP_ACCESS_DENIED
-
-    def test_create_access_denied_error_unknown_resource(self):
-        exc = create_access_denied_error("resource", "access")
-        assert exc.error_code == ErrorCode.ACCESS_DENIED
+        ((message,), kwargs), = calls
+        assert message == "Unexpected error: lookup failed for usr-[550e]...[0000]"
+        assert kwargs == {"exc_info": True, "extra": {"operation": "unit"}}
 
 
 # ─── build_error_response ───────────────────────────────────────────────────
@@ -379,21 +354,6 @@ class TestBuildErrorResponse:
         result = build_error_response(exc)
         assert "details" in result["error"]
         assert result["error"]["details"]["error_type"] == "ValueError"
-
-
-# ─── get_http_exception_details ─────────────────────────────────────────────
-
-class TestGetHttpExceptionDetails:
-    def test_returns_status_code_and_dict(self):
-        exc = AppException(
-            message="HTTP error",
-            error_code=ErrorCode.INTERNAL_ERROR,
-            category=ErrorCategory.INTERNAL,
-            status_code=503,
-        )
-        status, detail = get_http_exception_details(exc)
-        assert status == 503
-        assert detail["status"] == "error"
 
 
 # ─── _extract_function_context ──────────────────────────────────────────────

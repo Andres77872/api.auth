@@ -38,7 +38,7 @@ def _event(filename: str) -> dict[str, Any]:
 
 def _classify(module: ModuleType, event: dict[str, Any]) -> Any:
     last_error: TypeError | None = None
-    for name in ("classify_stripe_event", "classify_event", "classify_webhook_event"):
+    for name in ("classify_stripe_event",):
         func = getattr(module, name, None)
         if not callable(func):
             continue

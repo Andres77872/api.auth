@@ -199,27 +199,3 @@ class JWTTokenHandler:
         request.
         """
         return JWTTokenHandler._decode_typed_token(token, ACCESS_TOKEN_TYPE, verify_exp=False)
-
-    @staticmethod
-    def extract_session_id(token: str) -> Any:
-        payload = JWTTokenHandler.decode_access_token(token)
-        return payload.get("session_id")
-
-    @staticmethod
-    def extract_user_hash(token: str) -> str:
-        payload = JWTTokenHandler.decode_access_token(token)
-        return payload.get("user_hash")
-
-    @staticmethod
-    def extract_collection(token: str) -> Optional[str]:
-        payload = JWTTokenHandler.decode_access_token(token)
-        return payload.get("collection")
-
-    @staticmethod
-    def validate_token_structure(token: str) -> bool:
-        try:
-            unverified_payload = jwt.decode(token, options={"verify_signature": False})
-            required_fields = BASE_REQUIRED_JWT_CLAIMS + AUTH_REQUIRED_JWT_CLAIMS
-            return all(field in unverified_payload for field in required_fields)
-        except Exception:
-            return False

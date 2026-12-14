@@ -127,10 +127,6 @@ def provider_ref_fingerprint(*, digest: bytes | bytearray | memoryview | None = 
     return fingerprint_from_digest(digest if digest is not None else hmac_digest)  # type: ignore[arg-type]
 
 
-def fingerprint_provider_ref(**kwargs: Any) -> str:
-    return fingerprint_from_digest(hmac_provider_ref(**kwargs))
-
-
 def encrypt_provider_ref(
     *,
     raw_ref: str | None = None,
@@ -250,7 +246,6 @@ __all__ = [
     "decrypt_provider_ref",
     "encrypt_provider_ref",
     "fingerprint_from_digest",
-    "fingerprint_provider_ref",
     "hmac_provider_ref",
     "provider_ref_evidence",
     "provider_ref_fingerprint",

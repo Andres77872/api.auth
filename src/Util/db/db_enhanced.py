@@ -66,15 +66,6 @@ def is_admin_user(user_id: str) -> bool:
         raise
 
 
-def is_consumer_user(user_id: str) -> bool:
-    """Check if user is a consumer user"""
-    try:
-        return get_user_type(user_id) == "consumer"
-    except Exception:
-        logger.error(f"is_consumer_user: DB error for user_id={user_id}", exc_info=True)
-        raise
-
-
 def check_admin_project_access(user_id: str, project_id: str) -> bool:
     """Check if admin user has access to specific project (supports multiple projects)"""
     try:

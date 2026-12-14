@@ -8,7 +8,6 @@ with UUID masking and detailed error descriptions.
 import logging
 import re
 from typing import Callable, TypeVar, Any, Optional, Dict, Tuple
-from functools import wraps
 import pymysql
 from redis.exceptions import RedisError
 from starlette.exceptions import HTTPException
@@ -20,9 +19,7 @@ from src.Util.error_handler import (
     ConflictError,
     InternalError,
     ErrorCode,
-    mask_uuid,
     sanitize_error_message,
-    log_error
 )
 
 logger = logging.getLogger(__name__)
@@ -345,89 +342,4 @@ def handle_db_operation(
             },
             original_error=e,
             error_context=error_context
-        )
-
-
-def db_operation(error_context: Optional[str] = None, not_found_message: Optional[str] = None):
-    """
-    Decorator for database operations with standardized error handling.
-    
-    Usage:
-        @db_operation(error_context="user creation")
-        def create_user(username: str) -> User:
-            # database operation
-            return user
-    
-    Args:
-        error_context: Context description for error messages
-        not_found_message: Custom message for not found scenarios
-        
-    Returns:
-        Decorated function
-    """
-    def decorator(func: Callable[..., T]) -> Callable[..., T]:
-        @wraps(func)
-        def wrapper(*args, **kwargs) -> T:
-            return handle_db_operation(
-                lambda: func(*args, **kwargs),
-                error_context=error_context or func.__name__,
-                not_found_message=not_found_message
-            )
-        return wrapper
-    return decorator
-
-
-def safe_db_operation(func: Callable[..., T], *args, **kwargs) -> Optional[T]:
-    """
-    Execute a database operation safely, returning None on error instead of raising.
-    
-    Use this for non-critical operations where errors should be logged but not propagated.
-    
-    Args:
-        func: Function to execute
-        *args: Positional arguments for the function
-        **kwargs: Keyword arguments for the function
-        
-    Returns:
-        Function result or None on error
-    """
-    try:
-        return func(*args, **kwargs)
-    except Exception as e:
-        log_error(e, {"operation": func.__name__})
-        return None
-
-
-def validate_uuid_format(uuid_str: str, resource_type: str) -> None:
-    """
-    Validate UUID format and raise appropriate error if invalid.
-    
-    Args:
-        uuid_str: UUID string to validate
-        resource_type: Type of resource (for error message)
-        
-    Raises:
-        ValidationError: If UUID format is invalid
-    """
-    from src.Util.error_handler import ValidationError
-    
-    if not uuid_str:
-        raise ValidationError(
-            message=f"Invalid {resource_type} identifier: empty value",
-            error_code=ErrorCode.INVALID_UUID,
-            details={"resource_type": resource_type}
-        )
-    
-    # Basic UUID format validation
-    import re
-    uuid_pattern = r'^[a-z]+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    if not re.match(uuid_pattern, uuid_str, re.IGNORECASE):
-        masked = mask_uuid(uuid_str)
-        raise ValidationError(
-            message=f"Invalid {resource_type} identifier format: {masked}",
-            error_code=ErrorCode.INVALID_UUID,
-            details={
-                "resource_type": resource_type,
-                "provided_value": masked
-            }
         )

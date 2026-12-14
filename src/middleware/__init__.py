@@ -13,7 +13,6 @@ from src.middleware.authentication import (
     verify_root_access,
     verify_project_access,
     require_permission,
-    optional_auth,
     security
 )
 from src.middleware.error_handler import register_exception_handlers
@@ -32,7 +31,6 @@ __all__ = [
     'verify_root_access',
     'verify_project_access',
     'require_permission',
-    'optional_auth',
     'security',
     
     # Error handler registration

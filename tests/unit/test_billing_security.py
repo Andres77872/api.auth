@@ -223,7 +223,7 @@ def test_s2s_idempotency_key_hashing_is_scope_bound_and_never_uses_raw_consumer_
 
     result = _call_named(
         module,
-        ("hash_s2s_idempotency_key", "derive_s2s_idempotency_hash", "billing_idempotency_hmac"),
+        ("hash_s2s_idempotency_key",),
         (
             {
                 "route": "checkout",
@@ -247,7 +247,7 @@ def test_s2s_idempotency_key_hashing_is_scope_bound_and_never_uses_raw_consumer_
 
     request_hash = _call_named(
         module,
-        ("canonical_request_hash", "hash_canonical_request", "canonical_billing_request_hash"),
+        ("canonical_request_hash",),
         ({"payload": request}, {"body": request}, {"canonical_json": encoded_request}),
     )
     request_hash_text = request_hash.hex() if isinstance(request_hash, bytes) else str(request_hash)

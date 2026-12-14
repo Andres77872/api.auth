@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
 
@@ -277,6 +278,29 @@ def test_worker_starts_without_a_creator_token_when_sync_is_disabled():
     with patch("src.workers.patreon_sync_worker.SystemMetrics.record_patreon_worker_heartbeat", return_value=True):
         result = asyncio.run(worker.run_once())
     assert result.results[0].status == "disabled"
+
+
+@pytest.mark.parametrize(
+    ("status", "expires_in_days", "expected"),
+    [
+        (None, None, True),
+        ("revoked", 60, True),
+        ("active", 1, True),
+        ("active", 60, False),
+    ],
+    ids=["no-stored-state", "not-active", "inside-refresh-margin", "outside-refresh-margin"],
+)
+def test_creator_token_refresh_is_due_ahead_of_expiry(status, expires_in_days, expected):
+    """The default margin is 7 days; the stored expiry is a naive UTC ``DATETIME``."""
+
+    row = None
+    if status is not None:
+        expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=expires_in_days)
+        row = {"status": status, "expires_at": expires_at}
+    db = _FakeDb()
+    db.get_patreon_provider_token_state = lambda: row
+
+    assert _worker(db, _FakePatreon([]))._creator_token_refresh_due() is expected
 
 
 def test_complete_sweep_downgrades_linked_members_patreon_no_longer_returns():

@@ -17,7 +17,7 @@ Definitions: `schemas/stored_procedures/07_sessions_analytics.sql` (API audit),
 | `sp_count_audit_logs` | `p_user_id`, `p_project_id`, `p_endpoint_path`, `p_http_method`, `p_status_code`, `p_is_success`, `p_security_event`, `p_days` | Yes — audit logs, export |
 | `sp_get_audit_statistics` | `p_days` | Yes — statistics |
 | `sp_get_security_events` | `p_limit`, `p_offset`, `p_days` | Yes — security events |
-| `sp_get_failed_requests` | `p_limit`, `p_offset`, `p_days` | No route (wrapper `get_failed_requests` exists) |
+| `sp_get_failed_requests` | `p_limit`, `p_offset`, `p_days` | No |
 | `sp_get_user_api_activity_summary` | `p_user_id`, `p_days` | Yes — user activity |
 | `sp_log_activity` | `p_activity_log_id`, `p_user_id`, `p_activity_code`, `p_details`, `p_project_id`, `p_user_group_id`, `p_target_user_id`, `p_ip_address`, `p_user_agent`, `p_metadata` | Yes — `ActivityLogger.log_activity` |
 | `sp_get_activity_logs` | `p_limit`, `p_offset`, `p_user_id`, `p_project_id`, `p_activity_code`, `p_days`, `p_search` | Yes — activity feed, user activity, export |

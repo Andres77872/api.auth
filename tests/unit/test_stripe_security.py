@@ -52,12 +52,7 @@ def _expected_signature(raw_body: bytes, timestamp: int, secret: str) -> str:
 
 def _verify(module: ModuleType, raw_body: bytes, signature_header: str | None, *, now: int | None = None) -> Any:
     last_error: TypeError | None = None
-    for name in (
-        "verify_stripe_webhook_signature",
-        "construct_verified_stripe_event",
-        "verify_webhook_event",
-        "construct_event",
-    ):
+    for name in ("verify_stripe_webhook_signature",):
         func = getattr(module, name, None)
         if not callable(func):
             continue

@@ -213,18 +213,6 @@ def generate_oauth_material() -> OAuthMaterial:
     )
 
 
-def constant_time_equals(left: str | bytes | None, right: str | bytes | None) -> bool:
-    """Compare OAuth secrets without timing-short-circuit semantics."""
-
-    if left is None or right is None:
-        return False
-    if isinstance(left, str):
-        left = left.encode("utf-8")
-    if isinstance(right, str):
-        right = right.encode("utf-8")
-    return hmac.compare_digest(left, right)
-
-
 def fingerprint_oauth_value(value: str | bytes | None, *, length: int = 12) -> str:
     """Return a short non-reversible fingerprint for logs/audit/activity."""
 
@@ -593,7 +581,6 @@ __all__ = [
     "OAuthStateStore",
     "OAuthStateStoreUnavailable",
     "build_pkce_s256_challenge",
-    "constant_time_equals",
     "consume_state",
     "create_state",
     "fingerprint_oauth_value",

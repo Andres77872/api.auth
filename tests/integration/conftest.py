@@ -424,7 +424,7 @@ class DBPatcher:
         "get_user_permission_sources",
         # Audit analytics
         "get_audit_logs", "count_audit_logs", "get_audit_statistics",
-        "get_security_events", "get_failed_requests", "get_user_api_activity_summary",
+        "get_security_events", "get_user_api_activity_summary",
         "get_user_by_id",
     ] + OAUTH_EXTERNAL_ACCOUNT_PATCHES
 

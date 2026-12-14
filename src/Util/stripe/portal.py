@@ -71,10 +71,6 @@ def validate_restricted_portal_configuration(configuration: Mapping[str, Any] | 
     return True
 
 
-def assert_portal_plan_changes_disabled(configuration: Mapping[str, Any] | Any) -> bool:
-    return validate_restricted_portal_configuration(configuration)
-
-
 def create_portal_session(
     *,
     customer: BillingCustomerOperationalRef,
@@ -123,7 +119,6 @@ def create_portal_session(
 __all__ = [
     "StripePortalConfigurationError",
     "StripePortalError",
-    "assert_portal_plan_changes_disabled",
     "create_portal_session",
     "validate_restricted_portal_configuration",
 ]

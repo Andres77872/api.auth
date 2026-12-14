@@ -91,7 +91,7 @@ These are the rows, with the same flags, that the reserved-name check reads
 `sp_global_get_permission_group_permissions`), so a role cannot grant a reserved name that the check
 does not see. If the lookup fails, the consumer gets an empty list rather than an error.
 
-API-key requests resolve the owner the same way (`verify_api_key` in
+API-key requests resolve the owner the same way (`validate_api_key_context` in
 `src/middleware/authentication.py`).
 
 ### When changes take effect

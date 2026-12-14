@@ -170,18 +170,6 @@ def sanitize_billing_sensitive_text(value: Any) -> str:
     return sanitized
 
 
-def sanitize_stripe_sensitive_text(value: Any) -> str:
-    return sanitize_billing_sensitive_text(value)
-
-
-def redact_billing_sensitive_text(value: Any) -> str:
-    return sanitize_billing_sensitive_text(value)
-
-
-def redact_sensitive_text(value: Any) -> str:
-    return sanitize_billing_sensitive_text(value)
-
-
 def redact_billing_sensitive_data(value: Any, *, _key: Any = None) -> Any:
     if is_dataclass(value):
         value = asdict(value)
@@ -208,18 +196,6 @@ def redact_billing_sensitive_data(value: Any, *, _key: Any = None) -> Any:
             return value
         return sanitize_billing_sensitive_text(value)
     return value
-
-
-def redact_billing_payload(value: Any) -> Any:
-    return redact_billing_sensitive_data(value)
-
-
-def filter_billing_sensitive_data(value: Any) -> Any:
-    return redact_billing_sensitive_data(value)
-
-
-def redact_sensitive_data(value: Any) -> Any:
-    return redact_billing_sensitive_data(value)
 
 
 def _iter_mapping_items(value: Any):
@@ -273,18 +249,6 @@ def assert_no_billing_forbidden_fields(value: Any) -> None:
     assert_billing_dto_is_safe(value)
 
 
-def scrub_billing_log_payload(value: Any) -> Any:
-    return redact_billing_sensitive_data(value)
-
-
-def scrub_billing_error(value: Any) -> Any:
-    return redact_billing_sensitive_data(value)
-
-
-def scrub_billing_metric_label(value: Any) -> str:
-    return sanitize_billing_sensitive_text(value)
-
-
 __all__ = [
     "BILLING_FORBIDDEN_RESPONSE_FIELD_NAMES",
     "BILLING_OPAQUE_CONSUMER_FIELDS",
@@ -296,16 +260,7 @@ __all__ = [
     "REDACTED",
     "assert_billing_dto_is_safe",
     "assert_no_billing_forbidden_fields",
-    "filter_billing_sensitive_data",
     "is_billing_sensitive_field",
-    "redact_billing_payload",
     "redact_billing_sensitive_data",
-    "redact_billing_sensitive_text",
-    "redact_sensitive_data",
-    "redact_sensitive_text",
     "sanitize_billing_sensitive_text",
-    "sanitize_stripe_sensitive_text",
-    "scrub_billing_error",
-    "scrub_billing_log_payload",
-    "scrub_billing_metric_label",
 ]

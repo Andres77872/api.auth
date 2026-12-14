@@ -28,7 +28,6 @@ from src.Util.db.db_enhanced import (
     validate_session,
     is_root_user,
     is_admin_user,
-    is_consumer_user,
     check_admin_project_access,
 )
 # Import project group management functions
@@ -56,7 +55,6 @@ from src.Util.db.db_audit_analytics import (
     count_audit_logs,
     get_audit_statistics,
     get_security_events,
-    get_failed_requests,
     get_user_api_activity_summary,
 )
 # Import user group management functions
@@ -253,53 +251,6 @@ def get_user_type_info(user_id: str) -> dict:
     )
 
 
-def check_user_type_permission(user_id: str, operation: str, project_id: str = None) -> bool:
-    """
-    Check if user has permission for operation based on their user type.
-    
-    Args:
-        user_id: User ID
-        operation: Operation to check (e.g., 'admin', 'manage_users', 'read')
-        project_id: Project ID (required for admin and consumer users)
-        
-    Returns:
-        Boolean indicating permission (False on error)
-        
-    Raises:
-        DatabaseError: On database operation errors
-        
-    Note:
-        Returns False on error to prevent unauthorized access.
-    """
-    def _check():
-        user_type = get_user_type(user_id)
-
-        # Root users can do anything
-        if user_type == "root":
-            return True
-
-        # Admin users can do admin operations in their assigned project
-        elif user_type == "admin":
-            if not project_id:
-                return False
-            return check_admin_project_access(user_id, project_id)
-
-        # Consumer users follow global role permissions
-        elif user_type == "consumer":
-            # Global role system - no project context needed for permission checks
-            # Import global role functions
-            from src.Util.db.db_global_roles import check_user_has_permission
-            return check_user_has_permission(user_id, operation)
-
-        return False
-    
-    return handle_db_operation(
-        _check,
-        error_context=f"check_user_type_permission(user_id={user_id}, operation={operation})",
-        default_return=False
-    )
-
-
 # =================== USER TYPE AWARE SESSION MANAGEMENT ===================
 
 
@@ -315,10 +266,8 @@ __all__ = [
     # User type functions
     'is_root_user',
     'is_admin_user',
-    'is_consumer_user',
     'check_admin_project_access',
     'get_user_type_info',
-    'check_user_type_permission',
     # User management
     'create_root_user',
     'create_admin_user',
@@ -423,7 +372,6 @@ __all__ = [
     'count_audit_logs',
     'get_audit_statistics',
     'get_security_events',
-    'get_failed_requests',
     'get_user_api_activity_summary',
     
     # Permission Assignment System

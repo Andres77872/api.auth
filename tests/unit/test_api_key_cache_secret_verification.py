@@ -7,7 +7,7 @@ APIKEY_TTL seconds after one legitimate call.
 
 Both consumers of the shared cache entry are exercised:
 - ``validate_api_key_context`` (POST /auth/validate-api-key, /auth/oauth/init,
-  /auth/oauth/providers, and the ``verify_api_key`` dependency)
+  /auth/oauth/providers)
 - ``AuthContextMiddleware._extract_api_key_context`` (request.state population)
 """
 

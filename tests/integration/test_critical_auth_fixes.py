@@ -2,7 +2,7 @@
 Critical Auth Contract Fixes — Regression Tests (G1–G14)
 
 Traceability: Spec §6, Design §Testing Strategy, Proposal §Regression-Avoidance
-Coverage: Fix 1 (session schema), Fix 2 (optional_auth), Fix 3 (authz checkers),
+Coverage: Fix 1 (session schema), Fix 3 (authz checkers),
           Fix 4 (secondary permission swallows)
 Type: Integration-level — mocks infrastructure at the boundary, NOT the function under test.
 """
@@ -50,126 +50,12 @@ def mock_fakeredis():
 
 
 # =============================================================================
-# G2 — optional_auth: Redis failure returns 500 (not None)
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_optional_auth_redis_failure_returns_500():
-    """
-    G2 (RED → GREEN): When validate_session() raises (Redis down),
-    optional_auth() must raise HTTPException(500), NOT return None.
-
-    Should FAIL before Fix 2 (silent None).
-    Should PASS after Fix 2.
-    """
-    from src.middleware.authentication import optional_auth
-    from fastapi import HTTPException
-
-    # Mock credentials with a real-looking token
-    creds = MagicMock()
-    creds.credentials = "test-token-abcdef123456"
-
-    # Patch validate_session to raise InternalError (simulating Redis down)
-    with patch("src.middleware.authentication.validate_session",
-               side_effect=InternalError("Redis connection failed")), \
-         patch("src.middleware.authentication.logger") as mock_logger:
-
-        with pytest.raises(HTTPException) as exc_info:
-            await optional_auth(creds)
-
-        # Verify it's a 500 error
-        assert exc_info.value.status_code == 500, (
-            f"G2 FAIL (RED): Expected HTTPException(500), "
-            f"got {exc_info.value.status_code}"
-        )
-        assert "Authentication system error" in str(exc_info.value.detail), (
-            f"G2 FAIL: Expected 'Authentication system error' in detail, "
-            f"got '{exc_info.value.detail}'"
-        )
-
-        # Infrastructure failures are observable, but credential material must
-        # never be copied into log messages, even in truncated form.
-        mock_logger.warning.assert_called_once()
-        args, kwargs = mock_logger.warning.call_args
-        log_msg = args[0]
-        assert creds.credentials not in str(mock_logger.warning.call_args)
-        assert creds.credentials[:8] not in str(mock_logger.warning.call_args)
-        assert "optional_auth" in log_msg, (
-            f"G2 FAIL: Logger warning should contain 'optional_auth', "
-            f"got: {log_msg}"
-        )
-        assert kwargs == {"exc_info": True}
-
-
-# =============================================================================
-# G14 — optional_auth: Malformed/invalid JWT returns None (not 500)
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_optional_auth_malformed_jwt_returns_none(mock_fakeredis):
-    """
-    G14: Invalid/malformed JWT string → optional_auth() returns None (NOT 500).
-    validate_session() treats the token as an opaque Redis key lookup,
-    not JWT decoding. A key miss returns None naturally.
-
-    Should PASS before AND after Fix 2 (malformed JWT never reaches except block).
-    """
-    from src.middleware.authentication import optional_auth
-
-    creds = MagicMock()
-    creds.credentials = "this.is.not.a.valid.jwt.its.garbage"
-
-    # Redis has no session for this token — validate_session() returns None
-    # via a natural Redis key miss (key doesn't exist), NOT via an exception.
-    result = await optional_auth(creds)
-
-    assert result is None, (
-        f"G14 FAIL: Expected None for malformed JWT, got {result}"
-    )
-    # No HTTPException raised — the malformed-JWT path is a normal key miss
-
-
-# =============================================================================
-# G2 variant — Logger assertion in optional_auth
-# =============================================================================
-
-@pytest.mark.asyncio
-async def test_optional_auth_logs_warning_without_token_material_on_failure():
-    """
-    G2 (logger variant): Verify logger.warning records the failed subsystem
-    without copying raw or truncated session credentials.
-    """
-    from src.middleware.authentication import optional_auth
-    from fastapi import HTTPException
-
-    creds = MagicMock()
-    creds.credentials = "abcdef123456token"
-
-    with patch("src.middleware.authentication.validate_session",
-               side_effect=InternalError("Redis down")), \
-         patch("src.middleware.authentication.logger") as mock_logger:
-
-        with pytest.raises(HTTPException):
-            await optional_auth(creds)
-
-        mock_logger.warning.assert_called_once()
-        args, kwargs = mock_logger.warning.call_args
-        log_msg = args[0]
-        rendered_call = str(mock_logger.warning.call_args)
-        assert "optional_auth" in log_msg
-        assert creds.credentials not in rendered_call
-        assert creds.credentials[:8] not in rendered_call
-        assert kwargs == {"exc_info": True}
-
-
-# =============================================================================
 # G8 — User-type checkers return False on non-matching types (NOT exceptions)
 # =============================================================================
 
 @pytest.mark.parametrize("checker_name,user_type_return,expected", [
     ("is_root_user", "admin", False),
     ("is_admin_user", "root", False),
-    ("is_consumer_user", "admin", False),
 ])
 def test_user_type_checkers_return_false_on_mismatch(checker_name, user_type_return, expected):
     """
@@ -178,16 +64,14 @@ def test_user_type_checkers_return_false_on_mismatch(checker_name, user_type_ret
 
     G8a: is_root_user(consumer_id) → False
     G8b: is_admin_user(root_id) → False
-    G8c: is_consumer_user(admin_id) → False
 
     Should PASS before AND after Fix 3.
     """
-    from src.Util.db.db_enhanced import is_root_user, is_admin_user, is_consumer_user
+    from src.Util.db.db_enhanced import is_root_user, is_admin_user
 
     checker_map = {
         "is_root_user": is_root_user,
         "is_admin_user": is_admin_user,
-        "is_consumer_user": is_consumer_user,
     }
     checker = checker_map[checker_name]
 
@@ -378,53 +262,6 @@ def test_auth_context_logs_on_permission_failure():
             f"got exc_info={log_kwargs.get('exc_info')}"
         )
 
-
-# =============================================================================
-# G12 — db/__init__.py inner try/except removed (dead code cleanup)
-# =============================================================================
-
-def test_init_py_inner_try_except_removed():
-    """
-    G12 (RED → GREEN): When check_user_has_permission() raises DatabaseError
-    inside check_user_type_permission(), the inner try/except must be removed
-    so the exception propagates to handle_db_operation, which logs and
-    returns False via default_return=False.
-
-    Before fix: inner try/except catches silently → handle_db_operation
-    never sees the exception → no log.
-    After fix: exception propagates to handle_db_operation → logs warning
-    with exc_info=True → returns False.
-    """
-    from src.Util.db import check_user_type_permission
-
-    # Patch: get_user_type returns consumer, check_user_has_permission raises
-    # check_user_has_permission is imported inline from db_global_roles
-    with patch("src.Util.db.get_user_type", return_value="consumer"), \
-         patch("src.Util.db.db_global_roles.check_user_has_permission",
-               side_effect=DatabaseError("Global roles DB failed")), \
-         patch("src.Util.db_error_wrapper.logger") as mock_wrapper_logger:
-
-        result = check_user_type_permission("99", "read")
-
-        # Must return False (via handle_db_operation default_return=False)
-        assert result is False, (
-            f"G12 FAIL: Expected False from handle_db_operation, got {result}"
-        )
-
-        # handle_db_operation MUST have logged a warning
-        # (Before fix: inner try/except caught silently — no log)
-        # (After fix: inner try/except removed — handle_db_operation logs)
-        mock_wrapper_logger.warning.assert_called_once()
-        _, log_kwargs = mock_wrapper_logger.warning.call_args
-        assert log_kwargs.get("exc_info") is True, (
-            "G12 FAIL: handle_db_operation must log with exc_info=True, "
-            f"got exc_info={log_kwargs.get('exc_info')}"
-        )
-        # Verify the log message references check_user_type_permission
-        assert "check_user_type_permission" in mock_wrapper_logger.warning.call_args[0][0], (
-            "G12 FAIL: log message must include the error context "
-            "'check_user_type_permission'"
-        )
 
 
 # =============================================================================

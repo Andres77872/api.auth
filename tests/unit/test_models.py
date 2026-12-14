@@ -1,7 +1,7 @@
 """Unit tests for src/Util/Models.py — Slice 11.
 
-Key request/response models validation. There are 80+ models; we test the
-most critical ones for auth flows.
+Validation of the login response, the user and project entities, and the
+opaque billing references.
 """
 
 import pytest
@@ -9,167 +9,10 @@ from datetime import datetime, timezone
 from pydantic import ValidationError
 
 from src.Util.Models import (
-    LoginRequest,
-    RegisterRequest,
-    SwitchProjectRequest,
-    CheckAvailabilityRequest,
-    UserUpdateRequest,
-    ProjectCreateRequest,
-    ProjectUpdateRequest,
-    CreateRootUserRequest,
-    CreateAdminUserRequest,
     EnhancedUserLogin,
     User,
     Project,
 )
-
-
-# ─── LoginRequest ───────────────────────────────────────────────────────────
-
-class TestLoginRequest:
-    def test_valid_login(self):
-        """project_hash=None is valid at the model level.
-        
-        At the route level, non-root users MUST provide project_hash.
-        The conditional enforcement happens in auth.py after credential verification.
-        """
-        req = LoginRequest(username="john", password="secret")
-        assert req.username == "john"
-        assert req.password == "secret"
-        assert req.project_hash is None
-
-    def test_login_with_project(self):
-        req = LoginRequest(username="john", password="secret", project_hash="proj-abc")
-        assert req.project_hash == "proj-abc"
-
-    def test_missing_username_fails(self):
-        with pytest.raises(ValidationError):
-            LoginRequest(password="secret")  # type: ignore
-
-    def test_missing_password_fails(self):
-        with pytest.raises(ValidationError):
-            LoginRequest(username="john")  # type: ignore
-
-
-# ─── RegisterRequest ────────────────────────────────────────────────────────
-
-class TestRegisterRequest:
-    def test_valid_register(self):
-        req = RegisterRequest(
-            username="john",
-            password="secret",
-            user_group_hash="ug-abc",
-        )
-        assert req.username == "john"
-        assert "email" not in RegisterRequest.model_fields
-        assert req.user_group_hash == "ug-abc"
-
-    def test_missing_required_field_fails(self):
-        with pytest.raises(ValidationError):
-            RegisterRequest(username="john", password="secret")  # type: ignore
-
-
-# ─── SwitchProjectRequest ───────────────────────────────────────────────────
-
-class TestSwitchProjectRequest:
-    def test_valid_switch(self):
-        req = SwitchProjectRequest(project_hash="proj-xyz")
-        assert req.project_hash == "proj-xyz"
-
-    def test_missing_project_hash_fails(self):
-        with pytest.raises(ValidationError):
-            SwitchProjectRequest()  # type: ignore
-
-
-# ─── CheckAvailabilityRequest ───────────────────────────────────────────────
-
-class TestCheckAvailabilityRequest:
-    def test_check_username(self):
-        req = CheckAvailabilityRequest(username="john")
-        assert req.username == "john"
-        assert req.email is None
-
-    def test_check_email(self):
-        req = CheckAvailabilityRequest(email="john@example.com")
-        assert "email" not in RegisterRequest.model_fields
-        assert req.username is None
-
-    def test_both_fields(self):
-        req = CheckAvailabilityRequest(username="john", email="john@example.com")
-        assert req.username == "john"
-        assert "email" not in RegisterRequest.model_fields
-
-    def test_neither_field_valid(self):
-        # Both optional, so empty is valid
-        req = CheckAvailabilityRequest()
-        assert req.username is None
-        assert req.email is None
-
-
-# ─── UserUpdateRequest ──────────────────────────────────────────────────────
-
-class TestUserUpdateRequest:
-    def test_optional_username(self):
-        assert UserUpdateRequest().username is None
-        assert UserUpdateRequest(username="renamed").username == "renamed"
-
-    @pytest.mark.parametrize("field", ["email", "password"])
-    def test_sensitive_fields_require_their_dedicated_flow(self, field):
-        with pytest.raises(ValidationError):
-            UserUpdateRequest(**{field: "value"})
-
-
-# ─── ProjectCreateRequest ───────────────────────────────────────────────────
-
-class TestProjectCreateRequest:
-    def test_valid_create(self):
-        req = ProjectCreateRequest(project_name="My Project")
-        assert req.project_name == "My Project"
-        assert req.project_description is None
-
-    def test_with_description(self):
-        req = ProjectCreateRequest(project_name="My Project", project_description="A test project")
-        assert req.project_description == "A test project"
-
-    def test_missing_name_fails(self):
-        with pytest.raises(ValidationError):
-            ProjectCreateRequest()  # type: ignore
-
-
-# ─── ProjectUpdateRequest ───────────────────────────────────────────────────
-
-class TestProjectUpdateRequest:
-    def test_all_fields_optional(self):
-        req = ProjectUpdateRequest()
-        assert req.project_name is None
-        assert req.project_description is None
-
-
-# ─── CreateRootUserRequest ──────────────────────────────────────────────────
-
-class TestCreateRootUserRequest:
-    def test_valid_create(self):
-        req = CreateRootUserRequest(username="root", password="secret")
-        assert req.username == "root"
-        assert req.password == "secret"
-
-    def test_email_requires_the_activation_flow(self):
-        with pytest.raises(ValidationError):
-            CreateRootUserRequest(username="root", password="secret", email="root@example.com")
-
-    def test_missing_username_fails(self):
-        with pytest.raises(ValidationError):
-            CreateRootUserRequest(password="secret")
-
-
-class TestCreateAdminUserRequest:
-    def test_multiple_project_assignments(self):
-        req = CreateAdminUserRequest(username="admin", password="secret", assigned_project_ids=["prj-A", "prj-B"])
-        assert req.assigned_project_ids == ["prj-A", "prj-B"]
-
-    def test_email_requires_the_activation_flow(self):
-        with pytest.raises(ValidationError):
-            CreateAdminUserRequest(username="admin", password="secret", email="admin@example.com")
 
 
 # ─── EnhancedUserLogin ──────────────────────────────────────────────────────

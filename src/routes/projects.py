@@ -21,7 +21,7 @@ from src.Util.Models import (
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError,
-    NotFoundError, InternalError, FeatureNotImplementedError, ErrorCode, create_not_found_error
+    NotFoundError, InternalError, FeatureNotImplementedError, ErrorCode
 )
 from src.Util.activity_logger import ActivityLogger, ActivityType, get_recent_activity, count_activity_logs
 from src.Util.db import (

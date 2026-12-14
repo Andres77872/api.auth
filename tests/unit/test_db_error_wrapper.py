@@ -1,6 +1,6 @@
 """Unit tests for src/Util/db_error_wrapper.py — Slice 5.
 
-Pure parsing logic + decorator behavior with mocked pymysql/Redis.
+Pure parsing logic + error mapping with mocked pymysql/Redis.
 """
 
 import pymysql
@@ -10,10 +10,7 @@ from redis.exceptions import RedisError
 
 from src.Util.db_error_wrapper import (
     parse_duplicate_entry_error,
-    validate_uuid_format,
     handle_db_operation,
-    db_operation,
-    safe_db_operation,
 )
 from src.Util.error_handler import (
     ValidationError,
@@ -79,38 +76,6 @@ class TestParseDuplicateEntryError:
     def test_empty_string_returns_defaults(self):
         result = parse_duplicate_entry_error("")
         assert result["value"] == "unknown"
-
-
-# ─── validate_uuid_format ───────────────────────────────────────────────────
-
-class TestValidateUUIDFormat:
-    def test_valid_usr_uuid(self):
-        # Should not raise
-        validate_uuid_format("usr-550e8400-e29b-41d4-a716-446655440000", "user")
-
-    def test_valid_proj_uuid(self):
-        validate_uuid_format("proj-123e4567-e89b-12d3-a456-426614174000", "project")
-
-    def test_empty_string_raises(self):
-        with pytest.raises(ValidationError) as exc_info:
-            validate_uuid_format("", "user")
-        assert "empty value" in str(exc_info.value.message)
-
-    def test_none_raises(self):
-        with pytest.raises(ValidationError) as exc_info:
-            validate_uuid_format(None, "user")  # type: ignore
-        assert "empty value" in str(exc_info.value.message)
-
-    def test_invalid_format_raises(self):
-        with pytest.raises(ValidationError) as exc_info:
-            validate_uuid_format("invalid", "user")
-        assert "Invalid user identifier format" in str(exc_info.value.message)
-        assert exc_info.value.error_code.value == "VAL_3004"
-
-    def test_missing_prefix_raises(self):
-        with pytest.raises(ValidationError) as exc_info:
-            validate_uuid_format("550e8400-e29b-41d4-a716-446655440000", "user")
-        assert "Invalid user identifier format" in str(exc_info.value.message)
 
 
 # ─── handle_db_operation ────────────────────────────────────────────────────
@@ -287,47 +252,3 @@ class TestHandleDbOperation:
             raise pymysql.OperationalError(1644, "API key not found")
 
         assert handle_db_operation(raise_signal, default_return="fallback") == "fallback"
-
-
-# ─── db_operation decorator ─────────────────────────────────────────────────
-
-class TestDbOperationDecorator:
-    def test_decorator_success_path(self):
-        @db_operation(error_context="test")
-        def my_func():
-            return "success"
-
-        assert my_func() == "success"
-
-    def test_decorator_error_path(self):
-        @db_operation(error_context="fail op")
-        def my_func():
-            raise pymysql.OperationalError(2002, "Connection failed")
-
-        with pytest.raises(DatabaseError):
-            my_func()
-
-
-# ─── safe_db_operation ──────────────────────────────────────────────────────
-
-class TestSafeDbOperation:
-    def test_success_returns_result(self):
-        def func():
-            return 42
-
-        result = safe_db_operation(func)
-        assert result == 42
-
-    def test_error_returns_none(self):
-        def func():
-            raise RuntimeError("fail")
-
-        result = safe_db_operation(func)
-        assert result is None
-
-    def test_with_args_and_kwargs(self):
-        def func(a, b, c=None):
-            return (a, b, c)
-
-        result = safe_db_operation(func, 1, 2, c=3)
-        assert result == (1, 2, 3)

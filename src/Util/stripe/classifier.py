@@ -376,27 +376,12 @@ def purchase_status_from_payment_intent(payment_intent: Mapping[str, Any] | Any)
     return PURCHASE_STATUS_UNKNOWN
 
 
-def classify_event(**kwargs: Any) -> BillingClassificationResult:
-    return classify_stripe_event(**kwargs)
-
-
-def classify_webhook_event(**kwargs: Any) -> BillingClassificationResult:
-    return classify_stripe_event(**kwargs)
-
-
-def classification_to_safe_dict(result: BillingClassificationResult) -> dict[str, Any]:
-    return result.to_dict()
-
-
 __all__ = [
     "APPROVED_EVENT_TYPES",
     "CLASSIFICATION_VERSION",
     "StripeClassificationError",
-    "classification_to_safe_dict",
-    "classify_event",
     "classify_stripe_event",
     "classify_subscription_object",
-    "classify_webhook_event",
     "purchase_status_from_charge",
     "purchase_status_from_payment_intent",
 ]

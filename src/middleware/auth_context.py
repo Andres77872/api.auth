@@ -171,7 +171,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
         """
         Extract user context from an API key token (non-blocking).
 
-        This mirrors the verify_api_key dependency logic but is designed
+        This mirrors validate_api_key_context but is designed
         for middleware use — it returns None on failure rather than raising.
 
         Args:
@@ -230,7 +230,7 @@ class AuthContextMiddleware(BaseHTTPMiddleware):
         if not owner or (owner.user_type == "root" and key_data.get("root_owner_authorized") != 1):
             return None
 
-        # Resolve permissions (same logic as verify_api_key dependency)
+        # Resolve permissions (same logic as validate_api_key_context)
         permissions, groups = self._resolve_api_key_permissions(
             owner, project, owner_user_id, project_id
         )

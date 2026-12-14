@@ -16,7 +16,6 @@ from src.Util.db.db_audit_analytics import (
     count_audit_logs,
     get_audit_statistics,
     get_security_events,
-    get_failed_requests,
     get_user_api_activity_summary,
 )
 
@@ -213,20 +212,6 @@ class TestGetSecurityEvents:
         get_security_events(limit=50, offset=0, days=1)
 
         cur.callproc.assert_called_once_with("sp_get_security_events", [50, 0, 1])
-
-
-# ─── get_failed_requests ────────────────────────────────────────────────────
-
-class TestGetFailedRequests:
-    @patch("src.Util.db.db_audit_analytics.get_connection")
-    def test_calls_correct_sp(self, mock_get_conn):
-        cur = _make_mock_cursor(fetchall_rows=[])
-        conn = _make_mock_connection(cur)
-        mock_get_conn.return_value = conn
-
-        get_failed_requests(limit=25, offset=0, days=7)
-
-        cur.callproc.assert_called_once_with("sp_get_failed_requests", [25, 0, 7])
 
 
 # ─── get_user_api_activity_summary (multi-result-set) ───────────────────────

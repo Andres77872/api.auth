@@ -29,11 +29,11 @@ from src.Util.log_context_models import LogContext, UnauthenticatedLogContext
 from src.Util.activity_logger import ActivityType
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError, NotFoundError,
-    ConflictError, ErrorCode, create_not_found_error, create_validation_error,
+    ConflictError, ErrorCode,
     mask_uuid, create_invalid_current_password_error,
     create_change_password_rate_limit_error, rate_limit_headers,
 )
-from src.Util.db_error_wrapper import handle_db_operation, validate_uuid_format
+from src.Util.db_error_wrapper import handle_db_operation
 from src.Util.db import (
     db_email,
     check_username_email_available,

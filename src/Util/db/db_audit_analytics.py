@@ -271,45 +271,6 @@ def get_security_events(
 
 # =================== FAILED REQUESTS ===================
 
-def get_failed_requests(
-    limit: int = 50,
-    offset: int = 0,
-    days: int = 7,
-) -> List[Dict[str, Any]]:
-    """
-    Get failed API requests from api_audit_log.
-
-    Returns:
-        List of failed request dictionaries
-    """
-    def _get():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_get_failed_requests', [limit, offset, days])
-
-            columns = [
-                'id', 'request_id', 'http_method', 'endpoint_path',
-                'user_id', 'user_type', 'client_ip',
-                'response_status', 'error_code', 'error_message',
-                'request_timestamp', 'duration_ms',
-                'username',
-            ]
-
-            results = cur.fetchall()
-            requests = []
-            for row in results:
-                req = {}
-                for i, col in enumerate(columns):
-                    req[col] = row[i] if i < len(row) else None
-                requests.append(req)
-
-            return requests
-
-    return handle_db_operation(
-        _get,
-        error_context=f"get_failed_requests(limit={limit}, offset={offset}, days={days})",
-    )
-
 
 # =================== USER API ACTIVITY SUMMARY ===================
 

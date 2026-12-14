@@ -69,12 +69,7 @@ def _future_redaction_module() -> ModuleType:
 
 
 def _call_redact(module: ModuleType, value: Any) -> Any:
-    for name in (
-        "redact_billing_sensitive_data",
-        "redact_billing_payload",
-        "filter_billing_sensitive_data",
-        "redact_sensitive_data",
-    ):
+    for name in ("redact_billing_sensitive_data",):
         func = getattr(module, name, None)
         if callable(func):
             return func(value)
@@ -82,12 +77,7 @@ def _call_redact(module: ModuleType, value: Any) -> Any:
 
 
 def _call_sanitize_text(module: ModuleType, value: str) -> str:
-    for name in (
-        "sanitize_billing_sensitive_text",
-        "sanitize_stripe_sensitive_text",
-        "redact_billing_sensitive_text",
-        "redact_sensitive_text",
-    ):
+    for name in ("sanitize_billing_sensitive_text",):
         func = getattr(module, name, None)
         if callable(func):
             return str(func(value))

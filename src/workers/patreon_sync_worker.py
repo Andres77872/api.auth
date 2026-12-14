@@ -240,34 +240,20 @@ def _safe_error_text(value: Any) -> str:
 
 
 def _summary_count(summary: Mapping[str, Any] | None, marker: str) -> int:
-    """Extract a safe purge count from SP or fake-store retention summaries."""
+    """Sum the purge counters of a retention summary row whose column name contains ``marker``."""
 
     if not isinstance(summary, Mapping):
         return 0
     marker_text = str(marker or "").lower()
     total = 0
     for key, value in summary.items():
-        key_text = str(key).lower()
-        if marker_text not in key_text:
-            continue
-        if isinstance(value, Mapping):
-            total += _summary_count(value, "purged") or _summary_count(value, marker_text)
-            continue
-        if isinstance(value, bool):
+        if marker_text not in str(key).lower() or isinstance(value, bool):
             continue
         try:
             total += int(value)
         except (TypeError, ValueError):
             continue
-    if total:
-        return total
-    if marker_text == "proof" and isinstance(summary.get("proofs"), Mapping):
-        return _summary_count(summary["proofs"], "purged")
-    if marker_text == "webhook" and isinstance(summary.get("webhook_hashes"), Mapping):
-        return _summary_count(summary["webhook_hashes"], "purged")
-    if marker_text == "raw" and isinstance(summary.get("raw_payloads"), Mapping):
-        return _summary_count(summary["raw_payloads"], "purged")
-    return 0
+    return total
 
 
 def _is_token_invalid_error(error: BaseException) -> bool:
@@ -563,7 +549,7 @@ class PatreonSyncWorker:
 
         windows = self._retention_windows()
         try:
-            summary = await self._run_retention_backend(now=now, windows=windows)
+            summary = await self._run_retention_backend(windows=windows)
             proof_count = _summary_count(summary, "proof")
             webhook_count = _summary_count(summary, "webhook")
             raw_count = _summary_count(summary, "raw")
@@ -641,55 +627,19 @@ class PatreonSyncWorker:
             "raw_payload_retention_days": raw_days,
         }
 
-    async def _run_retention_backend(self, *, now: datetime | None, windows: Mapping[str, int]) -> Mapping[str, Any]:
-        method = getattr(self.db, "run_patreon_retention_purge", None)
-        if callable(method):
-            try:
-                result = await _maybe_await(
-                    method(
-                        proof_retention_after_expiry_hours=windows["proof_retention_after_expiry_hours"],
-                        webhook_delivery_retention_days=windows["webhook_delivery_retention_days"],
-                        raw_payload_retention_days=windows["raw_payload_retention_days"],
-                    )
-                )
-            except TypeError:
-                result = await _maybe_await(method())
-            return _plain_mapping(result)
-
-        fallback_summary: dict[str, Any] = {}
-        proof_method = getattr(self.db, "purge_expired_patreon_proofs", None)
-        if callable(proof_method):
-            fallback_summary["proofs"] = await _maybe_await(
-                proof_method(
-                    now=_utc_now(now),
-                    retention_hours=windows["proof_retention_after_expiry_hours"],
+    async def _run_retention_backend(self, *, windows: Mapping[str, int]) -> Mapping[str, Any]:
+        method = self.db.run_patreon_retention_purge
+        try:
+            result = await _maybe_await(
+                method(
                     proof_retention_after_expiry_hours=windows["proof_retention_after_expiry_hours"],
-                )
-            )
-
-        webhook_method = getattr(self.db, "purge_expired_webhook_deliveries", None)
-        if callable(webhook_method):
-            fallback_summary["webhook_hashes"] = await _maybe_await(
-                webhook_method(
-                    now=_utc_now(now),
-                    retention_days=windows["webhook_delivery_retention_days"],
                     webhook_delivery_retention_days=windows["webhook_delivery_retention_days"],
-                )
-            )
-
-        raw_method = getattr(self.db, "purge_expired_raw_payloads", None)
-        if callable(raw_method):
-            fallback_summary["raw_payloads"] = await _maybe_await(
-                raw_method(
-                    now=_utc_now(now),
-                    retention_days=windows["raw_payload_retention_days"],
                     raw_payload_retention_days=windows["raw_payload_retention_days"],
-                    max_retention_days=constants.MAX_PATREON_RAW_PAYLOAD_RETENTION_DAYS,
                 )
             )
-
-        fallback_summary["history_retention_status"] = "link_snapshot_unlink_history_preserved_indefinitely"
-        return fallback_summary
+        except TypeError:
+            result = await _maybe_await(method())
+        return _plain_mapping(result)
 
     async def _maybe_quarantine_raw_payload(
         self,

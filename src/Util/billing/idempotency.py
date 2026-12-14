@@ -26,13 +26,6 @@ class BillingIdempotencyError(ValueError):
 
 
 @dataclass(frozen=True)
-class BillingIdempotencyHash:
-    digest: bytes = field(repr=False)
-    scope: str
-    fingerprint: str
-
-
-@dataclass(frozen=True)
 class BillingIdempotencyDecision:
     status: str
     replay: bool = False
@@ -119,25 +112,6 @@ def hash_s2s_idempotency_key(
     return hmac.digest(_ensure_bytes(secret, name="billing idempotency secret"), material, "sha256")
 
 
-def derive_s2s_idempotency_hash(**kwargs: Any) -> bytes:
-    return hash_s2s_idempotency_key(**kwargs)
-
-
-def billing_idempotency_hmac(**kwargs: Any) -> bytes:
-    return hash_s2s_idempotency_key(**kwargs)
-
-
-def idempotency_hash_result(**kwargs: Any) -> BillingIdempotencyHash:
-    digest = hash_s2s_idempotency_key(**kwargs)
-    scope = kwargs.get("scope") or build_billing_idempotency_scope(
-        route=kwargs.get("route") or "",
-        provider=kwargs.get("provider") or "",
-        user_id=kwargs.get("user_id") or "",
-        project_id=kwargs.get("project_id") or "",
-    )
-    return BillingIdempotencyHash(digest=digest, scope=scope, fingerprint=digest.hex()[:12])
-
-
 def canonical_request_hash(
     *,
     payload: Any = None,
@@ -146,14 +120,6 @@ def canonical_request_hash(
 ) -> bytes:
     canonical = canonical_json if canonical_json is not None else globals()["canonical_json"](payload if payload is not None else body)
     return hashlib.sha256(str(canonical).encode("utf-8")).digest()
-
-
-def hash_canonical_request(**kwargs: Any) -> bytes:
-    return canonical_request_hash(**kwargs)
-
-
-def canonical_billing_request_hash(**kwargs: Any) -> bytes:
-    return canonical_request_hash(**kwargs)
 
 
 def compare_idempotent_request(
@@ -210,20 +176,14 @@ def webhook_event_id_hmac(*, provider: str, event_id: str, secret: str | bytes) 
 __all__ = [
     "BillingIdempotencyDecision",
     "BillingIdempotencyError",
-    "BillingIdempotencyHash",
     "IDEMPOTENCY_HASH_VERSION",
     "build_billing_idempotency_scope",
-    "billing_idempotency_hmac",
-    "canonical_billing_request_hash",
     "canonical_json",
     "canonical_request_hash",
     "compare_idempotent_request",
     "derive_provider_api_idempotency_key",
-    "derive_s2s_idempotency_hash",
     "derive_stripe_api_idempotency_key",
-    "hash_canonical_request",
     "hash_s2s_idempotency_key",
-    "idempotency_hash_result",
     "validate_idempotency_key",
     "webhook_event_id_hmac",
 ]

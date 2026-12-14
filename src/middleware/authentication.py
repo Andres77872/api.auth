@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
 from fastapi import HTTPException, Depends, status
-from fastapi.security import HTTPAuthorizationCredentials, APIKeyHeader
+from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.db import is_root_user, is_admin_user
@@ -30,9 +30,6 @@ logger = logging.getLogger(__name__)
 
 # Access token security: Bearer first, then access_token cookie.
 security = HTTPBearerOrCookie()
-
-# API Key header extractor (auto_error=False so missing header is handled gracefully)
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 async def verify_session(credentials: HTTPAuthorizationCredentials = Depends(security)) -> Dict[str, Any]:
@@ -288,17 +285,6 @@ async def validate_api_key_context(api_key: Optional[str]) -> Dict[str, Any]:
     }
 
 
-async def verify_api_key(api_key: Optional[str] = Depends(api_key_header)) -> Dict[str, Any]:
-    """
-    Validate an API key from the X-API-Key header and return user context.
-
-    This dependency delegates to validate_api_key_context so route adapters and
-    dependency-guarded routes share the same parser, cache, DB, HMAC, project,
-    group, and permission semantics.
-    """
-    return await validate_api_key_context(api_key)
-
-
 def _raise_api_key_error(validation_status: Optional[str]) -> None:
     """Raise an appropriate secret-safe HTTP error based on validation status."""
     error_map = {
@@ -518,54 +504,3 @@ def require_permission(permission: str):
             )
 
     return verify_permission
-
-
-# Optional authentication (for endpoints that work with or without auth)
-async def optional_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearerOrCookie(auto_error=False))) -> \
-Optional[Dict[str, Any]]:
-    """
-    Optional authentication - returns user data if authenticated, None otherwise
-
-    No credentials → returns None (anonymous).
-    Malformed/invalid JWT → key miss in Redis → returns None (anonymous).
-    System/infrastructure failure (Redis/DB down) → raises HTTPException(500).
-
-    Args:
-        credentials: Optional HTTP Bearer token
-
-    Returns:
-        User session data if authenticated, None otherwise
-
-    Raises:
-        HTTPException(500): On authentication system failure
-    """
-    if not credentials:
-        return None
-
-    try:
-        access_token = credentials.credentials
-        session_data = validate_session(access_token)
-
-        if session_data:
-            return {
-                "user_id": session_data.user_id,
-                "user_hash": session_data.user_hash,
-                "user_type": session_data.user_type,
-                "project_id": session_data.project_id,
-                "project_hash": session_data.project_hash,
-                "permissions": session_data.permissions,
-                "groups": session_data.groups,
-                "access_token": access_token
-            }
-    except HTTPException:
-        # Credential rejection (expired/invalid/revoked JWT) bubbling up from
-        # validate_session → decode degrades to anonymous, per the docstring.
-        return None
-    except Exception:
-        logger.warning("optional_auth: authentication system error during validate_session", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Authentication system error"
-        )
-
-    return None
