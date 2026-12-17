@@ -63,14 +63,15 @@ from src.Util.db import (
     get_projects_for_user_group, update_user_type
 )
 from src.Util.auth_constants import EMAIL_RESEND_COOLDOWN_SECONDS
-from src.Util.auth_lifecycle import revoke_user_auth_state, revoke_user_auth_state_except_current
+from src.Util.auth_cleanup import cleanup_committed_auth
+from src.Util.auth_flow import email_change_authority
+from src.Util.auth_lifecycle import revoke_user_auth_state
 from src.Util.email.rate_limit import EmailRateLimiter, RateLimitExceeded
 from src.Util.email.route_support import (
     EMAIL_LINK_ERROR_RESPONSES,
     PUBLIC_BASE_URL_HEADER_PARAMETER,
-    EmailIdempotencyPlan,
     client_ip,
-    complete_idempotency,
+    email_change_notice,
     generic_accepted_response,
     hash_route_value,
     idempotency_kwargs,
@@ -82,7 +83,7 @@ from src.Util.email.route_support import (
     read_request_payload,
     user_agent,
 )
-from src.Util.email.security import hash_email, mask_email, normalize_email
+from src.Util.email.security import hash_email, mask_email, normalize_email, single_recipient
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -144,41 +145,7 @@ def _submitted_profile_password_field(payload: Dict[str, Any], password: Optiona
 
 
 def _valid_email_address(value: str) -> bool:
-    normalized = normalize_email(value)
-    if not normalized or "@" not in normalized:
-        return False
-    local, domain = normalized.rsplit("@", 1)
-    return bool(local and domain and "." in domain)
-
-
-def _safe_prepare_email_idempotency(
-    *,
-    raw_key: str | None,
-    scope: str,
-    user_id: str | None,
-    recipient_hash: bytes | None,
-    body: dict[str, Any],
-    config,
-) -> EmailIdempotencyPlan:
-    try:
-        return prepare_idempotency(
-            raw_key=raw_key,
-            scope=scope,
-            user_id=user_id,
-            recipient_hash=recipient_hash,
-            body=body,
-            config=config,
-        )
-    except Exception:
-        logger.warning("Email idempotency begin failed; continuing with generic route posture", exc_info=True)
-        return EmailIdempotencyPlan(raw_key=None, scope=scope)
-
-
-def _safe_complete_email_idempotency(plan: EmailIdempotencyPlan, *, email_message_id: str | None = None) -> None:
-    try:
-        complete_idempotency(plan, email_message_id=email_message_id)
-    except Exception:
-        logger.warning("Email idempotency complete failed", exc_info=True)
+    return single_recipient(normalize_email(value))
 
 
 def _new_email_token_id() -> str:
@@ -308,17 +275,6 @@ def _admin_email_row(row: dict[str, Any]) -> dict[str, Any]:
         "last_activation_sent_at": row.get("last_activation_sent_at"),
         "updated_at": row.get("updated_at"),
     }
-
-
-def _revoke_other_sessions_for_email_change(user_id: str, credentials: HTTPAuthorizationCredentials, reason: str) -> None:
-    try:
-        revoke_user_auth_state_except_current(
-            user_id,
-            current_access_token=credentials.credentials if credentials else None,
-            reason=reason,
-        )
-    except Exception:
-        logger.warning("Email identity session revocation failed", exc_info=True)
 
 
 @router.get("/profile", response_model=UserProfileResponse)
@@ -743,6 +699,8 @@ async def add_current_user_email(
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie); any user type.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** `email` in a JSON body or as a form field
     (`application/x-www-form-urlencoded` or `multipart/form-data`). Optional
@@ -750,7 +708,7 @@ async def add_current_user_email(
 
     **Responses:**
     - `202` — neutral body for every accepted outcome: new address (a fresh
-      link is sent), already pending (earlier links are replaced), already
+      link is sent), already pending (earlier links are replaced after the resend cooldown), already
       activated or suppressed on this account (nothing is sent), or refused
       (e.g. the account already has five pending/activated addresses). The
       address stays `pending` until the emailed token is submitted to
@@ -773,7 +731,8 @@ async def add_current_user_email(
             details={"field": "email"},
         )
 
-    public_base_url(request)
+    authority = email_change_authority(log_context.user_id, credentials.credentials, "email_add")
+    origin = public_base_url(request)
     config = load_route_email_config()
     normalized = normalize_email(raw_email)
     recipient_hash = hash_email(normalized, pepper=config.hash_pepper_bytes)
@@ -788,12 +747,12 @@ async def add_current_user_email(
     if limited is not None:
         return limited
 
-    plan = _safe_prepare_email_idempotency(
+    plan = prepare_idempotency(
         raw_key=request.headers.get("idempotency-key"),
         scope="users.me.emails.add",
         user_id=log_context.user_id,
         recipient_hash=recipient_hash,
-        body={"email": normalized, "purpose": "email_activation"},
+        body={"email": normalized, "purpose": "email_activation", "origin": origin},
         config=config,
     )
     if plan.replay_response is not None:
@@ -819,22 +778,20 @@ async def add_current_user_email(
             lookup_id=generated.lookup_id,
             token_hash=generated.token_hash,
             token_fingerprint=generated.token_fingerprint,
-            token_expires_at=generated.expires_at,
+            token_ttl_seconds=config.activation_token_ttl_seconds,
             email_message_id=email_message_id,
             provider=config.provider,
             provider_idempotency_key=f"email-activation-{generated.lookup_id}",
             render_payload_ciphertext=render_payload,
             created_by=log_context.user_id,
+            cooldown_seconds=EMAIL_RESEND_COOLDOWN_SECONDS,
             created_ip_hash=hash_route_value(client_ip(request), config),
+            **authority,
             **idempotency_kwargs(plan),
         )
     except Exception:
-        logger.warning("Add user email enqueue failed; returning generic accepted response", exc_info=True)
+        logger.warning("Add user email enqueue failed")
 
-    _safe_complete_email_idempotency(
-        plan,
-        email_message_id=(row or {}).get("email_message_id") or email_message_id,
-    )
     return generic_accepted_response()
 
 
@@ -858,6 +815,8 @@ async def resend_current_user_email_activation(
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie); any user type.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** no body. Optional `Idempotency-Key` header.
 
@@ -870,7 +829,8 @@ async def resend_current_user_email_activation(
     - `503` — email-link origin configuration is unavailable (`INT_7003`).
     """
 
-    public_base_url(request)
+    authority = email_change_authority(log_context.user_id, credentials.credentials, "email_resend")
+    origin = public_base_url(request)
     config = load_route_email_config()
     recipient_hash = hash_route_value(f"{log_context.user_id}:{email_id}", config)
     recipient_hash_hex_value = recipient_hash.hex() if recipient_hash else "unknown"
@@ -882,23 +842,23 @@ async def resend_current_user_email_activation(
     )
     if limited is not None:
         return limited
+    plan = prepare_idempotency(
+        raw_key=request.headers.get("idempotency-key"),
+        scope="users.me.emails.resend",
+        user_id=log_context.user_id,
+        recipient_hash=recipient_hash,
+        body={"email_id": email_id, "purpose": "email_activation", "origin": origin},
+        config=config,
+    )
+    if plan.replay_response is not None:
+        return plan.replay_response
+
     cooldown = _check_resend_cooldown(
         recipient_hash_hex_value=recipient_hash_hex_value,
         purpose="email_activation",
     )
     if cooldown is not None:
         return cooldown
-
-    plan = _safe_prepare_email_idempotency(
-        raw_key=request.headers.get("idempotency-key"),
-        scope="users.me.emails.resend",
-        user_id=log_context.user_id,
-        recipient_hash=recipient_hash,
-        body={"email_id": email_id, "purpose": "email_activation"},
-        config=config,
-    )
-    if plan.replay_response is not None:
-        return plan.replay_response
 
     generated, render_payload = make_link_token_and_payload(
         purpose="email_activation",
@@ -915,24 +875,22 @@ async def resend_current_user_email_activation(
             lookup_id=generated.lookup_id,
             token_hash=generated.token_hash,
             token_fingerprint=generated.token_fingerprint,
-            token_expires_at=generated.expires_at,
+            token_ttl_seconds=config.activation_token_ttl_seconds,
             email_message_id=email_message_id,
             provider=config.provider,
             provider_idempotency_key=f"email-activation-resend-{generated.lookup_id}",
             render_payload_ciphertext=render_payload,
             created_ip_hash=hash_route_value(client_ip(request), config),
             cooldown_seconds=EMAIL_RESEND_COOLDOWN_SECONDS,
+            actor_id=log_context.user_id,
+            **authority,
             **idempotency_kwargs(plan),
         )
     except Exception:
-        logger.warning("Resend activation enqueue failed; returning generic accepted response", exc_info=True)
+        logger.warning("Resend activation enqueue failed")
 
     if row and row.get("email_message_id"):
         _mark_resend_sent(recipient_hash_hex_value=recipient_hash_hex_value, purpose="email_activation")
-    _safe_complete_email_idempotency(
-        plan,
-        email_message_id=(row or {}).get("email_message_id") or email_message_id,
-    )
     return generic_accepted_response()
 
 
@@ -952,6 +910,8 @@ async def remove_current_user_email(
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie); any user type.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** no body.
 
@@ -964,15 +924,21 @@ async def remove_current_user_email(
     `null`); `404` (`NF_4004`) when `email_id` is not one of the caller's
     current addresses, in which case nothing is removed or revoked.
     """
+    authority = email_change_authority(log_context.user_id, credentials.credentials, "email_removed")
     row = db_email.remove_user_email(
+        **authority,
+        **email_change_notice(load_route_email_config()),
         user_id=log_context.user_id,
         user_email_id=email_id,
         removed_by=log_context.user_id,
     )
-    _revoke_other_sessions_for_email_change(log_context.user_id, credentials, "email_removed")
+    if row and row.get("auth_generation"):
+        cleanup_committed_auth(log_context.user_id, reason="email_removed")
+        logger.info("Email identity change, notice=%s", row.get("notice_status"))
     return {
         "success": True,
-        "message": "Email removed successfully",
+        "message": ("Email removed. No recovery email remains on the account."
+                    if row and row.get("last_contact_removed") else "Email removed successfully"),
         "email_id": email_id,
         "new_primary_email_id": (row or {}).get("new_primary_email_id"),
     }
@@ -994,6 +960,8 @@ async def set_current_user_primary_email(
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the
     `access_token` cookie); any user type.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** no body.
 
@@ -1005,11 +973,16 @@ async def set_current_user_primary_email(
     `409` (`CONF_5005`) when the address is not `activated`, has been removed,
     or is not owned by the caller, in which case no session is revoked.
     """
+    authority = email_change_authority(log_context.user_id, credentials.credentials, "email_primary_changed")
     row = db_email.set_primary_user_email(
+        **authority,
+        **email_change_notice(load_route_email_config()),
         user_id=log_context.user_id,
         user_email_id=email_id,
     )
-    _revoke_other_sessions_for_email_change(log_context.user_id, credentials, "email_primary_changed")
+    if row and row.get("auth_generation"):
+        cleanup_committed_auth(log_context.user_id, reason="email_primary_changed")
+        logger.info("Email identity change, notice=%s", row.get("notice_status"))
     return {
         "success": True,
         "message": "Primary email updated successfully",
@@ -1078,6 +1051,8 @@ async def admin_resend_user_email_activation(
     """Resend the activation link for a user's pending email address, as an administrator.
 
     **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** no body; `Idempotency-Key` is not supported on this route.
 
@@ -1093,12 +1068,16 @@ async def admin_resend_user_email_activation(
     """
     current_user = _current_user_from_context(log_context)
     require_root_authority(current_user.id)
+    authority = email_change_authority(current_user.id, credentials.credentials, "email_admin_resend")
     public_base_url(request)
     target_user = handle_db_operation(
         lambda: get_user_by_hash(user_hash),
         error_context="target user email resend lookup",
         not_found_message=f"User not found: {mask_uuid(user_hash)}",
     )
+
+    if target_user.user_type == "root":
+        raise ValidationError(message="Cannot resend for root users", error_code=ErrorCode.INVALID_INPUT)
 
     config = load_route_email_config()
     recipient_hash = hash_route_value(f"{target_user.id}:{email_id}", config)
@@ -1132,19 +1111,21 @@ async def admin_resend_user_email_activation(
             lookup_id=generated.lookup_id,
             token_hash=generated.token_hash,
             token_fingerprint=generated.token_fingerprint,
-            token_expires_at=generated.expires_at,
+            token_ttl_seconds=config.activation_token_ttl_seconds,
             email_message_id=_new_email_message_id(),
             provider=config.provider,
             provider_idempotency_key=f"admin-email-resend-{generated.lookup_id}",
             render_payload_ciphertext=render_payload,
             created_ip_hash=hash_route_value(client_ip(request), config),
             cooldown_seconds=EMAIL_RESEND_COOLDOWN_SECONDS,
+            actor_id=current_user.id, root_operation=True, **authority,
         )
     except Exception:
         logger.warning("Admin email activation resend failed; returning generic accepted response", exc_info=True)
 
     if row and row.get("email_message_id"):
         _mark_resend_sent(recipient_hash_hex_value=recipient_hash_hex_value, purpose="email_activation")
+        logger.info("Administrative activation resend actor=%s message=%s", current_user.id, row["email_message_id"])
     return generic_accepted_response()
 
 
@@ -1393,6 +1374,8 @@ async def reset_user_password(
     Queue a password-reset link to a user's activated email address.
 
     **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
+    A recent sign-in or OAuth reauthentication of this same session is required.
+    On `401 AUTH_1008` reauthenticate before retrying the original operation.
 
     **Request:** no body. No password is set or returned: the user finishes
     the reset by submitting the emailed token to `POST /auth/password/reset`.
@@ -1417,7 +1400,7 @@ async def reset_user_password(
     )
 
     require_root_authority(current_user.id)
-
+    authority = email_change_authority(current_user.id, credentials.credentials, "email_admin_reset")
     public_base_url(request)
 
     # Get target user
@@ -1457,13 +1440,14 @@ async def reset_user_password(
     )
     email_message_id = _new_email_message_id()
     row = db_email.enqueue_admin_password_reset_link(
+        **authority,
         target_user_id=target_user.id,
         created_by=current_user.id,
         token_id=_new_email_token_id(),
         lookup_id=generated.lookup_id,
         token_hash=generated.token_hash,
         token_fingerprint=generated.token_fingerprint,
-        token_expires_at=generated.expires_at,
+        token_ttl_seconds=config.password_reset_token_ttl_seconds,
         email_message_id=email_message_id,
         provider=config.provider,
         provider_idempotency_key=f"admin-password-reset-{generated.lookup_id}",
@@ -1507,7 +1491,7 @@ async def reset_user_password(
             "username": target_user.username,
         },
         "reset_data": {
-            "expires_at": generated.expires_at.isoformat(),
+            "expires_at": ((row or {}).get("expires_at") or generated.expires_at).replace(tzinfo=timezone.utc).isoformat(),
             "delivery_status": "accepted",
             "has_delivery_target": bool((row or {}).get("user_email_id")),
         },

@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 
 from src.Util.billing.provider import BillingClassificationResult, VerifiedProviderEvent
+from tests.helpers import stripe_subscriptions
 
 
 ROUTE_MODULE = "src.routes.stripe_webhooks"
@@ -83,8 +84,12 @@ async def test_path_scoped_webhook_threads_url_group_into_observe(monkeypatch):
         module,
         "classify_stripe_event",
         lambda **_: BillingClassificationResult(
-            provider="stripe", event_type="customer.subscription.updated", subscription_status="active", reason="ok"
+            provider="stripe", event_type="customer.subscription.updated", subscription_changed=True, reason="ok"
         ),
+    )
+    stripe = stripe_subscriptions.install(
+        monkeypatch,
+        {**_event().payload["data"]["object"], "status": "active", "items": {"data": []}},
     )
     # Matching metadata is required; the URL remains the authenticated authority.
     monkeypatch.setattr(
@@ -108,6 +113,9 @@ async def test_path_scoped_webhook_threads_url_group_into_observe(monkeypatch):
         resp = await client.post(GROUP_PATH, content=b"{}", headers={"Stripe-Signature": "sig", "User-Agent": "t"})
 
     assert resp.status_code == 200
+    # The subscription is read with the Stripe account of the group in the URL.
+    assert [(read["billing_group_id"], read["subscription_id"]) for read in stripe.reads] == [("bg-url-1", "sub_test_group_route_1")]
+    assert captured.get("normalized_status") == "active"
     assert captured.get("billing_group_id") == "bg-url-1", captured
     assert captured.get("user_id") == "usr-1"
     assert captured.get("customer_id") == "bcustrow-1"

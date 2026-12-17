@@ -74,10 +74,24 @@ COLUMN_PATCHES = (
      "ALTER TABLE mcp_oauth_resources ADD COLUMN admin_only BOOLEAN NOT NULL DEFAULT FALSE"),
     ("user_project_api_keys.root_owner_authorized",
      "ALTER TABLE user_project_api_keys ADD COLUMN root_owner_authorized BOOLEAN NULL DEFAULT NULL"),
+    ("api_audit_log.endpoint_digest", "ALTER TABLE api_audit_log ADD COLUMN endpoint_digest BINARY(32) NULL"),
     ("api_audit_log.affected_project_id", "ALTER TABLE api_audit_log ADD COLUMN affected_project_id VARCHAR(64) NULL"),
     ("activity_logs.affected_project_id", "ALTER TABLE activity_logs ADD COLUMN affected_project_id VARCHAR(64) NULL"),
     ("user_groups.scope_project_id", "ALTER TABLE user_groups ADD COLUMN scope_project_id VARCHAR(64) NULL"),
     ("project_groups.scope_project_id", "ALTER TABLE project_groups ADD COLUMN scope_project_id VARCHAR(64) NULL"),
+    # Credential generation (session revocation). The v_users view and the user and reset
+    # procedures read these columns, so they must exist before PATCH_FILES runs. Existing
+    # users and outstanding reset tokens both start at generation 1, so they stay valid.
+    ("users.auth_generation",
+     "ALTER TABLE users ADD COLUMN auth_generation BIGINT UNSIGNED NOT NULL DEFAULT 1 AFTER password_hash"),
+    ("users.preserved_session",
+     "ALTER TABLE users ADD COLUMN preserved_session BINARY(32) NULL AFTER auth_generation"),
+    ("users.auth_cleanup_after",
+     "ALTER TABLE users ADD COLUMN auth_cleanup_after DATETIME NULL AFTER preserved_session"),
+    ("users.auth_cleanup_attempts",
+     "ALTER TABLE users ADD COLUMN auth_cleanup_attempts SMALLINT UNSIGNED NOT NULL DEFAULT 0 AFTER auth_cleanup_after"),
+    ("user_email_link_tokens.auth_generation",
+     "ALTER TABLE user_email_link_tokens ADD COLUMN auth_generation BIGINT UNSIGNED NOT NULL DEFAULT 1 AFTER token_hash"),
     (
         "billing_groups.last_catalog_synced_at",
         "ALTER TABLE billing_groups ADD COLUMN last_catalog_synced_at DATETIME NULL",
@@ -160,6 +174,8 @@ INDEX_PATCHES = (
 )
 
 INDEX_PATCHES += (
+    ("add idx_users_auth_cleanup", "users", "idx_users_auth_cleanup", "add",
+     "ALTER TABLE users ADD INDEX idx_users_auth_cleanup (auth_cleanup_after)"),
     ("drop retired idx_email", "users", "idx_email", "drop", "ALTER TABLE users DROP INDEX idx_email"),
     ("drop retired idx_users_email_password", "users", "idx_users_email_password", "drop", "ALTER TABLE users DROP INDEX idx_users_email_password"),
     ("drop retired idx_pob_init_mode", "project_oauth_bindings", "idx_pob_init_mode", "drop", "ALTER TABLE project_oauth_bindings DROP INDEX idx_pob_init_mode"),
@@ -199,6 +215,26 @@ INDEX_PATCHES += (
     ),
 )
 
+# The purchase ownership check looks a purchase up by each provider id. Without these two
+# indexes that lookup reads, and locks, every row of billing_purchase_events.
+# scripts/migrations/billing_purchase_indexes.py adds the same two on a production database.
+INDEX_PATCHES += (
+    (
+        "add idx_billing_purchase_payment_hmac",
+        "billing_purchase_events",
+        "idx_billing_purchase_payment_hmac",
+        "add",
+        "ALTER TABLE billing_purchase_events ADD INDEX idx_billing_purchase_payment_hmac (provider, provider_payment_intent_id_hmac)",
+    ),
+    (
+        "add idx_billing_purchase_charge_hmac",
+        "billing_purchase_events",
+        "idx_billing_purchase_charge_hmac",
+        "add",
+        "ALTER TABLE billing_purchase_events ADD INDEX idx_billing_purchase_charge_hmac (provider, provider_charge_id_hmac)",
+    ),
+)
+
 # Generated columns made obsolete by INDEX_PATCHES; dropped only once their index is gone.
 STALE_COLUMNS = (
     ("user_external_accounts", "active_user_provider"),
@@ -218,7 +254,27 @@ CANONICAL_ENUMS = {
     (
         "email_delivery_attempts",
         "status",
-    ): "enum('sent','temporary_failure','permanent_failure','suppressed','cancelled','webhook_event')",
+    ): "enum('sent','temporary_failure','permanent_failure','suppressed','cancelled','dispatching','uncertain')",
+}
+
+# Credential-generation columns as information_schema reports them, checked by --verify.
+GENERATION_COLUMNS = {
+    ("api_audit_log", "endpoint_digest"): "binary(32)",
+    ("users", "auth_generation"): "bigint unsigned",
+    ("users", "preserved_session"): "binary(32)",
+    ("users", "auth_cleanup_after"): "datetime",
+    ("users", "auth_cleanup_attempts"): "smallint unsigned",
+    ("user_email_link_tokens", "auth_generation"): "bigint unsigned",
+    ("email_messages", "claim_id"): "char(32)",
+    ("email_messages", "delivery_ref"): "char(32)",
+    ("email_provider_events", "event_digest"): "binary(32)",
+    ("email_messages", "delivery_envelope"): "longblob",
+    ("email_messages", "template_revision"): "int",
+    ("email_messages", "template_version"): "int",
+    ("email_messages", "template_digest"): "char(64)",
+    ("email_messages", "reconcile_until"): "datetime",
+    ("email_delivery_attempts", "claim_id"): "char(32)",
+    ("email_template_catalog", "builtin_digest"): "char(64)",
 }
 
 ENUM_PATCHES = (
@@ -251,7 +307,8 @@ ENUM_PATCHES = (
                 'permanent_failure',
                 'suppressed',
                 'cancelled',
-                'webhook_event'
+                'dispatching',
+                'uncertain'
             ) NOT NULL
         """,
     ),
@@ -262,6 +319,8 @@ STALE_TRIGGERS = ("tr_validate_session_expiry", "trg_after_session_insert", "trg
 STALE_TABLES = ("user_sessions",)
 
 STALE_PROCEDURES = (
+    "sp_record_email_delivery_attempt",
+    "sp_email_enqueue_patreon_link_proof",
     "sp_cleanup_expired_sessions",
     "sp_get_project_stats",
     "sp_backfill_legacy_user_emails",
@@ -311,6 +370,7 @@ def _db_config() -> dict[str, object]:
         "charset": "utf8mb4",
         "cursorclass": pymysql.cursors.DictCursor,
         "autocommit": False,
+        "init_command": "SET SESSION time_zone='+00:00'",
         "connect_timeout": 10,
         "read_timeout": 30,
         "write_timeout": 30,
@@ -443,8 +503,10 @@ def _apply_column_patches(cursor, *, dry_run: bool, mcp_only: bool = False) -> l
         table, column = label.split(".", 1)
         if mcp_only and not table.startswith("mcp_oauth_"):
             continue
-        if table in {"mcp_oauth_resources", "mcp_oauth_clients"} and not _table_exists(cursor, table):
-            # Older installations may predate OAuth. Table 16 will create it below.
+        if (table in {"mcp_oauth_resources", "mcp_oauth_clients", "user_email_link_tokens"}
+                and not _table_exists(cursor, table)):
+            # Older installations may predate OAuth or email activation. Tables 16 and 09
+            # create these tables below, with the column already in place.
             continue
         if _column_type(cursor, table, column) is not None:
             continue
@@ -736,6 +798,26 @@ def _verify_markers(cursor) -> list[str]:
     live = _live_objects(cursor)
     if _column_type(cursor, "user_project_api_keys", "root_owner_authorized") != "tinyint(1)":
         failures.append("missing or invalid user_project_api_keys.root_owner_authorized")
+    # The drift report compares names only; procedures that read a missing column still
+    # install, and every login then fails at runtime.
+    for (table, column), expected in GENERATION_COLUMNS.items():
+        current = _column_type(cursor, table, column)
+        if current != expected:
+            failures.append(f"{table}.{column} is {current!r}, expected {expected!r}")
+    for table, name in (
+        ("email_messages", "uk_email_claim_id"),
+        ("email_messages", "uk_email_delivery_ref"),
+        ("email_messages", "uk_email_messages_provider_message"),
+        ("email_delivery_attempts", "uk_email_attempt_claim"),
+        ("email_delivery_attempts", "uk_email_attempt_no"),
+        ("email_templates", "uk_email_template_active"),
+        ("email_provider_events", "idx_email_event_due"),
+        ("email_idempotency_keys", "uk_email_idempotency_scope_key"),
+    ):
+        if not _index_exists(cursor, table, name):
+            failures.append(f"missing index {table}.{name}")
+    if not _index_exists(cursor, "users", "idx_users_auth_cleanup"):
+        failures.append("missing index users.idx_users_auth_cleanup")
     for kind, names in (("tables", STALE_TABLES), ("views", STALE_VIEWS), ("triggers", STALE_TRIGGERS)):
         for name in names:
             if name in live[kind]:
@@ -946,11 +1028,28 @@ def sync_mcp(*, apply: bool, verify: bool) -> int:
         connection.close()
 
 
+def _incompatible_delivery_schema(cursor) -> list[str]:
+    """The old outbox cannot be upgraded by replaying CREATE TABLE IF NOT EXISTS."""
+    incompatible = []
+    for (table, column), expected in GENERATION_COLUMNS.items():
+        if table in {"email_messages", "email_delivery_attempts", "email_template_catalog", "email_provider_events"}:
+            if _table_exists(cursor, table) and _column_type(cursor, table, column) != expected:
+                incompatible.append(f"{table}.{column}")
+    return incompatible
+
+
 def run(*, dry_run: bool, apply: bool, verify: bool) -> int:
     print(f"Target: {_target_label()}")
     connection = _connect()
     try:
         with connection.cursor() as cursor:
+            if apply or dry_run:
+                incompatible = _incompatible_delivery_schema(cursor)
+                if incompatible:
+                    print("Incompatible email schema. No changes made. Upgrade an existing database "
+                          "with scripts/migrations/email_outbox_rebuild.py, or provision a fresh "
+                          "development database. Invalid or absent columns: " + ", ".join(incompatible))
+                    return 1
             if dry_run:
                 print("\nPlanned schema actions:")
                 enum_actions = _apply_enum_patches(cursor, dry_run=True)

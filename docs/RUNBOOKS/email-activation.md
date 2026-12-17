@@ -17,18 +17,67 @@ This subsystem is **transactional auth email only**: email activation links, sel
 - Webhooks must verify raw request bytes; do not parse and reserialize before Svix verification.
 - A hard bounce or complaint flips the matching `user_emails` row to `status='suppressed'` (and clears `is_primary`), which removes that address from email login and password-reset resolution. Username login is unaffected. The `email_suppressions` hashed ledger blocks the worker from sending; the status flip is what excludes the address from the auth flows.
 - Transactional templates are catalog-backed. `email_template_catalog` owns enabled/dynamic metadata and `email_templates` stores version history. Built-in templates may use in-code defaults only when enabled and no DB version exists.
-- The worker resolves the latest enabled template immediately before rendering each claimed message. Any template change committed before render starts is honored; sends already rendering may finish with the version they resolved.
+- Admission fixes the template revision and digest. Edits affect future requests. Disabling the code still blocks pending messages.
 - Template DB lookup failures fail closed in the worker: the message retries with `EMAIL_TEMPLATE_LOOKUP_FAILED`, rather than falling back and possibly bypassing a disabled/dynamic template state.
 - `DELETE /admin/email-templates/{template_code}` means disable, not hard-delete. Pending/retry messages for that code are finalized `cancelled` with `EMAIL_TEMPLATE_DISABLED` when claimed.
 - Activation-resend cooldown (`EMAIL_RESEND_COOLDOWN_SECONDS`) is enforced both at the route via Redis and inside `sp_user_email_resend_and_enqueue` (returns lifecycle `cooldown` and enqueues nothing) so a resend cannot be replayed within the window even if the Redis check is bypassed.
+
+## Local capture stack
+
+From the checkout, with Docker Compose v2 running, start or verify the private working instance.
+
+```bash
+python3 scripts/dev_email_stack.py up
+python3 scripts/dev_email_stack.py check
+```
+
+The API listens on `http://127.0.0.1:8091` and the Mailpit inbox on `http://127.0.0.1:8025`.
+The relay exposes only these two loopback ports. MySQL, Redis, the API, the worker and Mailpit
+communicate on an internal Docker network. SMTP goes to the capture service. Keep both ports
+private because local inbox access includes live development links. Anyone with local access can
+read the inbox. Use synthetic addresses.
+
+The first start creates a private `.dev/email-local/active/` directory and a dedicated MySQL
+volume. The setup command generates independent credentials and checks for an empty schema.
+It installs the canonical SQL and creates the local owner, project and groups. Read the initial
+password for `root` from `BOOTSTRAP_ROOT_PASSWORD` in `setup.env`. Find the project and registration
+group hashes in `instance.json` under `project` and `group`. Do not publish these files, execute
+them in a shell or copy settings from other environments. Subsequent starts check the server,
+project, schema and catalog before opening the API and starting the worker. If a check fails,
+keep the incompatible instance separate and reprovision an empty destination. The setup command
+never imports or deletes old users. Use `python3 scripts/dev_email_stack.py stop` to stop this
+project without deleting the volume. Redis sessions and Mailpit captures are disposable.
+
+The development entrypoint provides confirmation pages for activation and recovery. A GET
+clears the link from the address bar without consuming it. Only an explicit form submission
+sends the credential. Other deployments must provide their own pages on the trusted origin.
+
+### Disposable acceptance instance
+
+Run the exercise once on a fresh trial. It creates synthetic users and messages, waits through
+the real resend cooldown, and verifies invalidation through login, validation and refresh.
+It uses a different network, project, volume and credentials. The trial API and Mailpit use
+loopback ports 8093 and 8026. From a checkout with the test dependencies installed, run
+
+```bash
+python3 scripts/dev_email_stack.py up --trial
+.venv/bin/python -B scripts/check_email_trial.py
+python3 scripts/dev_email_stack.py check --trial
+python3 scripts/dev_email_stack.py stop --trial
+```
+
+When restarting the exercise from zero, retire only the resources of `api-auth-email-trial`
+and its matching `.dev/email-local/trial/` configuration. Never reuse that volume for the working
+instance. Do not remove a shared database, clear shared Redis keys or point older workers at
+the new queue.
 
 ## Required Configuration
 
 Production enablement requires `EMAIL_DELIVERY_ENABLED=true`, `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, sender address/domain verification, token/hash/idempotency peppers, payload key, MySQL 8.0+, Redis, and SPF/DKIM/DMARC.
 
-Local/test defaults should remain fake or Mailpit-safe: `EMAIL_DELIVERY_ENABLED=false`, `EMAIL_PROVIDER=fake`, and `EMAIL_ALLOW_REAL_SEND_IN_TESTS=false`.
+Use `EMAIL_PROVIDER=mailpit` and `EMAIL_ALLOW_REAL_SEND_IN_TESTS=false` locally. Delivery is disabled in the example environment and enabled in the dedicated capture stack. The `fake` provider is reserved for explicit test runtimes.
 
-**Dev-box-that-sends posture:** a development box may deliberately send real Resend mail for end-to-end testing. In that case set `APP_ENV=development` (not `production`) — `development` is a non-test runtime, so the no-real-send guard stays inactive and real sends still work, while keeping `DEBUG_MODE=true` coherent and avoiding the production debug-leak contradiction. Keep `EMAIL_DELIVERY_ENABLED=true`, `EMAIL_PROVIDER=resend`, and real credentials. The no-real-send guard only blocks real sends in explicit test runtimes (`APP_ENV` in `test`/`testing`/`pytest`, or under pytest).
+**Development capture.** Set `APP_ENV=development` and `EMAIL_PROVIDER=mailpit`. The worker rejects real delivery in development. Use a dedicated capture network and independent secrets. Never source the environment as a shell script.
 
 `EMAIL_RETENTION_PURGE_INTERVAL_SECONDS` controls how often the long-running worker invokes `sp_email_retention_purge` (default `3600`; `0` disables in-worker purging). All other `EMAIL_*` tuning vars (TTLs, rate limits, worker backoff) default from `auth_constants.py`/`email/config.py` when unset; set them explicitly per deployment for auditability.
 
@@ -44,7 +93,7 @@ Before rollout, confirm:
   unsafe Host/wildcard fallbacks. Ingress should reject unknown API hosts and sanitize forwarding
   headers. Existing queued/sent emails retain their original URLs.
 - MySQL is 8.0+ so worker claims can use `FOR UPDATE SKIP LOCKED`.
-- Redis is reachable for rate limits, idempotency cache, webhook event fast-dedupe, and worker wake/heartbeat keys.
+- Redis is reachable for session checks, rate limits and worker heartbeats. MySQL owns request receipts and signed event deduplication.
 - Sender domain SPF/DKIM/DMARC records are verified by the provider.
 - The worker process is deployed independently from the API: `python -m src.workers.email_worker`.
 - Authenticated operators can access `/system/health` and `/admin/email/logs` without exposing recipient PII.
@@ -59,7 +108,7 @@ curl -X GET "${BASE_URL}/system/health" \
   -H "User-Agent: ops/1.0"
 ```
 
-Check `email_provider`, `email_outbox`, and `email_worker`. Disabled email delivery should not make unrelated auth health fail.
+Check `email_provider`, `email_outbox` and `email_worker`. A healthy empty queue reports zero. If the outbox query fails, its status is `unknown` and both depth counters are null. Disabled email delivery should not make unrelated auth health fail.
 
 ## Queue Growth / Worker Down
 
@@ -68,24 +117,33 @@ Symptoms: `email_outbox.queue_depth` grows, oldest pending age rises, or `email_
 Actions:
 
 1. Verify `python -m src.workers.email_worker` is running.
-2. Verify Redis is reachable for wake/rate/idempotency support.
+2. Verify Redis is reachable for worker heartbeats and rate limits.
 3. Verify MySQL 8 can execute `sp_claim_email_messages` with `FOR UPDATE SKIP LOCKED`.
 4. Check `EMAIL_DELIVERY_ENABLED`; disabled delivery leaves rows durable but unsent.
 
 ## Provider Outage
 
-Keep API routes up; public routes enqueue durable outbox rows and return generic posture. If the outage is prolonged, set `EMAIL_DELIVERY_ENABLED=false`, stop the worker, and leave outbox rows for inspection/redrive after recovery.
+Keep the worker running with `EMAIL_DELIVERY_ENABLED=false` to continue reconciliation and expiry. Check `pending_by_provider` before resuming. The provider is fixed on each row.
 
 ## DLQ / Dead Letters
 
-If `email_outbox.dlq_depth > 0`, inspect sanitized attempts by message ID. Determine whether the cause is provider outage, template/render failure, bad recipient, suppression, or config. Redrive only after fixing the root cause.
+Inspect sanitized attempts and `last_error_code`. A worker can reclaim an expired
+`reserved` row. A `dispatching` row with a lost reply becomes `uncertain`. Do not reset
+its status or generate a new provider key. Check the provider's receipt and the signed
+event ledger. `uncertain_count` and `expired_dispatches` degrade health. Reconciliation
+closes an unresolved delivery at its deadline, with a maximum of 23 hours. A terminal
+message has no reusable encrypted envelope. Request a fresh link if the user still needs it.
 
-Redrive guidance:
+## Webhook reconciliation
 
-1. Do not edit recipient plaintext, body, token, link, or provider payload into logs.
-2. If suppression caused the terminal state, do not redrive unless suppression was proven wrong and policy allows removal.
-3. If provider outage/config caused the terminal state, fix provider readiness first, then requeue only the affected durable message IDs.
-4. If render/template caused the failure, deploy the template fix first; otherwise the worker will dead-letter again.
+MySQL records the verified `svix-id` before the API sends `200`. The provider should
+retry a `503`. Check `events_pending`, `events_overdue` (five minutes), and `events_review`.
+The worker processes up to 50 pending receipts per pass, including while sending is paused.
+Temporary bounces are ignored. Missing or ambiguous bounce classifications require review.
+A projection failure is retried after 60 seconds. Contradictory references and events that
+still cannot be matched or applied after 48 hours require investigation. The 30-day receipt purge does not lift a suppression.
+Inspect only IDs, timestamps, status, reason and conflict counts. Keep the request body,
+signature, proof, email address and rendered envelope out of diagnostics.
 
 ## Template Catalog Operations
 
@@ -101,7 +159,7 @@ Password recovery and authenticated password change are a delta on this runbook,
 
 Operational facts:
 
-- `POST /auth/password/forgot`, `POST /auth/password/reset`, and admin reset-link requests reuse `user_emails`, `user_email_link_tokens`, `email_outbox`, rate limits, idempotency, and provider delivery from this subsystem.
+- `POST /auth/password/forgot`, `POST /auth/password/reset`, and admin reset-link requests reuse `user_emails`, `user_email_link_tokens`, `email_messages`, rate limits, idempotency, and provider delivery from this subsystem.
 - Recovery is activated-email-only; pending, removed, suppressed, unknown, or legacy-only email identifiers keep generic public posture and do not enqueue recovery mail.
 - `POST /auth/password/change` is authenticated, requires `current_password`, creates no replacement session, preserves the authorizing session, and revokes other sessions/families after success.
 - Reset-link consumption creates no session and revokes existing sessions only after a successful password update.
@@ -131,15 +189,17 @@ Both reset issuers and consumption acquire the same `users` row with `FOR UPDATE
 
 This follows [OWASP's password-recovery guidance](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html): random, securely stored, expiring, single-use tokens; generic public responses and rate limits; and invalidation of outstanding recovery links after recovery. [Django's password-reset implementation](https://github.com/django/django/blob/stable/5.2.x/django/contrib/auth/tokens.py) provides a primary-source precedent for binding recovery verifiers to the current salted password hash. The user-state binding complements explicit latest-link revocation; both are required for the behavior above.
 
-Rollout requires replacing **all three** canonical reset procedures together: `sp_password_reset_link_enqueue`, `sp_admin_password_reset_link_enqueue`, and `sp_consume_password_reset_token`. No table-column or API-format migration is needed. Existing unbound reset links deliberately fail closed after the new consumer is installed; users must request a new link. Activation links are unaffected. Pause reset issuance/consumption during the procedure replacement to avoid a mixed-version window, and do not restore the vulnerable consumer during rollback. Pending messages for older links can still arrive; only the latest bound link will work.
+Install the schema and service from the same revision into an empty development instance. Use `scripts/create_database.py --fresh-dev` with a dedicated Redis database. Never mix earlier access tokens, procedures or queue items with this release. A completed recovery revokes pending activation links and prior sessions in MySQL. The worker retries deferred Redis cleanup independently.
 
 Regression coverage is in `tests/integration/test_password_reset_tokens_real_db.py`, without contacting a real provider. It requires a disposable `reset_verify_*` schema or the isolated Docker E2E service. It exercises both purposes, manual changes, legacy links, expiry and invalid secrets, rollback, concurrent issuance/consumption, and a consumer waiting on a manual password update.
 
 Schema posture for password recovery (post-cleanup):
 
-The canonical schema in `schemas/` is the single source of truth, applied with
-`python scripts/recreate_database.py` (fresh/reset) or `scripts/create_database.py`. The one-off
-`migrate_*` scripts have been retired.
+The canonical schema in `schemas/` is installed by the local stack with
+`python scripts/create_database.py --fresh-dev`. An earlier outbox lacks dispatch evidence
+and cannot be upgraded by replaying the stored procedures. `schema_sync.py --apply` refuses
+incompatible delivery columns before running DDL. To keep an existing database, see
+[Upgrade an existing email outbox](#upgrade-an-existing-email-outbox).
 
 1. The fresh schema uses only hash-backed `user_email_link_tokens` for password recovery.
    Retired plaintext recovery storage must not reappear in fresh bootstrap or docs.
@@ -154,6 +214,29 @@ Monitor after rollout:
 - `password_changed` activity volume
 - `INT_7005` rates for change-password and email-link flows
 - session/family revocation metrics after successful password changes and resets
+
+## Upgrade an existing email outbox
+
+`schema_sync.py` reports `Incompatible email schema` when the outbox predates dispatch
+evidence. Upgrade a database whose users you keep in place:
+
+1. Take a full dump of the database, then stop the API and every worker. The script refuses
+   while another session uses the database.
+2. Dry-run: `python scripts/migrations/email_outbox_rebuild.py --env-file <env> --expected-host <db host>`.
+   It prints the plan, the rows it would archive and anything that blocks it.
+3. Apply: the same command with `--apply`. It writes the outbox rows to
+   `.migration-backups/email-outbox-<host>-<time>/email_outbox.sql`, replaces
+   `email_messages` and `email_delivery_attempts` with empty canonical tables, and adds the
+   columns and keys the other email tables gained.
+4. Run `python scripts/schema_sync.py --env-file <env> --apply --verify`, then start the
+   code of the same revision.
+
+The script refuses when an outbox message is still pending, processing or waiting for a
+retry, when existing rows would break a new unique key, or when a Patreon link proof exists
+while `patreon_link_proofs` lacks `delivery_hash`. Finished messages are not carried over,
+because the new outbox has no dispatch evidence for them. They stay in the backup file, and
+references to them in `email_idempotency_keys` and `patreon_link_proofs` become NULL. To roll
+back, restore the dump from step 1 and start the earlier code.
 
 ## Bounce / Complaint Spike
 
@@ -187,7 +270,7 @@ The long-running worker (`python -m src.workers.email_worker` via `run_forever`)
 ## Rollback
 
 1. Set `EMAIL_DELIVERY_ENABLED=false`.
-2. Stop `python -m src.workers.email_worker`.
+2. Keep a compatible worker running for event reconciliation while delivery is paused. Stop it before switching schema revisions.
 3. Keep additive email tables for inspection.
 4. Disable new email routes at ingress only if public API rollback is required.
 5. Do not destructively drop email tables until retention/legal review is complete.

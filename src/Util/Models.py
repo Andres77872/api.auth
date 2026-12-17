@@ -61,6 +61,8 @@ class User(BaseModelConfig):
     username: str
     email: Optional[str] = None
     password_hash: str
+    auth_generation: int = Field(default=1, ge=1, exclude=True, repr=False)
+    preserved_session: bytes | None = Field(default=None, exclude=True, repr=False)
     user_type: str = "consumer"
     created_at: datetime
     updated_at: Optional[datetime] = None

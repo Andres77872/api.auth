@@ -216,12 +216,12 @@ def test_validate_access_session_uses_jwt_family_context_before_full_cache(monke
     monkeypatch.setattr(cache_manager, "redis", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
     )
-    user = MagicMock(id="usr-db-1", user_hash="usr-hash-1", username="consumer", user_type="consumer", is_active=True)
+    user = MagicMock(id="usr-db-1", user_hash="usr-hash-1", username="consumer", auth_generation=1, user_type="consumer", is_active=True)
     project = MagicMock(id="prj-db-1", project_hash="prj-hash-1", project_name="Project One")
     group = MagicMock(group_name="Consumers")
 
@@ -252,7 +252,7 @@ def test_validate_access_session_rejects_revoked_family_even_with_full_cache(mon
     monkeypatch.setattr(cache_manager, "redis", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -288,7 +288,7 @@ def test_validate_access_session_rejects_claim_session_mismatch(monkeypatch):
     monkeypatch.setattr(cache_manager, "redis", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -299,6 +299,35 @@ def test_validate_access_session_rejects_claim_session_mismatch(monkeypatch):
 
     with pytest.raises(HTTPException):
         lifecycle.validate_access_session(pair.access_token)
+
+
+@pytest.mark.parametrize("generation", [1, 2])
+def test_role_change_fails_before_cached_authority_even_if_redis_was_not_cleared(monkeypatch, generation):
+    from fakeredis import FakeStrictRedis
+    from src.Util import auth_lifecycle as lifecycle
+    from src.Util.cache_manager import cache_manager
+
+    fake = FakeStrictRedis()
+    monkeypatch.setattr(lifecycle, "redis_client", fake)
+    monkeypatch.setattr(cache_manager, "redis", fake)
+    user = dict(id="usr-role", user_hash="usr-role-hash", username="role", user_type="root",
+                is_active=True, auth_generation=1)
+    project = dict(id="prj-role", project_hash="prj-role-hash", project_name="Role", is_active=True)
+    pair = lifecycle.issue_project_token_pair(user=user, project=project, permissions=["admin"], groups=[])
+    state = lifecycle._get_json("session:" + pair.access_claims["jti"])
+    assert state
+    # Even a previous password-change exception must not preserve the old role.
+    user.update(user_type="consumer", auth_generation=generation,
+                preserved_session=lifecycle.session_binding(user["id"], state))
+    read = MagicMock(side_effect=AssertionError("stale cache was consulted"))
+    monkeypatch.setattr(cache_manager, "get_session_full", read)
+    with pytest.raises(HTTPException) as denied:
+        lifecycle.validate_access_session(
+            pair.access_token, get_user_by_hash_fn=lambda *args, **kwargs: user,
+            get_project_by_hash_fn=lambda *args, **kwargs: project,
+        )
+    assert denied.value.status_code == 401
+    read.assert_not_called()
 
 
 def test_validate_access_session_rejects_archived_project_before_full_cache(monkeypatch):
@@ -313,7 +342,7 @@ def test_validate_access_session_rejects_archived_project_before_full_cache(monk
     monkeypatch.setattr(cache_manager, "redis", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-archived", "user_hash": "usr-hash-archived", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-archived", "user_hash": "usr-hash-archived", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-archived", "project_hash": "prj-hash-archived", "project_name": "Archived Project"},
         permissions=["read"],
         groups=["Consumers"],
@@ -331,7 +360,7 @@ def test_validate_access_session_rejects_archived_project_before_full_cache(monk
         permissions=["read"],
     ))
 
-    user = MagicMock(id="usr-archived", user_hash="usr-hash-archived", username="consumer", user_type="consumer", is_active=True)
+    user = MagicMock(id="usr-archived", user_hash="usr-hash-archived", username="consumer", auth_generation=1, user_type="consumer", is_active=True)
     project = MagicMock(id="prj-archived", project_hash="prj-hash-archived", project_name="Archived Project", is_active=True, archived=True)
 
     with patch.object(cache_manager, "get_session_full", wraps=cache_manager.get_session_full) as get_full_spy:
@@ -449,7 +478,7 @@ def test_validate_session_jti_cache_miss_does_not_rewrite_access_session_ttl(mon
     monkeypatch.setattr(cache_manager, "redis", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "404", "user_hash": "uhash_ttl", "username": "ttl_user", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "404", "user_hash": "uhash_ttl", "username": "ttl_user", "user_type": "consumer"},
         project={"id": "proj_404", "project_hash": "phash_ttl", "project_name": "TTL Project"},
         permissions=["read"],
         groups=["ttl_group"],
@@ -461,7 +490,7 @@ def test_validate_session_jti_cache_miss_does_not_rewrite_access_session_ttl(mon
     mock_group = MagicMock()
     mock_group.group_name = "ttl_group"
 
-    user_mock = MagicMock(id="404", user_hash="uhash_ttl", username="ttl_user", user_type="consumer", is_active=True)
+    user_mock = MagicMock(id="404", user_hash="uhash_ttl", username="ttl_user", auth_generation=1, user_type="consumer", is_active=True)
 
     with (
         patch.object(db_enhanced_mod, "get_user_by_hash", return_value=user_mock),

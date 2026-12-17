@@ -168,6 +168,7 @@ class Endpoints:
             "family_id": claims["family_id"],
             "session_id": claims["session_id"],
             "auth_time": claims.get("auth_time"),
+            "auth_generation": claims.get("auth_generation"),
         }
 
     def validated_grant(self, params):
@@ -185,7 +186,7 @@ class Endpoints:
                 return None
             context = auth_lifecycle.reconstruct_auth_context(
                 {
-                    "user_hash": login.user_hash,
+                    **binding,
                     "user_id": login.user_id,
                     "scope": "project",
                     "project_hash": project,

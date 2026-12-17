@@ -17,6 +17,7 @@ from src.Util.error_handler import ValidationError, ErrorCode, build_error_respo
 from src.Util.activity_logger import set_request_context, clear_request_context
 from src.Util.auth_constants import DEFAULT_ALLOWED_ORIGINS
 from src.Util.logger_ws import logger
+from src.middleware.log_privacy import route_label
 from src.mcp_auth import is_protocol_request
 from src.middleware.body_limit import apply_reject_cors_headers
 
@@ -107,15 +108,10 @@ class RequestValidationMiddleware(BaseHTTPMiddleware):
             
             # Prepare logging data
             data = {
-                'path': request.url.path,
-                'host': request.url.hostname,
-                'query': str(request.query_params),
+                'path': route_label(request),
                 'method': request.method,
-                'cl': request.headers.get('content-length'),
-                'ua': user_agent,
                 'status': response.status_code,
                 'time': process_time,
-                'ip': ip_address if ip_address else 'localhost'
             }
             
             # Log request in background

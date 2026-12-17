@@ -1,7 +1,4 @@
--- Additive migration: select the auth database before sourcing this file.
--- Install before deploying the bounded-password-work API. Existing links and the
--- atomic consumer remain unchanged. Use a migration administrator with routine
--- privileges (and SYSTEM_USER when replacing a system-user-defined routine).
+-- Requires the current generation-aware schema. Fresh installs use the canonical procedures.
 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 DELIMITER $$
 
@@ -18,11 +15,14 @@ BEGIN
     SELECT t.purpose INTO v_purpose
     FROM user_email_link_tokens t
     JOIN users u ON u.id = t.user_id
-    WHERE t.lookup_id = p_lookup_id
+    JOIN user_emails e ON e.id=t.user_email_id AND e.user_id=t.user_id
+    WHERE t.lookup_id = p_lookup_id AND t.auth_generation=u.auth_generation
+      AND e.status='activated' AND e.removed_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM email_suppressions s WHERE s.email_hash=e.email_hash AND s.is_active)
       AND t.purpose IN ('password_reset', 'admin_password_reset')
       AND t.consumed_at IS NULL
       AND t.revoked_at IS NULL
-      AND t.expires_at > NOW()
+      AND t.expires_at > UTC_TIMESTAMP()
       AND u.is_active = TRUE
       AND t.token_hash = UNHEX(SHA2(CONCAT(
           'password-reset:v2:',

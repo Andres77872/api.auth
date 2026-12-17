@@ -9,7 +9,7 @@ from scripts.migrations import billing_scope_upgrade as upgrade
 
 def test_canonical_upgrade_contains_only_replaced_billing_definitions():
     statements, objects = upgrade.load_plan()
-    assert len([kind for kind, _ in objects if kind == "PROCEDURE"]) == 23
+    assert len([kind for kind, _ in objects if kind == "PROCEDURE"]) == 24
     assert len([kind for kind, _ in objects if kind == "TRIGGER"]) == 31
     assert all(sql.startswith(("USE ", "SET ", "CREATE PROCEDURE ", "DROP PROCEDURE ",
                                "CREATE TRIGGER ", "DROP TRIGGER ")) for sql in statements)

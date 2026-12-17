@@ -39,7 +39,8 @@ CREATE PROCEDURE sp_log_api_request(
     IN p_referer VARCHAR(512),
     IN p_project_id VARCHAR(64),
     IN p_metadata JSON,
-    IN p_auth_method ENUM('session', 'api_key', 'anonymous', 'email_link', 'webhook', 'oauth')
+    IN p_auth_method ENUM('session', 'api_key', 'anonymous', 'email_link', 'webhook', 'oauth'),
+    IN p_endpoint_digest BINARY(32)
 )
 BEGIN
     INSERT INTO api_audit_log (
@@ -47,13 +48,14 @@ BEGIN
         user_id, user_type, session_id, auth_method,
         request_headers, request_body, request_query, request_size_bytes,
         request_timestamp, client_ip, user_agent, referer,
-        project_id, metadata, response_status
+        project_id, metadata, response_status, endpoint_digest
     ) VALUES (
         p_id, p_request_id, p_http_method, p_endpoint_path, p_route_pattern,
         p_user_id, p_user_type, p_session_id, p_auth_method,
-        p_request_headers, p_request_body, p_request_query, p_request_size_bytes,
-        NOW(), p_client_ip, p_user_agent, p_referer,
-        p_project_id, p_metadata, 0  -- Placeholder status, updated later
+        JSON_REMOVE(p_request_headers, '$.referer', '$.Referer', '$.referrer', '$.Referrer'),
+        p_request_body, NULL, p_request_size_bytes,
+        NOW(), p_client_ip, p_user_agent, NULL,
+        p_project_id, p_metadata, 0, p_endpoint_digest  -- Placeholder status, updated later
     );
 END$$
 
@@ -120,6 +122,7 @@ CREATE PROCEDURE sp_get_audit_logs_scoped(
     IN p_is_success BOOLEAN,
     IN p_security_event BOOLEAN,
     IN p_days INT,
+    IN p_endpoint_digest BINARY(32),
     IN p_allowed_projects JSON
 )
 BEGIN
@@ -144,7 +147,8 @@ BEGIN
       AND a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
       AND (p_user_id IS NULL OR a.user_id = p_user_id)
       AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) = p_project_id)
-      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
+      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%')
+           OR a.endpoint_digest = p_endpoint_digest)
       AND (p_http_method IS NULL OR a.http_method = p_http_method)
       AND (p_status_code IS NULL OR a.response_status = p_status_code)
       AND (p_is_success IS NULL OR a.is_success = p_is_success)
@@ -164,10 +168,11 @@ CREATE PROCEDURE sp_get_audit_logs(
     IN p_status_code INT,
     IN p_is_success BOOLEAN,
     IN p_security_event BOOLEAN,
-    IN p_days INT
+    IN p_days INT,
+    IN p_endpoint_digest BINARY(32)
 )
 BEGIN
-    CALL sp_get_audit_logs_scoped(p_limit, p_offset, p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, NULL);
+    CALL sp_get_audit_logs_scoped(p_limit, p_offset, p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, p_endpoint_digest, NULL);
 END$$
 
 -- ===================================================================================
@@ -183,6 +188,7 @@ CREATE PROCEDURE sp_count_audit_logs_scoped(
     IN p_is_success BOOLEAN,
     IN p_security_event BOOLEAN,
     IN p_days INT,
+    IN p_endpoint_digest BINARY(32),
     IN p_allowed_projects JSON
 )
 BEGIN
@@ -194,7 +200,8 @@ BEGIN
       AND a.request_timestamp >= DATE_SUB(NOW(), INTERVAL IFNULL(p_days, 30) DAY)
       AND (p_user_id IS NULL OR a.user_id = p_user_id)
       AND (p_project_id IS NULL OR IF(p_allowed_projects IS NULL, a.project_id, a.affected_project_id) = p_project_id)
-      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%'))
+      AND (p_endpoint_path IS NULL OR a.endpoint_path LIKE CONCAT('%', p_endpoint_path, '%')
+           OR a.endpoint_digest = p_endpoint_digest)
       AND (p_http_method IS NULL OR a.http_method = p_http_method)
       AND (p_status_code IS NULL OR a.response_status = p_status_code)
       AND (p_is_success IS NULL OR a.is_success = p_is_success)
@@ -210,10 +217,11 @@ CREATE PROCEDURE sp_count_audit_logs(
     IN p_status_code INT,
     IN p_is_success BOOLEAN,
     IN p_security_event BOOLEAN,
-    IN p_days INT
+    IN p_days INT,
+    IN p_endpoint_digest BINARY(32)
 )
 BEGIN
-    CALL sp_count_audit_logs_scoped(p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, NULL);
+    CALL sp_count_audit_logs_scoped(p_user_id, p_project_id, p_endpoint_path, p_http_method, p_status_code, p_is_success, p_security_event, p_days, p_endpoint_digest, NULL);
 END$$
 
 -- ===================================================================================

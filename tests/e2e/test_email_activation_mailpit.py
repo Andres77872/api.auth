@@ -80,6 +80,7 @@ def _session(*, token: str, username: str, user_id: str, user_hash: str, project
 
 def _login_user(*, username: str, email: str, user_id: str, user_hash: str):
     return _e2e_object(
+        auth_generation=2,  # The simulated activation has advanced the credential version.
         id=user_id,
         user_hash=user_hash,
         username=username,
@@ -102,21 +103,10 @@ class MailpitActivationHarness:
         self._messages: list[dict] = []
         self._tokens: dict[str, dict] = {}
         self.attempts: list[dict] = []
-        self.completed_idempotency: list[dict] = []
         self.activated_email: str | None = None
 
-    def begin_email_idempotency(self, **kwargs):
-        return {
-            "idempotency_status": "created",
-            "idempotency_id": kwargs.get("idempotency_id"),
-            "replay_status_code": 202,
-            "replay_body": kwargs.get("replay_body"),
-            "expires_at": kwargs.get("expires_at"),
-        }
-
-    def complete_email_idempotency(self, **kwargs):
-        self.completed_idempotency.append(dict(kwargs))
-        return {"idempotency_status": "complete", "email_message_id": kwargs.get("email_message_id")}
+    def get_email_idempotency(self, **kwargs):
+        return None
 
     def add_user_email_and_enqueue(self, **kwargs):
         token = {
@@ -153,13 +143,21 @@ class MailpitActivationHarness:
             "lifecycle_status": "accepted",
         }
 
-    def claim_email_messages(self, *, worker_id: str, limit: int, lease_seconds: int):
+    def begin_email_dispatch(self, **kwargs):
+        return {"status": "dispatching"}
+
+    def claim_email_messages(self, *, worker_id: str, provider: str, limit: int, lease_seconds: int):
+        from src.Util.email.templates import TEMPLATES, template_digest
         claimed = []
         for message in self._messages:
             if message["status"] not in {"pending", "retry"}:
                 continue
             message["status"] = "processing"
+            assert message["provider"] == provider
+            message.update(template_version=0, template_revision=1,
+                           template_digest=template_digest(TEMPLATES["email_activation"]))
             message["claimed_by"] = worker_id
+            message["claim_id"] = uuid.uuid4().hex
             message["lease_seconds"] = lease_seconds
             claimed.append(dict(message))
             if len(claimed) >= int(limit):
@@ -169,11 +167,8 @@ class MailpitActivationHarness:
     def is_recipient_suppressed(self, recipient_hash) -> bool:
         return False
 
-    def record_email_delivery_attempt(self, **kwargs):
-        self.attempts.append(dict(kwargs))
-        return {"status": kwargs.get("status")}
-
     def finalize_email_message(self, **kwargs):
+        self.attempts.append(dict(kwargs))
         message_id = kwargs.get("email_message_id")
         for message in self._messages:
             if message["email_message_id"] == message_id:
@@ -418,6 +413,8 @@ async def test_mailpit_activation_chain_register_add_deliver_verify_login(client
     monkeypatch.setenv("MAILPIT_SMTP_PORT", str(local_mailpit.smtp_port))
     monkeypatch.setenv("MAILPIT_API_BASE_URL", local_mailpit.api_base_url)
 
+    from tests.email_fixtures import catalog_row as _catalog_row
+    monkeypatch.setattr("src.Util.db.db_email_templates.get_active_template", _catalog_row)
     harness = MailpitActivationHarness()
     suffix = uuid.uuid4().hex[:10]
     username = f"mailpit_user_{suffix}"
@@ -455,7 +452,7 @@ async def test_mailpit_activation_chain_register_add_deliver_verify_login(client
     try:
         with patch("src.routes.users.db_email", harness), \
              patch("src.Util.email.route_support.db_email", harness), \
-             patch("src.Util.email.route_support.redis_client", e2e_env["redis"]):
+             patch("src.routes.users.email_change_authority", return_value={"auth_generation":1, "session_binding":bytes(32)}):
             add_response = await client.post(
                 "/users/me/emails",
                 data={"email": email},
@@ -477,8 +474,7 @@ async def test_mailpit_activation_chain_register_add_deliver_verify_login(client
 
         with patch("src.routes.auth.db_email", harness), \
              patch("src.Util.email.route_support.db_email", harness), \
-             patch("src.Util.email.route_support.redis_client", e2e_env["redis"]), \
-             patch("src.routes.auth.revoke_user_auth_state") as revoke_auth_state:
+             patch("src.routes.auth.cleanup_committed_auth") as revoke_auth_state:
             verify_response = await client.post("/auth/email/verify", json={"token": token})
         assert verify_response.status_code == 202
         assert "access_token" not in verify_response.cookies

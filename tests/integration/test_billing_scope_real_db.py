@@ -333,7 +333,6 @@ async def test_existing_client_checkout_webhook_and_historical_refund_roundtrip(
         monkeypatch.setenv(name, "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", token)
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", "https://app.test")
-    monkeypatch.setattr(stripe_webhooks, "_DELIVERY_MEMORY_LEDGER", set())
     monkeypatch.setattr(stripe_webhooks, "_invalidate_user_sessions", lambda *_: None)
     monkeypatch.setattr(stripe_webhooks, "get_billing_group_by_hash",
                         lambda **_: {"id": a["group"], "status": "active", "webhooks_enabled": True})

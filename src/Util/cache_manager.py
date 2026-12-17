@@ -25,7 +25,6 @@ from src.Util.auth_constants import (
     EMAIL_COOLDOWN_PREFIX as AUTH_EMAIL_COOLDOWN_PREFIX,
     EMAIL_IDEMPOTENCY_CACHE_PREFIX as AUTH_EMAIL_IDEMPOTENCY_CACHE_PREFIX,
     EMAIL_RATE_PREFIX as AUTH_EMAIL_RATE_PREFIX,
-    EMAIL_WEBHOOK_EVENT_PREFIX as AUTH_EMAIL_WEBHOOK_EVENT_PREFIX,
     EMAIL_WORKER_WAKE_PREFIX as AUTH_EMAIL_WORKER_WAKE_PREFIX,
 )
 from src.Util.db_config import redis_client
@@ -58,7 +57,6 @@ APIKEY_PREFIX = "apikey:"
 EMAIL_RATE_PREFIX = AUTH_EMAIL_RATE_PREFIX
 EMAIL_COOLDOWN_PREFIX = AUTH_EMAIL_COOLDOWN_PREFIX
 EMAIL_IDEMPOTENCY_CACHE_PREFIX = AUTH_EMAIL_IDEMPOTENCY_CACHE_PREFIX
-EMAIL_WEBHOOK_EVENT_PREFIX = AUTH_EMAIL_WEBHOOK_EVENT_PREFIX
 EMAIL_WORKER_WAKE_PREFIX = AUTH_EMAIL_WORKER_WAKE_PREFIX
 PASSWORD_CHANGE_RATE_PREFIX = AUTH_PASSWORD_CHANGE_RATE_PREFIX
 
@@ -163,10 +161,6 @@ class CacheManager:
         return CacheManager._stable_email_key(EMAIL_IDEMPOTENCY_CACHE_PREFIX, scope, key_hash)
 
     @staticmethod
-    def email_webhook_event_key(provider: str, event_id: str) -> str:
-        return CacheManager._stable_email_key(EMAIL_WEBHOOK_EVENT_PREFIX, provider, event_id)
-
-    @staticmethod
     def email_worker_wake_key(worker_name: str = "global") -> str:
         return CacheManager._stable_email_key(EMAIL_WORKER_WAKE_PREFIX, "wake", worker_name)
 
@@ -258,10 +252,6 @@ class CacheManager:
     def get_email_idempotency_replay(self, key: str) -> Optional[Dict[str, Any]]:
         """Fetch cached email idempotency replay metadata if present."""
         return self.get_json(key)
-
-    def mark_email_webhook_event_seen(self, key: str, ttl_seconds: int) -> bool:
-        """Return True only the first time a webhook event key is observed."""
-        return bool(self.redis.set(key, "1", ex=max(1, int(ttl_seconds)), nx=True))
 
     def wake_email_worker(self, worker_name: str = "global", ttl_seconds: int = 30) -> bool:
         """Best-effort Redis wake marker; the DB outbox remains canonical."""

@@ -30,7 +30,7 @@ def _ticket(reply):
     return re.search(r'name="ticket"[^>]* value="([^"]+)"', reply.text)[1]
 
 
-async def _mcp(client, token, name=None):
+async def _mcp(client, token, name=None, *, arguments=None):
     method = "tools/call" if name else "tools/list"
     headers = {
         "Authorization": "Bearer " + token,
@@ -46,14 +46,14 @@ async def _mcp(client, token, name=None):
         }
     }
     if name:
-        params.update(name=name, arguments={})
+        params.update(name=name, arguments=arguments or {})
         headers["Mcp-Name"] = name
     return await client.post(
         "/mcp", headers=headers, json={"jsonrpc": "2.0", "method": method, "id": 1, "params": params}
     )
 
 
-async def _exercise(dashboard, browser, connector, credentials, project):
+async def _exercise(dashboard, browser, connector, credentials, project, project_name):
     # A fresh issuer starts with its own resource off. Use the same HTTP API as
     # the dashboard, including a separate confidential client for Claude Web.
     (await dashboard.post("/auth/platform/login", data=credentials)).raise_for_status()
@@ -138,7 +138,10 @@ async def _exercise(dashboard, browser, connector, credentials, project):
     listing = (await _mcp(connector, pair["access_token"])).raise_for_status().json()["result"]
     names = {tool["name"] for tool in listing["tools"]}
     assert "projects__list_projects" in names and "projects__update_project_details" not in names
-    result = await _mcp(connector, pair["access_token"], "projects__list_projects")
+    # A shared disposable database can have more than one page of projects
+    # created in the same second. Ask for the one this grant was issued for.
+    result = await _mcp(connector, pair["access_token"], "projects__list_projects",
+                        arguments={"query": {"search": project_name}})
     assert not result.raise_for_status().json()["result"].get("isError") and project in result.text
     refresh = {"grant_type": "refresh_token", "refresh_token": pair["refresh_token"], "resource": RESOURCE}
     new = (await connector.post("/oauth/token", auth=auth, data=refresh)).raise_for_status().json()
@@ -173,7 +176,7 @@ async def test_remote_connector_lifecycle(app, real_db_conn, monkeypatch):
     try:
         password = secrets.token_urlsafe(26)
         root = factory.create_user(user_type="root", password_hash=hash_password(password))
-        project = factory.create_project()["project_hash"]
+        project = factory.create_project()
         monkeypatch.setattr(app, "state", State())
         monkeypatch.setattr(app.router, "routes", list(app.routes))
         monkeypatch.setenv("PUBLIC_API_BASE_URL", ISSUER + "/")
@@ -194,7 +197,8 @@ async def test_remote_connector_lifecycle(app, real_db_conn, monkeypatch):
             session() as connector,
         ):
             await _exercise(
-                dashboard, browser, connector, {"username": root["username"], "password": password}, project
+                dashboard, browser, connector, {"username": root["username"], "password": password},
+                project["project_hash"], project["project_name"],
             )
         assert "/projects" in logged_paths
     finally:

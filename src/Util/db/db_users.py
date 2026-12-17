@@ -17,6 +17,7 @@ Key features:
 """
 
 import json
+import logging
 import secrets
 import uuid
 from datetime import datetime
@@ -324,6 +325,7 @@ def get_user_by_credentials(username: str, password: str) -> Optional[User]:
                 created_at,
                 last_login,
                 is_active_flag,
+                auth_generation,
             ) = result
 
             if not stored_password_hash:
@@ -334,34 +336,36 @@ def get_user_by_credentials(username: str, password: str) -> Optional[User]:
             if not verify_password(password, stored_password_hash):
                 return None
 
-            # Check if password hash needs migration to Argon2
+            # Never stamp a login with a newer generation than the verified credential.
+            # End the snapshot before checking concurrent changes under a current read.
+            con.commit()
             if needs_rehash(stored_password_hash):
-                # Migrate password hash (non-critical, don't fail login if it fails)
-                try:
-                    new_password_hash = hash_password(password)
-                    cur.callproc('sp_update_password_hash', [user_id, new_password_hash])
-                    con.commit()
-
-                    # Update the result with new hash for return
-                    result = list(result)
-                    result[4] = new_password_hash
-                    
-                    import logging
-                    logging.getLogger(__name__).info(f"Password migrated to Argon2 for user: {db_username}")
-
-                except Exception as e:
-                    import logging
-                    logging.getLogger(__name__).warning(
-                        f"Password migration failed for user {db_username}: {str(e)}"
-                    )
-                    # Continue with login even if migration fails
+                new_hash = hash_password(password)
+                cur.callproc('sp_update_password_hash', [user_id, stored_password_hash, auth_generation, new_hash])
+                applied = cur.fetchone()
+                while cur.nextset():
+                    pass
+                if not applied or applied[0] != 1:
+                    con.rollback()
+                    return None
+                stored_password_hash = new_hash
+            cur.execute(
+                "SELECT 1 FROM users WHERE id=%s AND is_active AND auth_generation=%s "
+                "AND BINARY password_hash=BINARY %s FOR SHARE",
+                (user_id, auth_generation, stored_password_hash),
+            )
+            current = cur.fetchone()
+            con.commit()
+            if not current:
+                return None
 
             return User(
                 id=user_id,
                 user_hash=user_hash,
                 username=db_username,
                 email=db_email,
-                password_hash=result[4] if isinstance(result, list) else stored_password_hash,
+                password_hash=stored_password_hash,
+                auth_generation=auth_generation,
                 user_type=user_type,
                 created_at=created_at,
                 last_login=None,  # Field doesn't exist in DB yet
@@ -408,7 +412,9 @@ def get_user_by_id(user_id: str) -> Optional[User]:
                     created_at=result[7],
                     updated_at=result[9],
                     last_login=result[8],
-                    is_active=bool(result[10])
+                    is_active=bool(result[10]),
+                    auth_generation=result[11],
+                    preserved_session=result[12],
                 )
             return None
     
@@ -454,7 +460,9 @@ def get_user_by_hash(user_hash: str, include_inactive: bool = False) -> Optional
                     created_at=result[7],
                     updated_at=result[9],
                     last_login=result[8],
-                    is_active=bool(result[10])
+                    is_active=bool(result[10]),
+                    auth_generation=result[11],
+                    preserved_session=result[12],
                 )
             return None
     
@@ -567,13 +575,15 @@ def change_user_password(
     user_id: str,
     current_password: str,
     new_password: str,
+    auth_generation: int,
+    session_binding: bytes,
     username: str | None = None,
     email: str | None = None,
 ) -> Dict[str, Any]:
     """Change a user's password after current-password re-authentication.
 
     Python owns policy, verification, and Argon2 hashing. SQL only locks the
-    current row and performs the conditional old-hash match/update transition.
+    row only for the conditional old-hash and generation transition.
     Submitted password material is never logged, persisted, or returned.
     """
 
@@ -581,14 +591,12 @@ def change_user_password(
     with get_connection() as con:
         cur = con.cursor()
         try:
-            con.begin()
             cur.execute(
                 """
                 SELECT password_hash, is_active
                 FROM users
                 WHERE id = %s
                   AND is_active = TRUE
-                FOR UPDATE
                 """,
                 (user_id,),
             )
@@ -603,9 +611,10 @@ def change_user_password(
             assert_password_policy(new_password, username=username, email=email)
             new_hash = hash_password(new_password)
 
+            con.begin()
             cur.callproc(
                 "sp_change_user_password_if_hash_matches",
-                [user_id, stored_hash, new_hash],
+                [user_id, stored_hash, new_hash, auth_generation, session_binding],
             )
             result = cur.fetchone()
             while cur.nextset():
@@ -625,8 +634,12 @@ def change_user_password(
             except Exception:
                 pass
 
-    cache_manager.invalidate_user_cache(user_id)
-    return {"password_changed": True, "rows_affected": rows_affected}
+    try:
+        cache_manager.invalidate_user_cache(user_id)
+    except Exception:
+        logging.warning("User cache cleanup deferred after password change")
+    return {"password_changed": True, "rows_affected": rows_affected,
+            "auth_generation": _row_value(result, "auth_generation", 1)}
 
 
 def set_user_active_status(user_id: str, is_active: bool) -> bool:

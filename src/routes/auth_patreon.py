@@ -49,7 +49,7 @@ from src.Util.email.route_support import (
     public_base_url,
     user_agent,
 )
-from src.Util.email.security import encrypt_render_payload
+from src.Util.email.security import encrypt_render_payload, hash_email, normalize_email
 from src.Util.error_handler import AuthenticationError, ErrorCode, rate_limit_headers
 from src.Util.patreon.client import PatreonClient
 from src.Util.patreon.catalog import ensure_patreon_catalog_safely
@@ -1513,8 +1513,9 @@ async def _create_link_proof(
     proof_email_hash = hash_patreon_email(email=proof_email, pepper=email_pepper)
     proof_email_masked = mask_patreon_email(proof_email)
 
+    proof_ttl_seconds = int(getattr(config, "proof_token_ttl_seconds", 900))
     generated = generate_patreon_proof_token(
-        ttl_seconds=int(getattr(config, "proof_token_ttl_seconds", 900) or 900),
+        ttl_seconds=proof_ttl_seconds,
         pepper=proof_pepper,
     )
     render_payload = _proof_render_payload(
@@ -1539,10 +1540,11 @@ async def _create_link_proof(
         "lookup_id": generated.lookup_id,
         "token_hash": generated.token_hash,
         "token_fingerprint": generated.token_fingerprint,
-        "expires_at": generated.expires_at,
+        "proof_ttl_seconds": proof_ttl_seconds,
         "email_message_id": f"em-{secrets.token_hex(16)}",
-        "recipient_email": normalize_patreon_email(proof_email),
-        "provider": getattr(email_config, "provider", "fake"),
+        "recipient_email": normalize_email(proof_email),
+        "delivery_hash": hash_email(proof_email, pepper=email_config.hash_pepper_bytes),
+        "provider": email_config.provider,
         "provider_idempotency_key": f"patreon-link-proof-{generated.lookup_id}",
         "render_payload_ciphertext": render_payload_ciphertext,
         "created_ip_hash": hash_route_value(client_ip(request), email_config),

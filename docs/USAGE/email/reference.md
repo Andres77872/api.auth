@@ -35,7 +35,7 @@ Prefix `/internal/email`. Access token of a root user (`require_root_user`).
 
 | Path | Method | Auth | Success |
 | --- | --- | --- | --- |
-| `/webhooks/email/resend` | POST | `svix-id`, `svix-timestamp`, `svix-signature` headers, verified over the raw body with `RESEND_WEBHOOK_SECRET` | `204` with no body |
+| `/webhooks/email/resend` | POST | `svix-id`, `svix-timestamp`, `svix-signature` headers, verified over the raw body with `RESEND_WEBHOOK_SECRET` | `200` after durable receipt |
 
 ## Request bodies
 
@@ -94,13 +94,16 @@ version before a rollback. It stops at the first violation and returns it as `40
 1. Subject, HTML and text are present and within the length limits; the subject is one line.
 2. Every `$name` or `${name}` placeholder is in the code's allowed variables. A stray `$` is an
    error; write `$$` for a literal dollar sign.
-3. Every required variable is referenced.
+3. Both bodies must show required content. Use the complete action placeholder as the
+   `href` of a visible HTML link and place the URL on its own line in plain text. Show a
+   Patreon proof code separately in both bodies. Only controlled cosmetic variables may
+   appear in identity subjects. Dynamic templates cannot declare identity secrets.
 4. HTML safety:
    - allowed tags: `html`, `head`, `body`, `title`, `meta`, `style`, `table`, `thead`, `tbody`,
      `tfoot`, `tr`, `td`, `th`, `div`, `span`, `p`, `br`, `hr`, `a`, `img`, `h1`–`h6`, `strong`,
      `b`, `em`, `i`, `u`, `small`, `blockquote`, `ul`, `ol`, `li`, `center`, `font`;
    - no `on*` attributes, no `srcdoc`, no `<meta http-equiv="refresh">`;
-   - URL attributes (`href`, `src`, `background`, `action`) use `http`, `https`, `mailto`, a
+   - URL attributes (`href`, `src`) use `http`, `https`, `mailto`, a
      relative path, or start with a `$` placeholder;
    - `style` values contain no `expression(`, `javascript:`, `vbscript:`, `@import`,
      `behavior:` or `-moz-binding`.
@@ -114,8 +117,8 @@ Common messages: `template uses variables outside the allowlist: ...`,
 ## Template variables
 
 Values are HTML-escaped in the HTML part. When a message does not supply them, `app_name`,
-`recipient_masked`, `expires_in`, `support_email`, `event_title`, `message` and `status_summary`
-fall back to built-in defaults. Any other placeholder used in the template must be supplied, even
+`recipient_masked`, `expires_in`, `support_email` and `event_title`
+can use built-in defaults. Required business fields such as `message` and `status_summary` must be supplied. Any other placeholder used in the template must be supplied, even
 if it is not required, or rendering fails. Required variables must have a non-empty value.
 
 Activation and password-reset emails set `expires_in` from the configured link lifetime (see
@@ -125,7 +128,8 @@ Activation and password-reset emails set `expires_in` from the configured link l
 | Code | Allowed variables |
 | --- | --- |
 | `email_activation` | `app_name`, `recipient_masked`, `expires_in`, `support_email`, `activation_link` |
-| `password_reset`, `admin_password_reset` | `app_name`, `recipient_masked`, `expires_in`, `support_email`, `reset_link` |
+| `password_reset` | `app_name`, `recipient_masked`, `expires_in`, `support_email`, `reset_link` |
+| `admin_password_reset` | Same fields as `password_reset` plus `admin_notice`. The server supplies this fixed notice. Both bodies must display it. |
 | `security_notification` | `app_name`, `support_email`, `event_title`, `message` |
 | `delivery_operation` | `app_name`, `support_email`, `status_summary` |
 | `email_credit_grant_notification` | `app_name`, `recipient_masked`, `credits`, `action_url`, `expires_at`, `support_email`, `expires_in` |
@@ -240,6 +244,7 @@ recipient address, body and variables are never returned.
 | `400` | `VAL_3001` | Draft fails [validation](#draft-validation), or the stored version fails it on rollback |
 | `400` | `VAL_3001` | "Email template state is unavailable" (catalog could not be read) |
 | `400` | `VAL_3001` | Send-test: template disabled; no activated email ("You have no verified email address on file ..."); "Email delivery is not ready (status: ...)"; "Test email could not be sent by the provider" |
+| `503` | `INT_7003` | Direct test delivery requires a capture transport and a successful eligibility check. |
 | `400` | `INT_7005` | Send-test: "Too many test emails; please wait before sending another" |
 
 ### Internal email errors
@@ -263,41 +268,49 @@ recipient address, body and variables are never returned.
 
 | Status | When |
 | --- | --- |
-| `400` | "Invalid webhook signature": a Svix header is missing, the signature or timestamp fails verification, or `RESEND_WEBHOOK_SECRET` is not set |
-| `500` | Applying the event to the database failed |
+| `400` | Missing, duplicated or invalid Svix headers, stale signature or invalid signed object |
+| `413` | Body exceeds the API limit |
+| `503` | Verification configuration unavailable or MySQL did not confirm durable receipt |
 
 ## Webhook events
 
-The event type is read from `type`, `event` or `event_type`; the event ID from `id`, `event_id`,
-`provider_event_id` or the `svix-id` header; the provider message ID from `data.email_id`. The
-local message is matched by `data.email_message_id` when present, otherwise by provider message
-ID.
+The API verifies the exact bytes and stores one minimal receipt per provider and signed
+`svix-id`. A `200` confirms persistence, including duplicate and ignored events.
+A duplicate with different signed content raises a conflict flag and preserves the original.
+See [Resend webhook delivery](https://resend.com/docs/webhooks/create-webhook) and
+[signature verification](https://resend.com/docs/webhooks/verify-webhooks-requests).
 
-| Effect | Accepted `type` values | Message status | Activity written |
-| --- | --- | --- | --- |
-| Sent | `sent`, `email.sent` | Unchanged; attempt recorded | `email_message_sent` |
-| Delivered | `delivered`, `email.delivered`, `delivery.delivered` | `delivered` | `email_message_delivered` |
-| Bounced | `bounced`, `bounce`, `hard_bounce`, `email.bounced` | `bounced`; recipient suppressed (`hard_bounce`) | `email_message_bounced`, `email_suppression_updated` |
-| Complained | `complained`, `complaint`, `email.complained` | `complained`; recipient suppressed (`complaint`) | `email_message_complained`, `email_suppression_updated` |
+| Event | Effect |
+| --- | --- |
+| `email.sent` | Records provider acceptance |
+| `email.delivered` | Marks delivery unless a stronger result exists |
+| `email.suppressed` | Blocks subsequent transport |
+| `email.bounced` | A permanent bounce withdraws the channel and blocks delivery. An explicit temporary bounce is ignored. Unknown bounce classifications require review. |
+| `email.complained` | Withdraws the channel and blocks delivery |
+| Other types | Records an ignored receipt |
 
-Other types are ignored and still answered with `204`. Duplicate event IDs are skipped: first by a
-Redis marker kept for 24 hours, then by `sp_apply_email_provider_event`, which checks
-`email_delivery_attempts`. The marker is removed again when the database update fails, so the
-provider's retry of a `500` is applied. Events whose message cannot be found change nothing. Suppression also
-sets a matching `activated` account email to `suppressed` and clears its primary flag.
+Match by provider and external message ID. The signed delivery reference and matching mailbox
+digest can resolve a submission with an unknown outcome. A contradictory local ID, digest,
+reference or ambiguous recipient requires review. Cancelled and dead messages stay closed.
+Duplicate and lower-priority events do not create transport attempts. An earlier permanent
+bounce or complaint survives a later delivery event.
+
+The worker checks pending receipts in groups of 50. Events waiting five minutes degrade
+health. Unmatched receipts move to review at 48 hours. Receipt retention is 30 days.
+The API stores no raw event, signature, subject or recipient address in the receipt.
 
 ## Outbox statuses and worker error codes
 
 | Status | Meaning |
 | --- | --- |
 | `pending` | Queued, not yet claimed |
-| `processing` | Claimed by a worker under a lease; reclaimed if the lease expires |
+| `processing` | Only an expired `reserved` claim can be reclaimed. A timed-out `dispatching` attempt becomes `uncertain` pending reconciliation. |
 | `retry` | Failed; waiting for `next_attempt_at` |
 | `sent` | Accepted by the provider |
 | `delivered`, `bounced`, `complained` | Set by webhook events |
-| `suppressed` | Not sent: recipient on the suppression list |
+| `suppressed` | A local block prevented submission or the provider reported suppression |
 | `dead` | Retries exhausted or permanent failure |
-| `cancelled` | Template disabled, or user data erased |
+| `cancelled` | Revoked, expired, superseded or consumed proof, disabled template, ineligible user or erasure |
 
 | `last_error_code` | Outcome |
 | --- | --- |
@@ -305,8 +318,13 @@ sets a matching `activated` account email to `suppressed` and clears its primary
 | `EMAIL_TEMPLATE_DISABLED` | `cancelled` |
 | `EMAIL_TEMPLATE_LOOKUP_FAILED` | `retry` (template catalog unreadable) |
 | `EMAIL_RENDER_FAILED` | `dead` at once (render error or missing recipient) |
-| `EMAIL_PROVIDER_FAILED` | `retry`, or `dead` when the provider marks the error non-retryable |
-| `EMAIL_WORKER_FAILED` | `retry` (unexpected error) |
+| `EMAIL_PROVIDER_FAILED` | Known temporary rejection. Retry while the proof, attempt budget and retry window permit it. |
+| `EMAIL_PREPARATION_FAILED` / `EMAIL_PREFLIGHT_FAILED` | Retry authorization before contacting the provider |
+| `EMAIL_SUPPRESSION_UNAVAILABLE` | Postpone delivery pending an explicit suppression decision |
+| `EMAIL_PROVIDER_REJECTED` | `dead` after an explicit permanent rejection |
+| `EMAIL_DELIVERY_UNCERTAIN` | `processing` pending reconciliation, excluded from ordinary claims |
+| `EMAIL_RECONCILIATION_EXPIRED` | `dead` after the reconciliation deadline |
+| `EMAIL_NO_LONGER_ELIGIBLE` / `EMAIL_PROOF_CLOSED` | `cancelled` after eligibility or proof loss |
 
 ## Configuration
 
@@ -332,7 +350,7 @@ maintained template.
 | --- | --- | --- |
 | `RESEND_API_KEY` | — | Required for `resend` readiness |
 | `RESEND_WEBHOOK_SECRET` | — | Svix signing secret; required for `resend` readiness and for the webhook |
-| `RESEND_WEBHOOK_TOLERANCE_SECONDS` | `300` | Parsed but not used; Svix applies its own fixed 5-minute tolerance |
+| `RESEND_WEBHOOK_TOLERANCE_SECONDS` | `300` | Can tighten the 300-second Svix verification window |
 | `MAILPIT_SMTP_HOST`, `MAILPIT_SMTP_PORT` | — | Required for `mailpit` readiness |
 | `MAILPIT_API_BASE_URL` | — | Parsed; used only by e2e tests |
 
@@ -407,5 +425,4 @@ to start.
 | --- | --- | --- |
 | `email_rate:{bucket}:{digest}` | Bucket window | Rate-limit counters |
 | `email_cooldown:{purpose}:{digest}` | Cooldown | Resend cooldown |
-| Webhook event marker (`CacheManager.email_webhook_event_key`) | 24 hours | First-seen check for provider event IDs |
 | Worker heartbeat | 120 seconds | Written after each drain; read by `GET /system/health` |

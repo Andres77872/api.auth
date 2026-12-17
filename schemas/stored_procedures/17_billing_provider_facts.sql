@@ -19,6 +19,20 @@ DELIMITER $$
 
 -- Shared ownership checks also run from integrity triggers. Original Checkout
 -- intents are server-created evidence and remain valid after project reassignment.
+--
+-- Inside a procedure or trigger, `IF EXISTS (SELECT ...)` is a locking read: it takes a
+-- shared lock on every index record it examines and keeps it until the transaction
+-- ends. Each check below therefore looks rows up by one indexed key at a time, so it
+-- locks the rows it matches, or the gap where they would be, and nothing else. A single
+-- query joining several keys with OR reads the whole table, locks every row of it, and
+-- makes any two writes running at once deadlock.
+--
+-- `v_user_billing_group_access` is the exception: it is read with `SELECT ... INTO`
+-- and filtered by parameters or local variables. Only in that form does MySQL apply
+-- the filter inside the view and reach the user's rows by index. Inside `IF EXISTS`,
+-- or compared with `NEW.column` in a trigger, it builds the view for every user, and
+-- the locking read of `IF EXISTS` then locks every row of `users` and of the group
+-- and project tables. A `SELECT ... INTO` takes no row locks.
 DROP PROCEDURE IF EXISTS sp_billing_assert_customer_owner$$
 CREATE PROCEDURE sp_billing_assert_customer_owner(
     IN p_user_id VARCHAR(64), IN p_group_id VARCHAR(64),
@@ -58,10 +72,20 @@ CREATE PROCEDURE sp_billing_assert_purchase_scope(
     IN p_purchase_ref VARCHAR(64), IN p_checkout_ref VARCHAR(64)
 )
 BEGIN
+    DECLARE v_group_access INT DEFAULT 0;
     CALL sp_billing_assert_customer_owner(p_user_id, p_group_id, p_provider, p_customer_id);
+    -- An intent found by either ref must be this purchase's own.
     IF EXISTS (
         SELECT 1 FROM billing_checkout_intents
-        WHERE (checkout_ref = p_checkout_ref OR purchase_ref = p_purchase_ref)
+        WHERE checkout_ref = p_checkout_ref
+          AND (user_id <> p_user_id OR project_id <> p_project_id
+               OR billing_group_id <> p_group_id OR provider <> p_provider
+               OR intent_type <> 'credit_purchase'
+               OR NOT (purchase_ref <=> p_purchase_ref)
+               OR (p_checkout_ref IS NOT NULL AND checkout_ref <> p_checkout_ref))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_checkout_intents
+        WHERE purchase_ref = p_purchase_ref
           AND (user_id <> p_user_id OR project_id <> p_project_id
                OR billing_group_id <> p_group_id OR provider <> p_provider
                OR intent_type <> 'credit_purchase'
@@ -72,16 +96,19 @@ BEGIN
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM billing_checkout_intents
-        WHERE (checkout_ref = p_checkout_ref OR purchase_ref = p_purchase_ref)
+        WHERE purchase_ref = p_purchase_ref
           AND user_id = p_user_id AND project_id = p_project_id
           AND billing_group_id = p_group_id AND provider = p_provider
-          AND purchase_ref = p_purchase_ref AND intent_type = 'credit_purchase'
-    ) AND NOT EXISTS (
-        SELECT 1 FROM v_user_billing_group_access
-        WHERE user_id = p_user_id AND project_id = p_project_id
-          AND billing_group_id = p_group_id AND billing_group_provider = p_provider
+          AND intent_type = 'credit_purchase'
     ) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing purchase project ownership conflict';
+        -- No Checkout of its own: the user must be able to reach the project's group now.
+        -- A plain SELECT filtered by parameters; see the note at the top of this file.
+        SELECT COUNT(*) INTO v_group_access FROM v_user_billing_group_access
+        WHERE user_id = p_user_id AND project_id = p_project_id
+          AND billing_group_id = p_group_id AND billing_group_provider = p_provider;
+        IF v_group_access = 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing purchase project ownership conflict';
+        END IF;
     END IF;
 END$$
 
@@ -412,12 +439,30 @@ CREATE PROCEDURE sp_billing_assert_customer_upsert(
     IN p_provider VARCHAR(32), IN p_ref VARCHAR(64), IN p_hmac BINARY(32)
 )
 BEGIN
+    -- A row found by any of its four keys must be this user's customer for this group,
+    -- provider and provider id: the row id, the customer ref, the provider id, and the
+    -- one live customer of the (user, group, provider) scope. The last lookup goes
+    -- through the generated column of that scope's unique key.
     IF EXISTS (
         SELECT 1 FROM billing_customers
-        WHERE (id = p_id OR customer_ref = p_ref
-               OR (provider = p_provider AND provider_customer_id_hmac = p_hmac)
-               OR (user_id = p_user AND billing_group_id = p_group AND provider = p_provider
-                   AND status IN ('creating','active','stale')))
+        WHERE id = p_id
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR NOT (provider_customer_id_hmac <=> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_customers
+        WHERE customer_ref = p_ref
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR NOT (provider_customer_id_hmac <=> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_customers
+        WHERE provider = p_provider AND provider_customer_id_hmac = p_hmac
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR NOT (provider_customer_id_hmac <=> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_customers
+        WHERE active_user_group_provider = CONCAT(p_user, ':', p_group, ':', p_provider)
+          AND user_id = p_user AND billing_group_id = p_group AND provider = p_provider
+          AND status IN ('creating','active','stale')
           AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
                OR NOT (provider_customer_id_hmac <=> p_hmac))
     ) THEN
@@ -433,12 +478,37 @@ CREATE PROCEDURE sp_billing_assert_subscription_upsert(
 )
 BEGIN
     CALL sp_billing_assert_customer_owner(p_user, p_group, p_provider, p_customer);
+    -- A row found by any of its four keys must be this user's subscription for this
+    -- group, provider and customer, with this provider id when both are known: the row
+    -- id, the subscription ref, the provider id, and the one live subscription of the
+    -- (user, group, provider) scope. The last lookup goes through the generated column
+    -- of that scope's unique key.
     IF EXISTS (
         SELECT 1 FROM billing_subscriptions
-        WHERE (id = p_id OR subscription_ref = p_ref
-               OR (provider = p_provider AND provider_subscription_id_hmac = p_hmac)
-               OR (user_id = p_user AND billing_group_id = p_group AND provider = p_provider
-                   AND status IN ('pending','incomplete','trialing','active','past_due','unpaid','paused','stale','unknown')))
+        WHERE id = p_id
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR customer_id <> p_customer
+               OR (p_hmac IS NOT NULL AND provider_subscription_id_hmac IS NOT NULL
+                   AND provider_subscription_id_hmac <> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_subscriptions
+        WHERE subscription_ref = p_ref
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR customer_id <> p_customer
+               OR (p_hmac IS NOT NULL AND provider_subscription_id_hmac IS NOT NULL
+                   AND provider_subscription_id_hmac <> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_subscriptions
+        WHERE provider = p_provider AND provider_subscription_id_hmac = p_hmac
+          AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
+               OR customer_id <> p_customer
+               OR (p_hmac IS NOT NULL AND provider_subscription_id_hmac IS NOT NULL
+                   AND provider_subscription_id_hmac <> p_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_subscriptions
+        WHERE active_user_group_provider = CONCAT(p_user, ':', p_group, ':', p_provider)
+          AND user_id = p_user AND billing_group_id = p_group AND provider = p_provider
+          AND status IN ('pending','incomplete','trialing','active','past_due','unpaid','paused','stale','unknown')
           AND (user_id <> p_user OR billing_group_id <> p_group OR provider <> p_provider
                OR customer_id <> p_customer
                OR (p_hmac IS NOT NULL AND provider_subscription_id_hmac IS NOT NULL
@@ -458,11 +528,33 @@ CREATE PROCEDURE sp_billing_assert_purchase_upsert(
     IN p_payment_hmac BINARY(32), IN p_charge_hmac BINARY(32)
 )
 BEGIN
+    -- A row found by any of its four keys must be this purchase: the row id, the purchase
+    -- ref, the payment intent id and the charge id.
+    --
+    -- The two provider-id lookups name their index. Left to choose, the optimizer can
+    -- take another index that starts with `provider` and read every row, which locks the
+    -- whole table again. This form of hint is skipped with a warning when the index does
+    -- not exist, so the procedure still works on a database the indexes have not reached.
     IF EXISTS (
         SELECT 1 FROM billing_purchase_events
-        WHERE (id = p_id OR purchase_ref = p_ref
-               OR (provider = p_provider AND provider_payment_intent_id_hmac = p_payment_hmac)
-               OR (provider = p_provider AND provider_charge_id_hmac = p_charge_hmac))
+        WHERE id = p_id
+          AND (user_id <> p_user OR project_id <> p_project OR billing_group_id <> p_group
+               OR provider <> p_provider OR purchase_ref <> p_ref)
+    ) OR EXISTS (
+        SELECT 1 FROM billing_purchase_events
+        WHERE purchase_ref = p_ref
+          AND (user_id <> p_user OR project_id <> p_project OR billing_group_id <> p_group
+               OR provider <> p_provider OR purchase_ref <> p_ref)
+    ) OR EXISTS (
+        SELECT /*+ INDEX(billing_purchase_events idx_billing_purchase_payment_hmac) */ 1
+        FROM billing_purchase_events
+        WHERE provider = p_provider AND provider_payment_intent_id_hmac = p_payment_hmac
+          AND (user_id <> p_user OR project_id <> p_project OR billing_group_id <> p_group
+               OR provider <> p_provider OR purchase_ref <> p_ref)
+    ) OR EXISTS (
+        SELECT /*+ INDEX(billing_purchase_events idx_billing_purchase_charge_hmac) */ 1
+        FROM billing_purchase_events
+        WHERE provider = p_provider AND provider_charge_id_hmac = p_charge_hmac
           AND (user_id <> p_user OR project_id <> p_project OR billing_group_id <> p_group
                OR provider <> p_provider OR purchase_ref <> p_ref)
     ) THEN
@@ -485,6 +577,8 @@ CREATE PROCEDURE sp_billing_customer_upsert(
     IN p_safe_metadata JSON
 )
 BEGIN
+    DECLARE v_locked_customer_id VARCHAR(64) DEFAULT NULL;
+
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -496,6 +590,16 @@ BEGIN
     END IF;
 
     START TRANSACTION;
+
+    -- Lock the customer this upsert changes before the ownership check reads it. A second
+    -- upsert of the same customer waits here holding nothing. Checking first would leave
+    -- both holding a shared lock on the row, each waiting for the other: a deadlock.
+    SELECT id INTO v_locked_customer_id
+    FROM billing_customers
+    WHERE provider = p_provider AND provider_customer_id_hmac = p_provider_customer_id_hmac
+    LIMIT 1
+    FOR UPDATE;
+
     CALL sp_billing_assert_customer_upsert(p_customer_id, p_user_id, p_billing_group_id,
         p_provider, p_customer_ref, p_provider_customer_id_hmac);
 
@@ -564,7 +668,21 @@ END$$
 
 -- ===================================================================================
 -- sp_billing_webhook_delivery_record
--- Records provider webhook idempotency evidence. Duplicate delivery returns replay.
+-- Records provider webhook idempotency evidence and decides whether this delivery is
+-- processed. The caller reports the outcome with sp_billing_webhook_delivery_mark.
+--
+--   delivery_status  in_progress  meaning
+--   accepted         0            new event, or a retry of one that did not finish:
+--                                 process it
+--   replay           0            already processed: acknowledge without processing
+--   replay           1            another delivery of this event is being processed:
+--                                 answer with a retryable error
+--
+-- Only `processed` (shown as `replay` once it is delivered again) is final. A delivery
+-- left `failed`, `resync_required`, `ignored` or `rejected`, and one left `received` or
+-- `processing` past its lease because the process died, is accepted again, so a provider
+-- retry or a manual resend repairs it. `previous_status` is the state found, NULL for a
+-- new event.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_billing_webhook_delivery_record$$
 CREATE PROCEDURE sp_billing_webhook_delivery_record(
@@ -580,8 +698,19 @@ CREATE PROCEDURE sp_billing_webhook_delivery_record(
     IN p_sanitized_metadata JSON
 )
 BEGIN
+    -- Processing lease: how long an accepted delivery may stay unfinished before another
+    -- delivery of the same event takes it over. It protects one webhook event from being
+    -- processed twice at once, and bounds how long a crashed delivery blocks its retry.
+    DECLARE v_lease_seconds INT DEFAULT 600;
     DECLARE v_existing_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_existing_status VARCHAR(32) DEFAULT NULL;
+    DECLARE v_lease_until DATETIME DEFAULT NULL;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
 
     IF p_provider_event_id_hmac IS NULL OR OCTET_LENGTH(p_provider_event_id_hmac) <> 32 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing webhook event HMAC must be 32 bytes';
@@ -594,9 +723,11 @@ BEGIN
     START TRANSACTION;
 
     -- Dedupe scope is per (provider, billing_group, event) so two separate Stripe
-    -- accounts cannot collide in the evt_ namespace.
-    SELECT id, status
-      INTO v_existing_id, v_existing_status
+    -- accounts cannot collide in the evt_ namespace. Rows written before the lease
+    -- existed have no retry_after_at; their lease counts from received_at.
+    SELECT id, status,
+           COALESCE(retry_after_at, DATE_ADD(received_at, INTERVAL v_lease_seconds SECOND))
+      INTO v_existing_id, v_existing_status, v_lease_until
     FROM billing_webhook_deliveries
     WHERE provider = p_provider
       AND billing_group_id = p_billing_group_id
@@ -608,28 +739,91 @@ BEGIN
         INSERT INTO billing_webhook_deliveries (
             id, provider, billing_group_id, provider_event_id_hmac, provider_event_id_fingerprint,
             event_type, raw_body_sha256, signature_valid, status, received_at,
-            expires_at, sanitized_metadata
+            expires_at, retry_after_at, sanitized_metadata
         ) VALUES (
             p_delivery_id, p_provider, p_billing_group_id, p_provider_event_id_hmac, p_provider_event_id_fingerprint,
             p_event_type, p_raw_body_sha256, COALESCE(p_signature_valid, FALSE),
             COALESCE(NULLIF(TRIM(p_status), ''), 'received'), NOW(),
-            DATE_ADD(NOW(), INTERVAL 90 DAY), p_sanitized_metadata
+            DATE_ADD(NOW(), INTERVAL 90 DAY), DATE_ADD(NOW(), INTERVAL v_lease_seconds SECOND),
+            p_sanitized_metadata
         );
         COMMIT;
-        SELECT p_delivery_id AS delivery_id, 'accepted' AS delivery_status;
-    ELSE
+        SELECT p_delivery_id AS delivery_id, 'accepted' AS delivery_status,
+               0 AS in_progress, NULL AS previous_status;
+    ELSEIF v_existing_status IN ('processed','replay') THEN
         UPDATE billing_webhook_deliveries
-        SET status = CASE WHEN status IN ('processed','ignored','resync_required','replay') THEN 'replay' ELSE status END,
-            sanitized_metadata = COALESCE(sanitized_metadata, p_sanitized_metadata)
+        SET status = 'replay'
         WHERE id = v_existing_id;
         COMMIT;
-        SELECT v_existing_id AS delivery_id, 'replay' AS delivery_status;
+        SELECT v_existing_id AS delivery_id, 'replay' AS delivery_status,
+               0 AS in_progress, v_existing_status AS previous_status;
+    ELSEIF v_existing_status IN ('received','processing') AND v_lease_until > NOW() THEN
+        COMMIT;
+        SELECT v_existing_id AS delivery_id, 'replay' AS delivery_status,
+               1 AS in_progress, v_existing_status AS previous_status;
+    ELSE
+        UPDATE billing_webhook_deliveries
+        SET status = 'processing',
+            processed_at = NULL,
+            retry_after_at = DATE_ADD(NOW(), INTERVAL v_lease_seconds SECOND)
+        WHERE id = v_existing_id;
+        COMMIT;
+        SELECT v_existing_id AS delivery_id, 'accepted' AS delivery_status,
+               0 AS in_progress, v_existing_status AS previous_status;
     END IF;
+END$$
+
+-- ===================================================================================
+-- sp_billing_webhook_delivery_mark
+-- Records how one accepted delivery ended and releases its lease.
+--   processed        facts written; final
+--   ignored          event type not handled or disabled; nothing written
+--   resync_required  not written, but a sync job was queued to repair it
+--   failed           not written and nothing queued; p_reason says why
+-- A late report from a delivery that lost its lease cannot turn a processed delivery
+-- back into an unfinished one. p_reason is a fixed code chosen by the server, never
+-- provider data.
+-- ===================================================================================
+DROP PROCEDURE IF EXISTS sp_billing_webhook_delivery_mark$$
+CREATE PROCEDURE sp_billing_webhook_delivery_mark(
+    IN p_delivery_id VARCHAR(64),
+    IN p_status VARCHAR(32),
+    IN p_reason VARCHAR(128)
+)
+BEGIN
+    DECLARE v_rows_updated INT DEFAULT 0;
+
+    IF p_status IS NULL OR p_status NOT IN ('processed','ignored','failed','resync_required') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unsupported billing webhook delivery status';
+    END IF;
+
+    UPDATE billing_webhook_deliveries
+    SET status = p_status,
+        processed_at = NOW(),
+        retry_after_at = NULL,
+        sanitized_metadata = CASE
+            WHEN NULLIF(TRIM(p_reason), '') IS NULL THEN sanitized_metadata
+            ELSE JSON_SET(
+                CASE WHEN JSON_TYPE(sanitized_metadata) = 'OBJECT' THEN sanitized_metadata ELSE JSON_OBJECT() END,
+                '$.outcome', TRIM(p_reason))
+        END
+    WHERE id = p_delivery_id
+      AND (p_status = 'processed' OR status NOT IN ('processed','replay'));
+    SET v_rows_updated = ROW_COUNT();
+
+    SELECT p_delivery_id AS delivery_id, p_status AS delivery_status, v_rows_updated AS rows_updated;
 END$$
 
 -- ===================================================================================
 -- sp_billing_subscription_observe
 -- Appends subscription snapshot/history and upserts current safe billing facts.
+--
+-- `p_observed_at` is when the caller started reading the subscription from the
+-- provider. Two readers can finish in the opposite order they started, so a read that
+-- started before the one already stored (`last_synced_at`) is discarded: nothing is
+-- written, `applied` is 0, and `status` and `plan_code` are the stored ones. A read
+-- that started in the same second as the stored one is applied; the column keeps
+-- whole seconds. `applied` is 1 for every write.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_billing_subscription_observe$$
 CREATE PROCEDURE sp_billing_subscription_observe(
@@ -662,11 +856,17 @@ CREATE PROCEDURE sp_billing_subscription_observe(
     IN p_reason VARCHAR(128),
     IN p_safe_metadata JSON
 )
-BEGIN
+proc: BEGIN
     DECLARE v_subscription_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_status VARCHAR(32) DEFAULT NULL;
     DECLARE v_previous_plan_code VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_tier_code VARCHAR(64) DEFAULT NULL;
+    DECLARE v_current_row_id VARCHAR(64) DEFAULT NULL;
+    DECLARE v_stored_id VARCHAR(64) DEFAULT NULL;
+    DECLARE v_stored_ref VARCHAR(64) DEFAULT NULL;
+    DECLARE v_stored_status VARCHAR(32) DEFAULT NULL;
+    DECLARE v_stored_plan_code VARCHAR(64) DEFAULT NULL;
+    DECLARE v_stored_synced_at DATETIME DEFAULT NULL;
     DECLARE v_status VARCHAR(32) DEFAULT 'unknown';
     DECLARE v_plan_code VARCHAR(64) DEFAULT 'free';
     DECLARE v_tier_code VARCHAR(64) DEFAULT NULL;
@@ -685,6 +885,50 @@ BEGIN
 
     START TRANSACTION;
 
+    -- This write locks its own rows first, before any ownership check reads them: the
+    -- current entitlement of the (user, group, provider) scope, then the subscription.
+    -- A second write for the same scope waits on the first of these holding nothing, so
+    -- the two run one after the other. Checking first would leave both holding a shared
+    -- lock on the same row, each waiting for the other to release it: a deadlock.
+    SELECT id, status, plan_code, tier_code
+      INTO v_current_row_id, v_previous_status, v_previous_plan_code, v_previous_tier_code
+    FROM billing_entitlements_current
+    WHERE user_id = p_user_id
+      AND billing_group_id = p_billing_group_id
+      AND provider = p_provider
+    LIMIT 1
+    FOR UPDATE;
+
+    -- The row of this subscription, if it is already stored. Its provider id identifies
+    -- it; the row id and ref cover rows stored before their provider id was known. These
+    -- are locking reads on purpose: they see what a concurrent writer just committed,
+    -- which a plain read inside this transaction would not. One unique key per read, so
+    -- each locks a single row.
+    IF p_provider_subscription_id_hmac IS NOT NULL THEN
+        SELECT id, subscription_ref, status, plan_code, last_synced_at
+          INTO v_stored_id, v_stored_ref, v_stored_status, v_stored_plan_code, v_stored_synced_at
+        FROM billing_subscriptions
+        WHERE provider = p_provider AND provider_subscription_id_hmac = p_provider_subscription_id_hmac
+        LIMIT 1
+        FOR UPDATE;
+    END IF;
+    IF v_stored_id IS NULL THEN
+        SELECT id, subscription_ref, status, plan_code, last_synced_at
+          INTO v_stored_id, v_stored_ref, v_stored_status, v_stored_plan_code, v_stored_synced_at
+        FROM billing_subscriptions
+        WHERE id = p_subscription_id
+        LIMIT 1
+        FOR UPDATE;
+    END IF;
+    IF v_stored_id IS NULL THEN
+        SELECT id, subscription_ref, status, plan_code, last_synced_at
+          INTO v_stored_id, v_stored_ref, v_stored_status, v_stored_plan_code, v_stored_synced_at
+        FROM billing_subscriptions
+        WHERE subscription_ref = p_subscription_ref
+        LIMIT 1
+        FOR UPDATE;
+    END IF;
+
     CALL sp_billing_assert_subscription_upsert(p_subscription_id, p_user_id, p_billing_group_id,
         p_provider, p_customer_id, p_subscription_ref, p_provider_subscription_id_hmac);
     IF EXISTS (
@@ -694,14 +938,15 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing entitlement upsert ownership conflict';
     END IF;
 
-    SELECT status, plan_code, tier_code
-      INTO v_previous_status, v_previous_plan_code, v_previous_tier_code
-    FROM billing_entitlements_current
-    WHERE user_id = p_user_id
-      AND billing_group_id = p_billing_group_id
-      AND provider = p_provider
-    LIMIT 1
-    FOR UPDATE;
+    IF p_observed_at IS NOT NULL AND v_stored_synced_at IS NOT NULL AND p_observed_at < v_stored_synced_at THEN
+        COMMIT;
+        SELECT v_stored_id AS subscription_id,
+               v_stored_ref AS subscription_ref,
+               v_stored_status AS status,
+               v_stored_plan_code AS plan_code,
+               0 AS applied;
+        LEAVE proc;
+    END IF;
 
     INSERT INTO billing_subscriptions (
         id, user_id, billing_group_id, customer_id, provider, subscription_ref,
@@ -764,13 +1009,6 @@ BEGIN
         p_provider, p_customer_id, p_subscription_ref, p_provider_subscription_id_hmac);
     CALL sp_billing_assert_subscription_owner(p_user_id, p_billing_group_id, p_provider,
         p_customer_id, v_subscription_id);
-    IF EXISTS (
-        SELECT 1 FROM billing_subscription_snapshots WHERE id = p_snapshot_id
-          AND (user_id <> p_user_id OR billing_group_id <> p_billing_group_id OR provider <> p_provider
-               OR customer_id <> p_customer_id OR subscription_id <> v_subscription_id)
-    ) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing snapshot upsert ownership conflict';
-    END IF;
 
     INSERT INTO billing_subscription_snapshots (
         id, subscription_id, customer_id, user_id, billing_group_id, provider,
@@ -786,13 +1024,29 @@ BEGIN
         requires_resync = VALUES(requires_resync),
         sanitized_metadata = COALESCE(VALUES(sanitized_metadata), sanitized_metadata);
 
+    -- Checked after the insert, not before it. The snapshot id is new on every write,
+    -- and looking up an id that is not stored yet locks the place it will go: two writes
+    -- doing that side by side each block the other's insert. Looked up now, the id is
+    -- either the row just inserted or a row of another owner that the insert matched,
+    -- which is rejected here and rolled back with the rest of the transaction.
+    IF EXISTS (
+        SELECT 1 FROM billing_subscription_snapshots WHERE id = p_snapshot_id
+          AND (user_id <> p_user_id OR billing_group_id <> p_billing_group_id OR provider <> p_provider
+               OR customer_id <> p_customer_id OR subscription_id <> v_subscription_id)
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing snapshot upsert ownership conflict';
+    END IF;
+
+    -- A scope that already has its entitlement row is updated through that row's id,
+    -- which this transaction has locked. Inserting under the caller's new id first would
+    -- need room in the index next to other writes' ids, and wait for them.
     INSERT INTO billing_entitlements_current (
         id, user_id, billing_group_id, provider, customer_id, subscription_id, status,
         link_status, plan_code, tier_code, tier_name, cancel_at_period_end,
         current_period_end, trial_end, last_synced_at, stale_after, sync_source,
         classification_version, safe_metadata, created_at, updated_at
     ) VALUES (
-        COALESCE(p_current_id, CONCAT('bec-', REPLACE(UUID(), '-', ''))), p_user_id, p_billing_group_id,
+        COALESCE(v_current_row_id, p_current_id, CONCAT('bec-', REPLACE(UUID(), '-', ''))), p_user_id, p_billing_group_id,
         p_provider, p_customer_id, v_subscription_id, v_status,
         CASE WHEN v_status = 'free' THEN 'none' ELSE 'linked' END,
         v_plan_code, v_tier_code, v_tier_name, COALESCE(p_cancel_at_period_end, FALSE),
@@ -845,12 +1099,25 @@ BEGIN
     SELECT v_subscription_id AS subscription_id,
            (SELECT subscription_ref FROM billing_subscriptions WHERE id = v_subscription_id) AS subscription_ref,
            v_status AS status,
-           v_plan_code AS plan_code;
+           v_plan_code AS plan_code,
+           1 AS applied;
 END$$
 
 -- ===================================================================================
 -- sp_billing_purchase_event_record
 -- Upserts current purchase facts and appends normalized purchase history only.
+--
+-- Provider events arrive out of order and can be delivered again, so an observation
+-- never moves a purchase backwards:
+--   unknown             does not replace any known status
+--   pending             does not replace paid or anything after it
+--   paid                does not replace a refund or a dispute state
+--   partially_refunded  does not replace refunded
+--   disputed            does not replace dispute_won or dispute_lost
+-- A discarded observation is not an error. The status and its timestamps stay as they
+-- are, missing provider references are still filled in, and history records it with
+-- reason `stale_observation_discarded`. `applied` is 0 for it, and `purchase_status`
+-- is always the status stored after the call.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_billing_purchase_event_record$$
 CREATE PROCEDURE sp_billing_purchase_event_record(
@@ -886,6 +1153,8 @@ BEGIN
     DECLARE v_purchase_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_status VARCHAR(32) DEFAULT NULL;
     DECLARE v_status VARCHAR(32) DEFAULT 'unknown';
+    DECLARE v_stored_status VARCHAR(32) DEFAULT 'unknown';
+    DECLARE v_applied BOOLEAN DEFAULT TRUE;
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -897,17 +1166,34 @@ BEGIN
 
     START TRANSACTION;
 
-    CALL sp_billing_assert_purchase_scope(p_user_id, p_project_id, p_billing_group_id,
-        p_provider, p_customer_id, p_purchase_ref, p_checkout_ref);
-    CALL sp_billing_assert_purchase_upsert(p_purchase_id, p_user_id, p_project_id, p_billing_group_id,
-        p_provider, p_purchase_ref, p_provider_payment_intent_id_hmac, p_provider_charge_id_hmac);
-
+    -- Lock this purchase's row before the ownership checks read it. A second write of the
+    -- same purchase waits here holding nothing, so the two run one after the other.
+    -- Checking first would leave both holding a shared lock on the row, each waiting for
+    -- the other to release it: a deadlock.
     SELECT status
       INTO v_previous_status
     FROM billing_purchase_events
     WHERE purchase_ref = p_purchase_ref
     LIMIT 1
     FOR UPDATE;
+
+    CALL sp_billing_assert_purchase_scope(p_user_id, p_project_id, p_billing_group_id,
+        p_provider, p_customer_id, p_purchase_ref, p_checkout_ref);
+    CALL sp_billing_assert_purchase_upsert(p_purchase_id, p_user_id, p_project_id, p_billing_group_id,
+        p_provider, p_purchase_ref, p_provider_payment_intent_id_hmac, p_provider_charge_id_hmac);
+
+    SET v_applied = NOT (
+        v_previous_status IS NOT NULL AND (
+            (v_status = 'unknown' AND v_previous_status <> 'unknown')
+            OR (v_status = 'pending' AND v_previous_status IN
+                ('paid','partially_refunded','refunded','disputed','dispute_won','dispute_lost'))
+            OR (v_status = 'paid' AND v_previous_status IN
+                ('partially_refunded','refunded','disputed','dispute_won','dispute_lost'))
+            OR (v_status = 'partially_refunded' AND v_previous_status = 'refunded')
+            OR (v_status = 'disputed' AND v_previous_status IN ('dispute_won','dispute_lost'))
+        )
+    );
+    SET v_stored_status = IF(v_applied, v_status, v_previous_status);
 
     INSERT INTO billing_purchase_events (
         id, user_id, project_id, billing_group_id, customer_id, provider, purchase_ref, checkout_ref,
@@ -919,12 +1205,13 @@ BEGIN
         last_synced_at, stale_after, created_at, updated_at, safe_metadata
     ) VALUES (
         p_purchase_id, p_user_id, p_project_id, p_billing_group_id, p_customer_id, p_provider, p_purchase_ref, p_checkout_ref,
-        v_status, p_credit_product_code, p_quantity,
+        v_stored_status, p_credit_product_code, p_quantity,
         p_provider_payment_intent_id_ciphertext, p_provider_payment_intent_id_hmac,
         p_provider_payment_intent_id_fingerprint, p_provider_charge_id_ciphertext,
         p_provider_charge_id_hmac, p_provider_charge_id_fingerprint, p_provider_ref_key_id,
         CASE WHEN p_provider_payment_intent_id_ciphertext IS NULL AND p_provider_charge_id_ciphertext IS NULL THEN NULL ELSE 'fernet-v1' END,
-        p_paid_at, p_refunded_at, p_disputed_at, COALESCE(p_observed_at, NOW()),
+        IF(v_applied, p_paid_at, NULL), IF(v_applied, p_refunded_at, NULL), IF(v_applied, p_disputed_at, NULL),
+        COALESCE(p_observed_at, NOW()),
         p_stale_after, NOW(), NOW(), p_safe_metadata
     ) ON DUPLICATE KEY UPDATE
         status = VALUES(status),
@@ -941,9 +1228,9 @@ BEGIN
         paid_at = COALESCE(VALUES(paid_at), paid_at),
         refunded_at = COALESCE(VALUES(refunded_at), refunded_at),
         disputed_at = COALESCE(VALUES(disputed_at), disputed_at),
-        last_synced_at = VALUES(last_synced_at),
-        stale_after = VALUES(stale_after),
-        safe_metadata = COALESCE(VALUES(safe_metadata), safe_metadata),
+        last_synced_at = IF(v_applied, VALUES(last_synced_at), last_synced_at),
+        stale_after = IF(v_applied, VALUES(stale_after), stale_after),
+        safe_metadata = IF(v_applied, COALESCE(VALUES(safe_metadata), safe_metadata), safe_metadata),
         updated_at = NOW();
 
     SELECT id INTO v_purchase_id
@@ -962,16 +1249,22 @@ BEGIN
         reason, sync_source, observed_at, created_at, sanitized_metadata
     ) VALUES (
         COALESCE(p_history_id, CONCAT('bph-', REPLACE(UUID(), '-', ''))), v_purchase_id,
-        p_user_id, p_project_id, p_billing_group_id, p_provider, p_purchase_ref, v_previous_status, v_status,
-        p_credit_product_code, p_quantity, COALESCE(NULLIF(TRIM(p_reason), ''), 'purchase_observed'),
-        p_sync_source, COALESCE(p_observed_at, NOW()), NOW(), p_safe_metadata
+        p_user_id, p_project_id, p_billing_group_id, p_provider, p_purchase_ref, v_previous_status, v_stored_status,
+        p_credit_product_code, p_quantity,
+        IF(v_applied, COALESCE(NULLIF(TRIM(p_reason), ''), 'purchase_observed'), 'stale_observation_discarded'),
+        p_sync_source, COALESCE(p_observed_at, NOW()), NOW(),
+        IF(v_applied, p_safe_metadata, JSON_SET(
+            CASE WHEN JSON_TYPE(p_safe_metadata) = 'OBJECT' THEN p_safe_metadata ELSE JSON_OBJECT() END,
+            '$.discarded_status', v_status,
+            '$.discarded_reason', COALESCE(NULLIF(TRIM(p_reason), ''), 'purchase_observed')))
     );
 
     COMMIT;
 
     SELECT v_purchase_id AS purchase_id,
            p_purchase_ref AS purchase_ref,
-           v_status AS purchase_status;
+           v_stored_status AS purchase_status,
+           IF(v_applied, 1, 0) AS applied;
 END$$
 
 -- ===================================================================================
@@ -1077,17 +1370,35 @@ proc: BEGIN
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing event checkout reference conflict';
     END IF;
+    -- A row found by any reference the event carries must agree with every other
+    -- reference it carries. These are locking reads (see the note at the top of this
+    -- file), so each one looks rows up by a single key: joined by OR they read, and
+    -- lock, whole tables on every webhook. The purchase lookups by provider id name
+    -- their index, as the purchase ownership check does.
     IF EXISTS (
         SELECT 1 FROM billing_customers
-        WHERE (customer_ref = p_customer_ref
-               OR (provider = v_provider AND provider_customer_id_hmac = p_customer_id_hmac))
+        WHERE customer_ref = p_customer_ref
+          AND ((p_customer_ref IS NOT NULL AND customer_ref <> p_customer_ref)
+               OR (p_customer_id_hmac IS NOT NULL AND provider_customer_id_hmac <> p_customer_id_hmac))
+    ) OR EXISTS (
+        SELECT 1 FROM billing_customers
+        WHERE provider = v_provider AND provider_customer_id_hmac = p_customer_id_hmac
           AND ((p_customer_ref IS NOT NULL AND customer_ref <> p_customer_ref)
                OR (p_customer_id_hmac IS NOT NULL AND provider_customer_id_hmac <> p_customer_id_hmac))
     ) OR EXISTS (
         SELECT 1 FROM billing_subscriptions bs
         JOIN billing_customers bc ON bc.id = bs.customer_id
-        WHERE (bs.subscription_ref = p_subscription_ref
-               OR (bs.provider = v_provider AND bs.provider_subscription_id_hmac = p_subscription_id_hmac))
+        WHERE bs.subscription_ref = p_subscription_ref
+          AND ((p_subscription_ref IS NOT NULL AND bs.subscription_ref <> p_subscription_ref)
+               OR (p_subscription_id_hmac IS NOT NULL AND bs.provider_subscription_id_hmac IS NOT NULL
+                   AND bs.provider_subscription_id_hmac <> p_subscription_id_hmac)
+               OR (p_customer_ref IS NOT NULL AND bc.customer_ref <> p_customer_ref)
+               OR (p_customer_id_hmac IS NOT NULL AND bc.provider_customer_id_hmac <> p_customer_id_hmac)
+               OR bc.user_id <> bs.user_id OR bc.billing_group_id <> bs.billing_group_id OR bc.provider <> bs.provider)
+    ) OR EXISTS (
+        SELECT 1 FROM billing_subscriptions bs
+        JOIN billing_customers bc ON bc.id = bs.customer_id
+        WHERE bs.provider = v_provider AND bs.provider_subscription_id_hmac = p_subscription_id_hmac
           AND ((p_subscription_ref IS NOT NULL AND bs.subscription_ref <> p_subscription_ref)
                OR (p_subscription_id_hmac IS NOT NULL AND bs.provider_subscription_id_hmac IS NOT NULL
                    AND bs.provider_subscription_id_hmac <> p_subscription_id_hmac)
@@ -1097,9 +1408,39 @@ proc: BEGIN
     ) OR EXISTS (
         SELECT 1 FROM billing_purchase_events pe
         LEFT JOIN billing_customers bc ON bc.id = pe.customer_id
-        WHERE (pe.purchase_ref = p_purchase_ref OR (pe.provider = v_provider
-            AND (pe.provider_payment_intent_id_hmac = p_payment_intent_id_hmac
-                 OR pe.provider_charge_id_hmac = p_charge_id_hmac)))
+        WHERE pe.purchase_ref = p_purchase_ref
+          AND ((p_purchase_ref IS NOT NULL AND pe.purchase_ref <> p_purchase_ref)
+               OR (p_checkout_ref IS NOT NULL AND pe.checkout_ref IS NOT NULL AND pe.checkout_ref <> p_checkout_ref)
+               OR (p_payment_intent_id_hmac IS NOT NULL AND pe.provider_payment_intent_id_hmac IS NOT NULL
+                   AND pe.provider_payment_intent_id_hmac <> p_payment_intent_id_hmac)
+               OR (p_charge_id_hmac IS NOT NULL AND pe.provider_charge_id_hmac IS NOT NULL
+                   AND pe.provider_charge_id_hmac <> p_charge_id_hmac)
+               OR (p_customer_ref IS NOT NULL AND bc.id IS NOT NULL AND bc.customer_ref <> p_customer_ref)
+               OR (p_customer_id_hmac IS NOT NULL AND bc.id IS NOT NULL
+                   AND bc.provider_customer_id_hmac <> p_customer_id_hmac)
+               OR (bc.id IS NOT NULL AND (bc.user_id <> pe.user_id
+                   OR bc.billing_group_id <> pe.billing_group_id OR bc.provider <> pe.provider)))
+    ) OR EXISTS (
+        SELECT /*+ INDEX(pe idx_billing_purchase_payment_hmac) */ 1
+        FROM billing_purchase_events pe
+        LEFT JOIN billing_customers bc ON bc.id = pe.customer_id
+        WHERE pe.provider = v_provider AND pe.provider_payment_intent_id_hmac = p_payment_intent_id_hmac
+          AND ((p_purchase_ref IS NOT NULL AND pe.purchase_ref <> p_purchase_ref)
+               OR (p_checkout_ref IS NOT NULL AND pe.checkout_ref IS NOT NULL AND pe.checkout_ref <> p_checkout_ref)
+               OR (p_payment_intent_id_hmac IS NOT NULL AND pe.provider_payment_intent_id_hmac IS NOT NULL
+                   AND pe.provider_payment_intent_id_hmac <> p_payment_intent_id_hmac)
+               OR (p_charge_id_hmac IS NOT NULL AND pe.provider_charge_id_hmac IS NOT NULL
+                   AND pe.provider_charge_id_hmac <> p_charge_id_hmac)
+               OR (p_customer_ref IS NOT NULL AND bc.id IS NOT NULL AND bc.customer_ref <> p_customer_ref)
+               OR (p_customer_id_hmac IS NOT NULL AND bc.id IS NOT NULL
+                   AND bc.provider_customer_id_hmac <> p_customer_id_hmac)
+               OR (bc.id IS NOT NULL AND (bc.user_id <> pe.user_id
+                   OR bc.billing_group_id <> pe.billing_group_id OR bc.provider <> pe.provider)))
+    ) OR EXISTS (
+        SELECT /*+ INDEX(pe idx_billing_purchase_charge_hmac) */ 1
+        FROM billing_purchase_events pe
+        LEFT JOIN billing_customers bc ON bc.id = pe.customer_id
+        WHERE pe.provider = v_provider AND pe.provider_charge_id_hmac = p_charge_id_hmac
           AND ((p_purchase_ref IS NOT NULL AND pe.purchase_ref <> p_purchase_ref)
                OR (p_checkout_ref IS NOT NULL AND pe.checkout_ref IS NOT NULL AND pe.checkout_ref <> p_checkout_ref)
                OR (p_payment_intent_id_hmac IS NOT NULL AND pe.provider_payment_intent_id_hmac IS NOT NULL

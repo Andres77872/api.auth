@@ -330,9 +330,26 @@ def _section_keywords(all_sections: list[Section], section: Section) -> list[str
 # --------------------------------------------------------------------------- #
 
 
+def is_public_path(root: Path, path: Path) -> bool:
+    """Only publish the guide and runbook trees, never aliases into private data."""
+    try:
+        relative = path.relative_to(root)
+        return (
+            bool(relative.parts)
+            and relative.parts[0] in {USAGE_DIR, *ROOT_TOPICS}
+            and not any(part.startswith(".") for part in relative.parts)
+            and path.resolve(strict=True) == root.resolve() / relative
+            and (path.is_dir() or (path.is_file() and path.suffix == ".md"))
+        )
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def _signature(root: Path) -> tuple:
     entries = []
     for path in sorted(root.rglob("*.md")):
+        if not is_public_path(root, path):
+            continue
         try:
             stat = path.stat()
         except OSError:
@@ -350,7 +367,7 @@ def _common_tasks(root: Path) -> list[tuple[str, str]]:
     """Rows of the "Common tasks" table in docs/USAGE/README.md (task -> linked guide)."""
 
     index = root / USAGE_DIR / "README.md"
-    if not index.is_file():
+    if not is_public_path(root, index):
         return []
     text = index.read_text(encoding="utf-8")
     match = re.search(r"^##\s+Common tasks\s*$(.*?)(?=^##\s|\Z)", text, re.MULTILINE | re.DOTALL | re.IGNORECASE)
@@ -392,8 +409,8 @@ def build_site(root: Path) -> DocsSite:
         pages[relative] = page
         return page
 
-    if usage.is_dir():
-        guide_files = sorted(p.name for p in usage.glob("*.md"))
+    if is_public_path(root, usage):
+        guide_files = sorted(p.name for p in usage.glob("*.md") if is_public_path(root, p))
         known = [name for name in GUIDES if name in guide_files]
         unknown = [name for name in guide_files if name not in GUIDES]
         for name in known + unknown:
@@ -405,7 +422,7 @@ def build_site(root: Path) -> DocsSite:
                 page.label = page.doc.title or page.label
             sections[section].items.append(page)
 
-        topic_dirs = sorted(p.name for p in usage.iterdir() if p.is_dir() and any(p.glob("*.md")))
+        topic_dirs = sorted(p.name for p in usage.iterdir() if is_public_path(root, p) and p.is_dir() and any(is_public_path(root, f) for f in p.glob("*.md")))
         ordered_dirs = [name for name in TOPICS if name in topic_dirs]
         ordered_dirs += [name for name in topic_dirs if name not in TOPICS]
         for name in ordered_dirs:
@@ -422,7 +439,7 @@ def build_site(root: Path) -> DocsSite:
                 badge=badge,
             )
             files = sorted(
-                (p for p in (usage / name).glob("*.md")),
+                (p for p in (usage / name).glob("*.md") if is_public_path(root, p)),
                 key=lambda p: (_page_role(p.stem)[0], p.stem),
             )
             for file in files:
@@ -436,7 +453,7 @@ def build_site(root: Path) -> DocsSite:
 
     for name, (title, icon_name, section, summary, badge) in ROOT_TOPICS.items():
         directory = root / name
-        files = sorted(directory.glob("*.md")) if directory.is_dir() else []
+        files = sorted(p for p in directory.glob("*.md") if is_public_path(root, p)) if is_public_path(root, directory) else []
         if not files:
             continue
         topic = Topic(key=name.lower(), path=name, title=title, icon=icon_name, section=section,

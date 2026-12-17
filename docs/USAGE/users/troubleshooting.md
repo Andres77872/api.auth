@@ -64,6 +64,28 @@ though the account was deactivated.
 affected user already shows `is_active: false` in
 `GET /users/list?include_inactive=true&search=<username>`; do not retry.
 
+### Login and token validation return 500 after an upgrade
+
+**Cause:** the code reads the credential-generation columns (`users.auth_generation` and
+`users.preserved_session`), but the database predates them and still runs the old user
+procedures. The log shows `IndexError: tuple index out of range` in `get_user_by_id`, or
+`not enough values to unpack (expected 11, got 10)` in `get_user_by_credentials`.
+`python scripts/schema_sync.py --env-file <env> --verify` reports the missing columns.
+
+Check the delivery schema first. If the tool reports `Incompatible email schema`, the email
+outbox predates dispatch evidence. For development, use the
+[fresh development stack](../../RUNBOOKS/email-activation.md#local-capture-stack). To keep an
+existing database, upgrade its email tables first
+([Upgrade an existing email outbox](../../RUNBOOKS/email-activation.md#upgrade-an-existing-email-outbox)),
+then continue with the fix below.
+
+**Fix:** stop the API and the workers, run
+`python scripts/schema_sync.py --env-file <env> --apply --verify`, then start the matching code.
+The new procedures do not work with older code, so update the schema and the code in the same
+window. Existing users and outstanding reset links start at generation 1 and stay valid.
+Sessions issued before the upgrade carry no generation and are refused, so everyone signs in
+once more.
+
 ### Status change or soft delete returns 400
 
 **Cause:** you targeted your own account. Nobody can deactivate or delete themselves.

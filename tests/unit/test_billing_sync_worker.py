@@ -159,6 +159,8 @@ class _FakeDb:
         self.fail_writes = fail_writes
         self.context_calls: list[dict[str, Any]] = []
         self.lookup_calls: list[dict[str, Any]] = []
+        # What the procedure answers: 0 when a read that started later is already stored.
+        self.applied = 1
         self.observed: list[dict[str, Any]] = []
         self.purchases: list[dict[str, Any]] = []
         self.completed: list[dict[str, Any]] = []
@@ -175,7 +177,7 @@ class _FakeDb:
         if self.fail_writes:
             raise RuntimeError("db down")
         self.observed.append(kwargs)
-        return {"subscription_id": kwargs["subscription_id"]}
+        return {"subscription_id": kwargs["subscription_id"], "applied": self.applied}
 
     def record_purchase_event(self, **kwargs):
         self.purchases.append(kwargs)
@@ -416,6 +418,70 @@ async def test_subscription_owned_by_another_user_is_not_written(monkeypatch):
     assert item.status == "failed"
     assert item.reason == "provider_object_owned_by_another_user"
     assert db.observed == []
+
+
+def _subscription_job_fixture(config, *, status: str):
+    subscription_ciphertext, key_id = _encrypted("sub_test_legacy", config)
+    db = _FakeDb(
+        context={
+            "user_id": "usr-1",
+            "billing_group_id": "bg-1",
+            "customer_id": "bcustrow-1",
+            "subscription_id": "bsubrow-1",
+            "subscription_ref": "bsub-legacy",
+            "provider_subscription_id_ciphertext": subscription_ciphertext,
+            "subscription_provider_ref_key_id": key_id,
+        }
+    )
+    return db, _FakeStripe(subscription=_subscription("sub_test_legacy", status, created=100))
+
+
+@pytest.mark.asyncio
+async def test_subscription_is_stored_with_the_time_its_read_started(monkeypatch):
+    """The write used to carry the time after the read, so a slow read looked newer than a fast later one."""
+
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    read_started = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    order: list[str] = []
+
+    def _clock():
+        order.append("clock")
+        return read_started
+
+    original_retrieve = client.retrieve_subscription
+
+    def _retrieve(subscription_id: str):
+        order.append("stripe")
+        return original_retrieve(subscription_id)
+
+    monkeypatch.setattr(billing_sync_worker.subscription_facts, "read_started_at", _clock)
+    monkeypatch.setattr(client, "retrieve_subscription", _retrieve)
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+
+    item = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert item.status == "completed", item
+    assert order == ["clock", "stripe"], "the time is taken before asking Stripe, once"
+    [observed] = db.observed
+    assert observed["observed_at"] == read_started
+
+
+@pytest.mark.asyncio
+async def test_read_older_than_the_stored_one_completes_the_job_without_a_plan_change(monkeypatch):
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    db.applied = 0
+    worker, invalidated = _worker(monkeypatch, client=client, db=db, config=config)
+
+    item = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert item.status == "completed", item
+    assert item.reason == "stale_observation_discarded"
+    assert db.completed == [
+        {"job_id": "bsync-1", "status": "completed", "retry_after_seconds": None, "last_error_redacted": "stale_observation_discarded"}
+    ]
+    assert invalidated == [], "nothing changed, so no cached plan is dropped"
 
 
 def test_current_subscription_prefers_live_over_ended_then_newest():

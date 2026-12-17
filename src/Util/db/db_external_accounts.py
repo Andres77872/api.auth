@@ -247,6 +247,7 @@ def create_consumer_user_from_external_account(
     provider_email_verified_at_link: bool = False,
     user_email_id: str | None = None,
     email_normalized: str | None = None,
+    delivery_hash: bytes | None = None,
     group_member_id: str | None = None,
     user_group_id: str | None = None,
     created_by: str | None = None,
@@ -263,6 +264,8 @@ def create_consumer_user_from_external_account(
     binding row inside the same transaction and ignores ``user_group_id``.
     """
 
+    if email_normalized and not delivery_hash:
+        raise ValueError("Local email requires a delivery digest")
     if identity_namespace:
         return _callproc_one(
             "sp_create_consumer_user_from_external_identity",
@@ -283,6 +286,7 @@ def create_consumer_user_from_external_account(
                 provider_email_verified_at_link,
                 user_email_id,
                 email_normalized,
+                delivery_hash,
                 group_member_id,
                 user_group_id,
                 created_by,
@@ -307,6 +311,7 @@ def create_consumer_user_from_external_account(
             provider_email_verified_at_link,
             user_email_id,
             email_normalized,
+            delivery_hash,
             group_member_id,
             user_group_id,
             created_by,

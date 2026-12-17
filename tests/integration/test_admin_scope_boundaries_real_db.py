@@ -72,6 +72,10 @@ async def test_project_actions_are_visible_to_the_assigned_admin(graph, http, re
     listing = await http.get("/admin/audit/logs", headers=headers, params={"endpoint_path": path})
     assert listing.status_code == 200
     assert [row["request_id"] for row in listing.json()["logs"]] == [request_id]
+    assert listing.json()["pagination"]["total"] == 1
+    row = listing.json()["logs"][0]
+    assert row["endpoint_path"] == row["route_pattern"] != path
+    assert "{" in row["endpoint_path"] and "endpoint_digest" not in row
     feed = await http.get("/admin/activity", headers=headers, params={"user_id": graph.admin["id"]})
     assert feed.status_code == 200
     assert any(row["activity_type"] == activity_type and row["project"]["id"] == project["id"]

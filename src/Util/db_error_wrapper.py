@@ -28,6 +28,8 @@ T = TypeVar('T')
 
 # errno MySQL reports for SIGNAL SQLSTATE '45000' raised by a stored procedure or trigger.
 MYSQL_SIGNAL_EXCEPTION = 1644
+# errno MySQL reports to the transaction it rolled back to break a deadlock.
+MYSQL_DEADLOCK = 1213
 _MISSING_ROW_SIGNAL = re.compile(r"\b(?:not found|does not exist)\b", re.IGNORECASE)
 
 
@@ -61,6 +63,27 @@ def procedure_rejection_error(error: pymysql.OperationalError, error_context: Op
 def is_procedure_signal(error: BaseException) -> bool:
     """True for the error MySQL raises when a procedure runs SIGNAL SQLSTATE '45000'."""
     return isinstance(error, pymysql.OperationalError) and bool(error.args) and error.args[0] == MYSQL_SIGNAL_EXCEPTION
+
+
+def is_procedure_rejection(error: BaseException) -> bool:
+    """True for the error `handle_db_operation` raises when a procedure runs SIGNAL.
+
+    The procedure looked at the data and refused the request, so repeating the same
+    call fails the same way. Duplicate keys, deadlocks and lost connections are not
+    rejections: they can succeed on a retry.
+    """
+    return isinstance(error, AppException) and error.details.get("error_type") == "ProcedureSignal"
+
+
+def is_deadlock(error: BaseException) -> bool:
+    """True when MySQL rolled the transaction back to break a deadlock.
+
+    Nothing of that transaction was kept, so running it again is safe. Accepts the
+    driver error and the error `handle_db_operation` raises for it.
+    """
+    if isinstance(error, pymysql.OperationalError):
+        return bool(error.args) and error.args[0] == MYSQL_DEADLOCK
+    return isinstance(error, AppException) and error.details.get("mysql_error_code") == MYSQL_DEADLOCK
 
 
 def parse_duplicate_entry_error(error_msg: str) -> Dict[str, str]:

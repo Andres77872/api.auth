@@ -296,6 +296,22 @@ def require_recent_reauthentication(
     )
 
 
+def email_change_authority(user_id: str, access_token: str, operation: str) -> dict:
+    """Bind recent authentication to the session verified by the route decorator."""
+    from src.Util.auth_lifecycle import session_binding
+
+    claims = dict(_access_token_claims(access_token) or {})
+    if not claims.get("session_id"):
+        raise AuthenticationError(message="Recent reauthentication required", error_code=ErrorCode.MFA_REQUIRED)
+    require_recent_reauthentication(
+        user_id=user_id, access_token=access_token, session_id=claims["session_id"], operation=operation,
+    )
+    return {
+        "session_binding": session_binding(user_id, claims),
+        "auth_generation": claims["auth_generation"],
+    }
+
+
 def resolve_recent_authentication_proof(*, user_id: str, access_token: str, session_id: str, reauth_store: Any) -> "OAuthRecentAuthProof":
     """Capture the freshest existing proof, without extending its lifetime."""
     from src.Util.oauth_state import OAuthRecentAuthProof

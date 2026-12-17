@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from src.Util.db import db_email
 from src.Util.email.config import EmailConfigError
 from src.Util.email.route_support import load_route_email_config, new_email_id, utc_now
-from src.Util.email.security import encrypt_render_payload, hash_email, mask_email, normalize_email
+from src.Util.email.security import encrypt_render_payload, hash_email, mask_email, normalize_email, single_recipient
 from src.Util.email.templates import (
     EmailTemplateDisabled,
     EmailTemplateError,
@@ -89,7 +89,7 @@ class EmailMessageStatusRequest(BaseModel):
 
 def _normalize_email_or_422(email: str) -> str:
     normalized = normalize_email(email)
-    if not normalized or len(normalized) > 320 or "@" not in normalized or any(ch.isspace() for ch in normalized):
+    if not single_recipient(normalized):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="valid email is required",
@@ -216,7 +216,7 @@ async def send_template_email(
     recipient_email = _normalize_email_or_422(payload.recipient_email)
     template_code = str(payload.template_code or "").strip().lower()
     try:
-        template = resolve_template(template_code, fail_closed_on_db_error=True)
+        template = resolve_template(template_code)
     except EmailTemplateDisabled as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -243,7 +243,7 @@ async def send_template_email(
         recipient_email=recipient_email,
     )
     try:
-        render_template_parts(template, variables)
+        render_template_parts(template, variables, delivery=True)
     except EmailTemplateError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -267,6 +267,7 @@ async def send_template_email(
     row = db_email.enqueue_template_delivery_email(
         email_message_id=email_message_id,
         purpose=template.purpose,
+        expected_revision=template.revision,
         template_code=template_code,
         recipient_email=recipient_email,
         recipient_hash=hash_email(recipient_email, pepper=config.hash_pepper_bytes),

@@ -58,9 +58,9 @@ async def test_authenticated_change_password_success_preserves_current_session_a
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"jti": "access-jti-a", "family_id": "family-a"}),
+        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"auth_generation": 1, "session_id": "test-session", "jti": "access-jti-a", "family_id": "family-a"}),
         patch("src.routes.auth.change_user_password", create=True, return_value={"password_changed": True}),
-        patch("src.routes.auth.revoke_user_auth_state_except_current", create=True) as revoke_except_current,
+        patch("src.routes.auth.cleanup_committed_auth", create=True) as revoke_except_current,
     ):
         response = await client.post(
             "/auth/password/change",
@@ -78,8 +78,7 @@ async def test_authenticated_change_password_success_preserves_current_session_a
     assert "refresh_token" not in response.cookies
     revoke_except_current.assert_called_once()
     revoke_kwargs = revoke_except_current.call_args.kwargs
-    assert revoke_kwargs["current_access_jti"] == "access-jti-a"
-    assert revoke_kwargs["current_family_id"] == "family-a"
+    assert revoke_kwargs["reason"] == "password_change"
     _assert_response_has_no_password_material(response)
 
 
@@ -90,9 +89,9 @@ async def test_authenticated_change_password_accepts_form_fields(client, integra
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"jti": "access-jti-f", "family_id": "family-f"}),
+        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"auth_generation": 1, "session_id": "test-session", "jti": "access-jti-f", "family_id": "family-f"}),
         patch("src.routes.auth.change_user_password", create=True, return_value={"password_changed": True}) as change_user_password,
-        patch("src.routes.auth.revoke_user_auth_state_except_current", create=True),
+        patch("src.routes.auth.cleanup_committed_auth", create=True),
     ):
         response = await client.post(
             "/auth/password/change",
@@ -146,9 +145,9 @@ async def test_change_password_wrong_current_password_uses_generic_invalid_crede
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
-        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"jti": "access-jti-a", "family_id": "family-a"}),
+        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"auth_generation": 1, "session_id": "test-session", "jti": "access-jti-a", "family_id": "family-a"}),
         patch("src.routes.auth.change_user_password", create=True, side_effect=AuthenticationError("Invalid username or password", ErrorCode.INVALID_CREDENTIALS)),
-        patch("src.routes.auth.revoke_user_auth_state_except_current", create=True) as revoke_except_current,
+        patch("src.routes.auth.cleanup_committed_auth", create=True) as revoke_except_current,
     ):
         response = await client.post(
             "/auth/password/change",

@@ -93,7 +93,10 @@ async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_c
                                                   patched_audit_ids, patched_cache_manager,
                                                   patched_activity_logger):
     """Root POST /users/{hash}/reset-password queues a reset link and returns no secret."""
-    token = "test-admin-reset-token"
+    import time
+    from src.Util.JWT_Security import JWTTokenHandler
+    token = JWTTokenHandler.create_access_token(session_id="operator", user_hash="usr-admin-001",
+                                                collection="proj-1", auth_time=int(time.time()))
     session = _make_session(access_token=token, user_type="root")
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 

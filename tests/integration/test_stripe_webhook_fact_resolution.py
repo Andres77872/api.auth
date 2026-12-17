@@ -26,6 +26,7 @@ from fastapi import FastAPI
 from src.Util.billing.config import load_billing_config
 from src.Util.billing.security import hmac_provider_ref
 from src.Util.stripe.security import compute_stripe_webhook_signature
+from tests.helpers import stripe_subscriptions
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,13 +89,17 @@ def _hmac(raw_id: str, kind: str) -> bytes:
 
 
 class _Seams:
-    """Captures every fact the route writes; no DB, Redis, or Stripe."""
+    """Captures every fact the route writes; no DB, Redis, or Stripe.
+
+    `stripe` is what the Stripe API holds: the route reads the subscription from it for
+    every subscription, invoice, and subscription Checkout event.
+    """
 
     def __init__(self, monkeypatch, *, metadata_scope: dict[str, Any] | None = None, lookup: dict[str, Any] | None = None):
         module = _route_module()
         monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
         monkeypatch.setenv("BILLING_ENABLED", "true")
-        monkeypatch.setattr(module, "_DELIVERY_MEMORY_LEDGER", set())
+        self.stripe = stripe_subscriptions.install(monkeypatch)
         monkeypatch.setattr(module, "record_webhook_delivery", lambda **_: {"delivery_status": "accepted"})
         monkeypatch.setattr(module, "_invalidate_user_sessions", lambda *_a, **_k: None)
         self.scope_calls: list[dict[str, Any]] = []
@@ -173,8 +178,10 @@ async def test_invoice_event_resolves_through_the_invoice_parent_subscription(mo
     assert observed["subscription_ref"] == SUBSCRIPTION_REF
     assert observed["normalized_status"] == "active"
     assert observed["provider_subscription_id_hmac"] == _hmac("sub_test_fixture_magic_worlds_001", "subscription_id")
-    # An invoice carries no period dates; the procedure keeps the stored ones.
-    assert observed["current_period_end"] is None
+    # The invoice names the subscription; the stored fact is the subscription Stripe returns,
+    # so it carries the period dates an invoice does not have.
+    assert [read["subscription_id"] for read in seams.stripe.reads] == ["sub_test_fixture_magic_worlds_001"]
+    assert observed["current_period_end"] == datetime(2030, 2, 1, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -242,6 +249,7 @@ async def test_subscription_created_before_checkout_copied_metadata_resolves_thr
     seams = _Seams(monkeypatch, lookup=lookup)
     payload = _payload("customer_subscription_updated.json")
     payload["data"]["object"]["metadata"] = {}
+    seams.stripe.set(stripe_subscriptions.fixture_subscription(metadata={}))
 
     response = await seams.post(*_signed(payload))
 
@@ -284,11 +292,14 @@ async def test_checkout_replayed_from_before_the_fix_resolves_by_its_checkout_re
     [observed] = seams.observed
     assert observed["user_id"] == "usr-1"
     assert observed["subscription_ref"] == SUBSCRIPTION_REF
-    assert observed["normalized_status"] == "pending"
+    # Checkout only names the subscription; its state is the one Stripe returns.
+    assert observed["normalized_status"] == "active"
 
 
 @pytest.mark.asyncio
-async def test_late_checkout_completion_does_not_downgrade_an_active_subscription(monkeypatch):
+async def test_late_checkout_completion_stores_the_state_stripe_holds(monkeypatch):
+    """A Checkout completion delivered after the cancellation must not revive the plan."""
+
     lookup = {
         "matched_by": "checkout_ref",
         "user_id": "usr-1",
@@ -297,16 +308,17 @@ async def test_late_checkout_completion_does_not_downgrade_an_active_subscriptio
         "customer_id": "bcustrow-1",
         "subscription_id": "bsubrow-1",
         "subscription_ref": SUBSCRIPTION_REF,
-        "subscription_status": "active",
+        "subscription_status": "canceled",
     }
     seams = _Seams(monkeypatch, metadata_scope=SCOPE, lookup=lookup)
+    seams.stripe.set(stripe_subscriptions.fixture_subscription(status="canceled"))
 
     response = await seams.post(*_fixture("checkout_session_completed_subscription.json"))
 
     assert response.status_code == 200
     [observed] = seams.observed
     assert observed["subscription_id"] == "bsubrow-1"
-    assert observed["normalized_status"] == "active"
+    assert observed["normalized_status"] == "canceled"
 
 
 @pytest.mark.asyncio
@@ -345,7 +357,7 @@ def _capture_deliveries(monkeypatch):
 
 def _assert_no_mutations(seams, deliveries):
     assert not (seams.customers or seams.observed or seams.purchases or seams.jobs or deliveries)
-    assert _route_module()._DELIVERY_MEMORY_LEDGER == set()
+    assert seams.stripe.reads == [], "a rejected event must not reach the Stripe API"
 
 
 @pytest.mark.asyncio

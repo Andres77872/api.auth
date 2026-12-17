@@ -85,7 +85,9 @@ def _check_url_value(tag: str, attr: str, value: str) -> None:
     raw = (value or "").strip()
     if not raw:
         return
-    # Allow template placeholders as whole or partial values (e.g. href="$activation_link").
+    if any(char.isspace() or ord(char) < 32 or char == "\\" for char in raw):
+        raise _violation("Invalid URL characters")
+    # The action contract verifies sensitive placeholders in their full context.
     if raw.startswith("$"):
         return
     lowered = raw.lower()
@@ -128,6 +130,8 @@ class _HtmlGuard(HTMLParser):
             value = attr_value or ""
             if attr.startswith("on"):
                 raise _violation(f"event-handler attribute '{attr}' is not allowed")
+            if attr in {"srcset", "ping", "formaction", "action", "background"}:
+                raise _violation("Unsupported external resource attribute")
             if attr == "style":
                 _check_style_value(value)
             if attr in _URL_ATTRIBUTES:

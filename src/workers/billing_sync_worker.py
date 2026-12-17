@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -34,6 +33,7 @@ from src.Util.billing.redaction import redact_billing_sensitive_data, sanitize_b
 from src.Util.billing.security import EncryptedProviderRef, provider_ref_evidence, provider_ref_hmac_or_none
 from src.Util.db import db_billing
 from src.Util.stripe import classifier as stripe_classifier
+from src.Util.stripe import subscription_facts
 from src.Util.stripe import sync as stripe_source_sync
 from src.Util.stripe.account import StripeAccountNotReadyError, get_stripe_client_for_group
 from src.Util.stripe.client import StripeBillingClient
@@ -242,38 +242,8 @@ def _context_ref(context: Mapping[str, Any], ciphertext_name: str, key_id_name: 
     return EncryptedProviderRef(ciphertext=ciphertext_bytes, key_id=key_id)
 
 
-def _stripe_id(value: Any) -> str | None:
-    """A Stripe reference field is an id string, or the expanded object carrying `id`."""
-
-    if isinstance(value, Mapping):
-        value = value.get("id")
-    text = str(value or "").strip()
-    return text or None
-
-
-def _first_price_id(subscription: Mapping[str, Any]) -> str | None:
-    items = subscription.get("items")
-    data = items.get("data") if isinstance(items, Mapping) else None
-    if isinstance(data, list) and data and isinstance(data[0], Mapping):
-        return _stripe_id(data[0].get("price"))
-    return None
-
-
-def _usable_label(value: Any) -> str | None:
-    text = str(value or "").strip()
-    return None if not text or text.lower() == "free" else text
-
-
-def _datetime_from_iso(value: Any) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
+_stripe_id = subscription_facts.stripe_id
+_first_price_id = subscription_facts.first_price_id
 
 
 def _datetime_from_epoch(value: Any) -> datetime | None:
@@ -284,13 +254,14 @@ def _datetime_from_epoch(value: Any) -> datetime | None:
     return datetime.fromtimestamp(seconds, tz=timezone.utc) if seconds > 0 else None
 
 
-def _payload_hash(payload: Mapping[str, Any]) -> bytes:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).digest()
-
-
 _TERMINAL_DISPUTE_STATUSES = frozenset({"dispute_won", "dispute_lost"})
-# Completed jobs that found nothing in Stripe to write back.
-_NOOP_COMPLETION_REASONS = frozenset({"no_provider_refs", "no_provider_subscription"})
+# The job read a subscription, but a read that started later was already stored.
+_STALE_OBSERVATION_REASON = "stale_observation_discarded"
+# Priority of the user resync queued when a job stores a subscription as ended. Same as
+# the jobs the webhook queues: the user may be paying for a subscription not stored yet.
+_SUBSCRIPTION_ENDED_RESYNC_PRIORITY = 3
+# Completed jobs that wrote nothing: nothing in Stripe to write back, or a newer read already stored.
+_NOOP_COMPLETION_REASONS = frozenset({"no_provider_refs", "no_provider_subscription", _STALE_OBSERVATION_REASON})
 
 
 class BillingSyncWorker:
@@ -528,13 +499,18 @@ class BillingSyncWorker:
         context = await self._sync_context_for_job(job)
         operational_refs = await self._operational_refs_for_job(job=job, row=row, context=context)
         client = self._client_for_job(job)
+        # Taken before asking Stripe: the database uses it to discard this read if one
+        # that started later is stored first.
+        read_started_at = subscription_facts.read_started_at()
         raw_result = stripe_source_sync.source_of_truth_resync(
             job=provider_job,
             client=client,
             operational_refs=operational_refs,
             decryption_keys_by_id=getattr(self.config, "decryption_keys_by_id", {}),
         )
-        return await self._write_back(job=job, context=context, result=_to_sync_result(raw_result, job=job))
+        return await self._write_back(
+            job=job, context=context, result=_to_sync_result(raw_result, job=job), read_started_at=read_started_at
+        )
 
     async def _sync_context_for_job(self, job: billing_sync.ClaimedBillingSyncJob) -> dict[str, Any]:
         """Local identity + encrypted refs for a job (`sp_billing_get_sync_context`); {} when unavailable."""
@@ -565,8 +541,12 @@ class BillingSyncWorker:
         job: billing_sync.ClaimedBillingSyncJob,
         context: Mapping[str, Any],
         result: BillingSyncResult,
+        read_started_at: datetime | None = None,
     ) -> BillingSyncResult:
-        """Persist the fetched Stripe object as normalized facts; a failed write retries the job."""
+        """Persist the fetched Stripe object as normalized facts; a failed write retries the job.
+
+        `read_started_at` is when the job began asking Stripe for the object.
+        """
 
         if str(result.status or "").strip().lower() != billing_sync.SYNC_JOB_STATUS_COMPLETED or not result.provider_object:
             return result
@@ -577,6 +557,7 @@ class BillingSyncWorker:
                     context=context,
                     subscription=result.provider_object,
                     fetched_by=_text_field(result.safe_metadata or {}, "fetched_by"),
+                    observed_at=read_started_at or subscription_facts.read_started_at(),
                 )
             elif result.object_type in {"charge", "payment_intent"}:
                 reason = await self._write_purchase_fact(
@@ -592,6 +573,15 @@ class BillingSyncWorker:
                 status=billing_sync.SYNC_JOB_STATUS_RETRY,
                 retryable=True,
                 reason="fact_write_failed",
+                safe_metadata=result.safe_metadata,
+            )
+        if reason == _STALE_OBSERVATION_REASON:
+            # Not a failure: what is stored comes from a read that started after this one.
+            return BillingSyncResult(
+                provider=result.provider,
+                job_id=result.job_id,
+                status=billing_sync.SYNC_JOB_STATUS_COMPLETED,
+                reason=reason,
                 safe_metadata=result.safe_metadata,
             )
         if reason is not None:
@@ -648,7 +638,13 @@ class BillingSyncWorker:
         context: Mapping[str, Any],
         subscription: Mapping[str, Any],
         fetched_by: str | None = None,
+        observed_at: datetime | None = None,
     ) -> str | None:
+        """Store a subscription read from Stripe. Returns why it was not stored, or None.
+
+        `observed_at` is when the read started; left out, it is taken now.
+        """
+
         user_id = job.user_id or _text_field(context, "user_id")
         billing_group_id = job.billing_group_id or _text_field(context, "billing_group_id") or _text_field(job.sanitized_metadata or {}, "billing_group_id")
         if not user_id or not billing_group_id:
@@ -668,6 +664,7 @@ class BillingSyncWorker:
             matched_row = {
                 "subscription_id": context.get("subscription_id"),
                 "subscription_ref": context.get("subscription_ref"),
+                "subscription_status": context.get("subscription_status"),
                 "plan_code": context.get("subscription_plan_code"),
                 "tier_code": context.get("subscription_tier_code"),
                 "tier_name": context.get("subscription_tier_name"),
@@ -676,53 +673,65 @@ class BillingSyncWorker:
         if not customer_id:
             return "missing_local_customer"
 
-        metadata = subscription.get("metadata") if isinstance(subscription.get("metadata"), Mapping) else {}
-        classification = stripe_classifier.classify_subscription_object(subscription)
-        safe_meta = _plain_mapping(classification.safe_metadata)
-        evidence = provider_ref_evidence(raw_subscription_id, kind="subscription_id", config=self.config, provider=constants.STRIPE_PROVIDER_NAME)
-        observed_at = datetime.now(timezone.utc).replace(microsecond=0)
-        await _maybe_await(
-            self.db.observe_subscription(
-                snapshot_id=f"bss-{uuid.uuid4().hex}",
-                history_id=f"beh-{uuid.uuid4().hex}",
-                current_id=f"bec-{uuid.uuid4().hex}",
-                subscription_id=_text_field(matched_row, "subscription_id") or f"bsubrow-{uuid.uuid4().hex[:24]}",
-                customer_id=customer_id,
-                user_id=user_id,
-                billing_group_id=billing_group_id,
-                provider=constants.STRIPE_PROVIDER_NAME,
-                subscription_ref=_text_field(matched_row, "subscription_ref")
-                or _text_field(metadata, "api_auth_subscription_ref", "subscription_ref")
-                or f"bsub-{uuid.uuid4().hex}",
-                provider_subscription_id_ciphertext=evidence["ciphertext"] if evidence else None,
-                provider_subscription_id_hmac=evidence["hmac"] if evidence else None,
-                provider_subscription_id_fingerprint=evidence["fingerprint"] if evidence else None,
-                provider_ref_key_id=evidence["key_id"] if evidence else None,
-                observed_at=observed_at,
-                sync_source="api_pull",
-                normalized_status=classification.subscription_status or "unknown",
-                plan_code=_text_field(metadata, "consumer_plan_code", "plan_code")
-                or _usable_label(matched_row.get("plan_code"))
-                or _usable_label(lookup.get("catalog_plan_code")),
-                tier_code=_text_field(metadata, "consumer_tier_code", "tier_code")
-                or _text_field(matched_row, "tier_code")
-                or _text_field(lookup, "catalog_tier_code"),
-                tier_name=_text_field(metadata, "consumer_tier_name", "tier_name")
-                or _text_field(matched_row, "tier_name")
-                or _text_field(lookup, "catalog_tier_name"),
-                cancel_at_period_end=bool(safe_meta.get("cancel_at_period_end")),
-                current_period_end=_datetime_from_iso(safe_meta.get("current_period_end")),
-                trial_end=_datetime_from_iso(safe_meta.get("trial_end")),
-                payload_hash=_payload_hash(subscription),
-                is_complete=not classification.resync_required,
-                requires_resync=classification.resync_required,
-                stale_after=None,
-                reason="source_of_truth_resync",
-                safe_metadata={"sync_job_type": job.job_type, "classification_version": 2},
-            )
+        written = await subscription_facts.write_subscription_fact(
+            subscription=subscription,
+            observe_subscription=self.db.observe_subscription,
+            config=self.config,
+            user_id=user_id,
+            billing_group_id=billing_group_id,
+            customer_id=customer_id,
+            observed_at=observed_at or subscription_facts.read_started_at(),
+            sync_source="api_pull",
+            reason="source_of_truth_resync",
+            known_row=matched_row,
+            catalog=lookup,
+            safe_metadata={"sync_job_type": job.job_type, "classification_version": stripe_classifier.CLASSIFICATION_VERSION},
         )
+        if not written.applied:
+            return _STALE_OBSERVATION_REASON
         self._invalidate_user_sessions(user_id)
+        # A job that listed the customer's subscriptions already chose among all of them;
+        # only a job that read this one subscription can have missed another.
+        if fetched_by != "customer_listing" and subscription_facts.released_the_slot(
+            written, previous_status=matched_row.get("subscription_status")
+        ):
+            await self._queue_user_resync_after_subscription_end(user_id=user_id, billing_group_id=billing_group_id)
         return None
+
+    async def _queue_user_resync_after_subscription_end(self, *, user_id: str, billing_group_id: str) -> None:
+        """Queue the job that looks at Stripe for another subscription of the same user.
+
+        While the subscription just stored as ended held the user's place in the group, the
+        database refused any other one. The job lists the customer's subscriptions and
+        stores the live one, if there is one. Same job and same dedupe key as the webhook
+        queues, so the two merge. Never raises: what this job read is already stored.
+        """
+
+        reason = subscription_facts.SUBSCRIPTION_ENDED_RESYNC_REASON
+        try:
+            await _maybe_await(
+                billing_sync.enqueue_sync_job(
+                    provider=constants.STRIPE_PROVIDER_NAME,
+                    job_type=billing_sync.JOB_TYPE_WEBHOOK_RESYNC,
+                    user_id=user_id,
+                    billing_group_id=billing_group_id,
+                    dedupe_key_hmac=billing_sync.sync_job_dedupe_hmac(
+                        provider=constants.STRIPE_PROVIDER_NAME,
+                        job_type=billing_sync.JOB_TYPE_WEBHOOK_RESYNC,
+                        secret=getattr(self.config, "id_hmac_secret", None) or b"",
+                        user_id=user_id,
+                        billing_group_id=billing_group_id,
+                        reason=reason,
+                    ),
+                    priority=_SUBSCRIPTION_ENDED_RESYNC_PRIORITY,
+                    source="scheduled",
+                    sanitized_metadata={"reason": reason, "billing_group_id": billing_group_id},
+                    db_module=self.db,
+                )
+            )
+            logger.info("Billing sync stored an ended subscription; user resync queued")
+        except Exception as exc:
+            logger.warning("Billing sync user resync after a subscription ended was not queued: %s", type(exc).__name__)
 
     async def _write_purchase_fact(
         self,
@@ -787,7 +796,7 @@ class BillingSyncWorker:
                 disputed_at=now if first_seen and "dispute" in status else None,
                 stale_after=None,
                 reason="source_of_truth_resync",
-                safe_metadata={"sync_job_type": job.job_type, "classification_version": 2},
+                safe_metadata={"sync_job_type": job.job_type, "classification_version": stripe_classifier.CLASSIFICATION_VERSION},
             )
         )
         return None

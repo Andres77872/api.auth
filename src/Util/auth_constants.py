@@ -43,7 +43,6 @@ USER_REFRESH_FAMILIES_PREFIX = "user_refresh_families:"
 EMAIL_RATE_PREFIX = "email_rate:"
 EMAIL_COOLDOWN_PREFIX = "email_cooldown:"
 EMAIL_IDEMPOTENCY_CACHE_PREFIX = "email_idem:"
-EMAIL_WEBHOOK_EVENT_PREFIX = "email_webhook_event:"
 EMAIL_WORKER_WAKE_PREFIX = "email_worker_wake:"
 AUTH_CHANGE_PASSWORD_RATE_PREFIX = "auth_change_password_rate:"
 
@@ -337,6 +336,7 @@ BILLING_S2S_ENABLED_ENV = "BILLING_S2S_ENABLED"
 BILLING_CHECKOUT_ENABLED_ENV = "BILLING_CHECKOUT_ENABLED"
 BILLING_PORTAL_ENABLED_ENV = "BILLING_PORTAL_ENABLED"
 BILLING_SYNC_ENABLED_ENV = "BILLING_SYNC_ENABLED"
+BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV = "BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION"
 
 STRIPE_BILLING_ENABLED_ENV = "STRIPE_BILLING_ENABLED"
 STRIPE_WEBHOOKS_ENABLED_ENV = "STRIPE_WEBHOOKS_ENABLED"
@@ -346,6 +346,7 @@ STRIPE_SYNC_ENABLED_ENV = "STRIPE_SYNC_ENABLED"
 
 STRIPE_API_VERSION_ENV = "STRIPE_API_VERSION"
 STRIPE_ALLOWED_WEBHOOK_EVENTS_ENV = "STRIPE_ALLOWED_WEBHOOK_EVENTS"
+STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED_ENV = "STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED"
 
 BILLING_S2S_BEARER_TOKEN_ENV = "BILLING_S2S_BEARER_TOKEN"
 BILLING_ID_HMAC_SECRET_ENV = "BILLING_ID_HMAC_SECRET"
@@ -596,6 +597,10 @@ DEFAULT_BILLING_S2S_ENABLED = False
 DEFAULT_BILLING_CHECKOUT_ENABLED = False
 DEFAULT_BILLING_PORTAL_ENABLED = False
 DEFAULT_BILLING_SYNC_ENABLED = False
+# Off until every consumer handles the `409` it produces. On, a subscription Checkout is refused
+# while the user already has a subscription in the billing group. It is not a kill switch, so
+# it is not part of BILLING_FEATURE_FLAG_ENV_NAMES.
+DEFAULT_BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION = False
 
 DEFAULT_STRIPE_BILLING_ENABLED = False
 DEFAULT_STRIPE_WEBHOOKS_ENABLED = False
@@ -654,6 +659,33 @@ DEFAULT_BILLING_RESYNC_RATE_LIMIT = 30
 DEFAULT_BILLING_RESYNC_RATE_WINDOW_SECONDS = 5 * 60
 DEFAULT_STRIPE_WEBHOOK_SIGNATURE_FAILURE_RATE_LIMIT = 30
 DEFAULT_STRIPE_WEBHOOK_SIGNATURE_FAILURE_RATE_WINDOW_SECONDS = 60
+# Processing lease of one accepted billing webhook delivery. A delivery still unfinished
+# after it was abandoned (the process died) and the next delivery of that event takes it
+# over. Must equal v_lease_seconds in sp_billing_webhook_delivery_record.
+BILLING_WEBHOOK_DELIVERY_LEASE_SECONDS = 600
+# Window of the delivery outcome counters in the billing webhook metrics. One day keeps
+# deliveries recorded before outcomes were tracked from counting as abandoned forever.
+BILLING_WEBHOOK_DELIVERY_METRICS_WINDOW_SECONDS = 86400
+# The webhook reads a subscription from Stripe while Stripe waits for the answer. Stripe
+# holds the Checkout redirect up to 10 seconds for it, so the read gets far less:
+# TIMEOUT bounds connecting and each read of the HTTP request, with no SDK retry, and
+# DEADLINE bounds the whole step, including the wait for a free thread. Past either,
+# the event goes to a sync job.
+STRIPE_WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_SECONDS = 3
+STRIPE_WEBHOOK_SUBSCRIPTION_READ_DEADLINE_SECONDS = 4
+# Threads that read subscriptions for webhooks. They are separate from the event loop's
+# default pool so a slow Stripe API cannot hold the threads other requests need.
+STRIPE_WEBHOOK_SUBSCRIPTION_READ_MAX_THREADS = 8
+# Two subscription writes running at once can deadlock in MySQL, which rolls one of them
+# back. That write to billing_subscriptions is run again, up to this many attempts in total,
+# before the failure is reported.
+BILLING_SUBSCRIPTION_WRITE_MAX_ATTEMPTS = 3
+# Seconds to wait before a new attempt, multiplied by the attempt number; up to as much
+# again is added at random so that two writers do not collide a second time.
+BILLING_SUBSCRIPTION_WRITE_RETRY_DELAY_SECONDS = 0.05
+# Whether the webhook reads subscriptions from Stripe itself. Off, every subscription
+# event is handed to a sync job instead, so the plan changes when the worker runs.
+DEFAULT_STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED = True
 
 BILLING_RATE_LIMIT_ENV_NAMES = {
     "s2s": (BILLING_S2S_RATE_LIMIT_ENV, BILLING_S2S_RATE_WINDOW_SECONDS_ENV),
@@ -1098,9 +1130,8 @@ DEFAULT_EMAIL_RETENTION_PURGE_INTERVAL_SECONDS = int(
 
 # Browser origin defaults -----------------------------------------------------
 # Single source of truth for the fallback used when ALLOWED_ORIGINS is unset
-# (CORS middleware, early-reject headers, development/test email link origins). It holds
-# localhost/LAN development origins plus the hosted auth UI origin, so
-# production email links require an explicit allowlist or a valid public-base pin.
+# for CORS and early-reject headers. Email links always require an explicit
+# allowlist or a valid public-base pin, including in development.
 DEFAULT_ALLOWED_ORIGINS = (
     "http://localhost:3000,http://192.168.1.13:5010,http://192.168.1.90:5010,"
     "http://localhost:5173,http://localhost:4173,https://auth-ui.arz.ai,"

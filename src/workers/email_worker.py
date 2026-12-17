@@ -11,14 +11,18 @@ Trace:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import logging
 import random
 import signal
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
+
+from cryptography.fernet import InvalidToken
 
 import src.Util.db_config as db_config
 from src.Util.cache_manager import CacheManager
@@ -28,12 +32,15 @@ from src.Util.email.fake_provider import FakeEmailProvider
 from src.Util.email.mailpit import MailpitProvider
 from src.Util.email.provider import DisabledEmailProvider, EmailProvider, EmailProviderError, EmailSendRequest
 from src.Util.email.resend_provider import ResendProvider
-from src.Util.email.security import decrypt_render_payload, sanitize_email_log_value
+from src.Util.email.security import (
+    decrypt_render_payload, delivery_blocked, encrypt_render_payload, hash_email, hash_link_token, single_recipient,
+)
 from src.Util.email.templates import (
     EmailTemplateDisabled,
     EmailTemplateError,
     EmailTemplateLookupError,
-    render_transactional_template,
+    pinned_template,
+    render_template_parts,
 )
 from src.Util.patreon.security import PATREON_PROOF_PURPOSE
 
@@ -70,10 +77,6 @@ class ProcessResult:
     attempt_metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -86,36 +89,10 @@ def _as_bool(value: Any) -> bool:
     return bool(value)
 
 
-def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _hex_hash(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, bytes):
-        return value.hex()
-    text = str(value).strip()
-    return text or None
-
-
-def _public_error(exc: BaseException) -> str:
-    return sanitize_email_log_value(str(exc))[:500]
-
-
 def _is_patreon_link_proof(message: Mapping[str, Any]) -> bool:
     purpose = str(message.get("purpose") or "").strip().lower()
     template_code = str(message.get("template_code") or "").strip().lower()
     return purpose == PATREON_PROOF_PURPOSE or template_code == _PATREON_LINK_PROOF_TEMPLATE_CODE
-
-
-def _template_code_for_message(message: Mapping[str, Any]) -> str:
-    if _is_patreon_link_proof(message):
-        return _PATREON_LINK_PROOF_TEMPLATE_CODE
-    return str(message.get("template_code") or "")
 
 
 def _patreon_link_proof_variables(
@@ -137,8 +114,10 @@ def _patreon_link_proof_variables(
     safe = {key: variables[key] for key in _PATREON_LINK_PROOF_ALLOWED_VARIABLES if key in variables}
     if "recipient_masked" not in safe and message.get("recipient_masked"):
         safe["recipient_masked"] = message.get("recipient_masked")
-    if "expires_at" not in safe:
-        safe["expires_at"] = "soon"
+    expiry = message.get("proof_expires_at")
+    if not isinstance(expiry, datetime):
+        raise EmailTemplateError("Missing persisted proof expiry")
+    safe["expires_at"] = expiry.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
     if "expires_in" not in safe:
         safe["expires_in"] = "a short time"
     return safe
@@ -235,20 +214,22 @@ class EmailWorker:
             logger.info("Email delivery disabled; worker drain skipped")
             return []
 
-        batch_limit = int(limit or self.config.worker_batch_size)
-        try:
-            messages = self.db.claim_email_messages(
-                worker_id=self.worker_id,
-                limit=batch_limit,
-                lease_seconds=self.config.worker_lease_seconds,
-            )
-        except Exception:
-            logger.warning("Email worker claim failed", exc_info=True)
-            return []
-
-        results: list[ProcessResult] = []
-        for message in messages or []:
-            results.append(self.process_message(message))
+        batch_limit = max(1, min(50, int(limit or self.config.worker_batch_size)))
+        results = []
+        for _ in range(batch_limit):
+            if self._stopping:
+                break
+            try:
+                messages = self.db.claim_email_messages(
+                    worker_id=self.worker_id, provider=self.config.provider, limit=1,
+                    lease_seconds=self.config.worker_lease_seconds,
+                )
+            except Exception:
+                logger.warning("Email worker claim failed")
+                return results
+            if not messages:
+                break
+            results.append(self.process_message(messages[0]))
         self._record_heartbeat(results)
         return results
 
@@ -256,6 +237,15 @@ class EmailWorker:
         signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
         while not self._stopping:
+            if self.db is db_email:
+                from src.Util.auth_cleanup import retry_auth_cleanup
+
+                retry_auth_cleanup()
+                try:
+                    self.db.recover_email_dispatches(self.config.provider)
+                    self.db.reconcile_email_events()
+                except Exception:
+                    logger.warning("Email reconciliation sweep failed")
             self.drain_once()
             if once:
                 return
@@ -287,111 +277,154 @@ class EmailWorker:
             logger.warning("Email retention purge failed; will retry next cycle", exc_info=True)
 
     def process_message(self, message: Mapping[str, Any]) -> ProcessResult:
-        message_id = str(message.get("id") or message.get("email_message_id") or "")
-        if not message_id:
-            return ProcessResult(message_id="", status="invalid", attempt_metadata={"error": "missing_message_id"})
-
+        message_id = str(message.get("id") or "")
         if not self.delivery_enabled:
-            return ProcessResult(
-                message_id=message_id,
-                status="disabled",
-                attempt_metadata={"message_id": message_id, "delivery_enabled": False},
-            )
-
-        if self._is_suppressed(message):
-            metadata = self._attempt_metadata(message, status="suppressed", reason="recipient_suppressed")
-            self._record_attempt(message, status="suppressed", metadata=metadata)
-            self._finalize(
-                message_id=message_id,
-                status="suppressed",
-                error_code="EMAIL_SUPPRESSED",
-                error_message="Recipient suppressed",
-            )
-            return ProcessResult(message_id=message_id, status="suppressed", attempt_metadata=metadata)
+            return ProcessResult(message_id, "disabled")
+        if not message_id or not message.get("claim_id") or message.get("claimed_by") != self.worker_id:
+            return ProcessResult(message_id, "lost_lease")
+        if (message.get("provider") != self.config.provider
+                or self.provider.provider_name != self.config.provider):
+            return ProcessResult(message_id, "provider_mismatch")
 
         try:
-            send_request = self._build_send_request(message)
-            send_result = self.provider.send(send_request)
-        except EmailTemplateDisabled as exc:
-            return self._handle_cancelled(
-                message,
-                error_code="EMAIL_TEMPLATE_DISABLED",
-                error_message=_public_error(exc),
+            blocked = _as_bool(message.get("suppressed")) or delivery_blocked(
+                message.get("recipient_hash"), self.db.is_recipient_suppressed,
             )
-        except EmailTemplateLookupError as exc:
-            return self._handle_retryable_failure(
-                message,
-                error_code="EMAIL_TEMPLATE_LOOKUP_FAILED",
-                error_message=_public_error(exc),
-                retryable=True,
-            )
-        except EmailTemplateError as exc:
-            return self._handle_permanent_failure(message, error_code="EMAIL_RENDER_FAILED", exc=exc)
-        except EmailProviderError as exc:
-            return self._handle_retryable_failure(
-                message,
-                error_code="EMAIL_PROVIDER_FAILED",
-                error_message=_public_error(exc),
-                retryable=exc.retryable,
-            )
-        except Exception as exc:
-            return self._handle_retryable_failure(
-                message,
-                error_code="EMAIL_WORKER_FAILED",
-                error_message=_public_error(exc),
-                retryable=True,
-            )
-
-        metadata = self._attempt_metadata(
-            message,
-            status="sent",
-            provider_message_id=send_result.provider_message_id,
-            raw_request_id=send_result.raw_request_id,
-        )
-        self._record_attempt(
-            message,
-            status="sent",
-            provider_message_id=send_result.provider_message_id,
-            metadata=metadata,
-        )
-        self._finalize(
-            message_id=message_id,
-            status="sent",
-            provider_message_id=send_result.provider_message_id,
-        )
-        return ProcessResult(
-            message_id=message_id,
-            status="sent",
-            provider_message_id=send_result.provider_message_id,
-            attempt_metadata=metadata,
-        )
-
-    def _is_suppressed(self, message: Mapping[str, Any]) -> bool:
-        if _as_bool(message.get("suppressed")):
-            return True
-        recipient_hash = message.get("recipient_hash")
-        if recipient_hash is None:
-            return False
-        try:
-            return bool(self.db.is_recipient_suppressed(recipient_hash))
         except Exception:
-            logger.debug("Suppression lookup failed; continuing with claimed message", exc_info=True)
-            return False
+            return self._retry(message, "EMAIL_SUPPRESSION_UNAVAILABLE")
+        if blocked:
+            return self._close(message, "suppressed", "EMAIL_SUPPRESSED")
 
-    def _build_send_request(self, message: Mapping[str, Any]) -> EmailSendRequest:
+        try:
+            variables = self._render_variables(message)
+            request = self._build_send_request(message, variables)
+            lookup_id, verifier = self._proof_binding(message, variables)
+            envelope = message.get("delivery_envelope") or encrypt_render_payload(
+                {"version": 1, "request": asdict(request), "provider": self.config.provider},
+                key=self.config.payload_key,
+            )
+        except EmailTemplateDisabled:
+            return self._close(message, "cancelled", "EMAIL_TEMPLATE_DISABLED")
+        except EmailTemplateLookupError:
+            return self._retry(message, "EMAIL_TEMPLATE_LOOKUP_FAILED")
+        except (EmailTemplateError, ValueError, InvalidToken, KeyError, TypeError):
+            return self._close(message, "dead", "EMAIL_RENDER_FAILED")
+        except Exception:
+            return self._retry(message, "EMAIL_PREPARATION_FAILED")
+
+        try:
+            admitted = self.db.begin_email_dispatch(
+                **self._reservation(message), recipient_hash=message["recipient_hash"],
+                envelope=envelope, lookup_id=lookup_id, verifier=verifier,
+                payload_digest=hashlib.sha256(message["render_payload_ciphertext"]).digest(),
+            )
+        except Exception:
+            # We have not called the provider. If the SQL reply was lost, do not
+            # let a second worker infer that the network operation was attempted.
+            return self._retry(message, "EMAIL_PREFLIGHT_FAILED")
+        if not admitted or admitted.get("status") != "dispatching":
+            result = (admitted or {}).get("status")
+            return ProcessResult(message_id, result if result in ("suppressed", "cancelled", "lost_lease") else "unconfirmed")
+
+        # Never enter this block twice for a single claim, including when the
+        # acknowledgment of the SQL close is lost.
+        try:
+            result = self.provider.send(request)
+            if (result.provider != self.config.provider or result.status != "sent"
+                    or not isinstance(result.provider_message_id, str)
+                    or not 1 <= len(result.provider_message_id) <= 255
+                    or not all(32 < ord(c) < 127 for c in result.provider_message_id)):
+                return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
+        except EmailProviderError as exc:
+            if exc.uncertain:
+                return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
+            if exc.retryable:
+                return self._retry(message, "EMAIL_PROVIDER_FAILED")
+            return self._close(message, "dead", "EMAIL_PROVIDER_REJECTED")
+        except Exception:
+            return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
+
+        return self._close(message, "sent", provider_message_id=result.provider_message_id)
+
+    def _proof_binding(self, message, variables):
+        purpose = message["purpose"]
+        if purpose == PATREON_PROOF_PURPOSE:
+            from src.Util.patreon.config import load_patreon_config
+            from src.Util.patreon.security import hash_patreon_proof_token
+
+            pepper = load_patreon_config().proof_token_pepper
+            if not pepper:
+                raise EmailTemplateLookupError("Proof configuration unavailable")
+            lookup, secret = variables["proof_token"].split(".", 1)
+            return lookup, hash_patreon_proof_token(lookup_id=lookup, secret=secret, pepper=pepper)
+        if purpose not in ("email_activation", "password_reset", "admin_password_reset"):
+            return None, None
+        field = "activation_link" if purpose == "email_activation" else "reset_link"
+        lookup, secret = variables[field].split("?token=", 1)[1].split(".", 1)
+        return lookup, hash_link_token(purpose=purpose, lookup_id=lookup, secret=secret,
+                                       pepper=self.config.token_pepper_bytes)
+
+    def _reservation(self, message):
+        return dict(email_message_id=message["id"], worker_id=self.worker_id,
+                    claim_id=message["claim_id"], provider=self.config.provider)
+
+    def _retry(self, message, code):
+        count = int(message.get("attempt_count") or 0)
+        maximum = min(int(message.get("max_attempts") or 8), self.config.worker_max_attempts)
+        if should_dead_letter(attempt_count=count + 1, max_attempts=maximum):
+            return self._close(message, "dead", code)
+        plan = compute_next_retry(attempt_count=count, base_schedule_seconds=self.config.worker_backoff_seconds)
+        return self._close(message, "retry", code, delay=max(1, int(plan.delay_seconds)))
+
+    def _close(self, message, status, code=None, *, delay=None, provider_message_id=None):
+        metadata = {"template_code": message.get("template_code"), "purpose": message.get("purpose"),
+                    "template_revision": message.get("template_revision"), "status": status}
+        if code:
+            metadata["error_code"] = code
+        for _ in range(2):
+            try:
+                receipt = self.db.finalize_email_message(
+                    **self._reservation(message), status=status, error_code=code,
+                    provider_message_id=provider_message_id, retry_after_seconds=delay,
+                    response_metadata=metadata,
+                )
+                if receipt and receipt.get("status"):
+                    persisted = receipt["status"]
+                    if persisted == "sent" and provider_message_id and self.config.provider == "resend":
+                        try:
+                            self.db.reconcile_email_events(self.config.provider, provider_message_id)
+                        except Exception:
+                            logger.warning("Email event correlation postponed")
+                    return ProcessResult(message["id"], persisted,
+                                         provider_message_id if persisted == "sent" else None,
+                                         {**metadata, "status": persisted})
+            except Exception:
+                continue
+        logger.error("Email close not confirmed, reconciliation required")
+        return ProcessResult(message["id"], "unconfirmed")
+
+    def _build_send_request(self, message: Mapping[str, Any], variables=None) -> EmailSendRequest:
         message_id = str(message.get("id") or message.get("email_message_id"))
         recipient_email = str(message.get("recipient_email") or "").strip()
-        if not recipient_email:
-            raise EmailTemplateError("missing recipient for claimed email message")
+        if not single_recipient(recipient_email):
+            raise EmailTemplateError("Invalid recipient for claimed email message")
 
-        template_code = _template_code_for_message(message)
-        variables = self._render_variables(message)
-        rendered = render_transactional_template(
-            template_code,
-            variables,
-            message_id=message_id,
-            fail_closed_on_db_error=True,
-        )
+        expected_hash = hash_email(recipient_email, pepper=self.config.hash_pepper_bytes)
+        if not hmac.compare_digest(expected_hash, bytes(message.get("recipient_hash") or b"")):
+            raise EmailTemplateError("Inconsistent email recipient")
+        template = pinned_template(message)
+        if variables is None:
+            variables = self._render_variables(message)
+        rendered = render_template_parts(template, variables, message_id=message_id, delivery=True)
+        if message.get("delivery_envelope"):
+            frozen = decrypt_render_payload(bytes(message["delivery_envelope"]), key=self.config.payload_key)
+            request = EmailSendRequest(**frozen["request"])
+            if (frozen.get("version") != 1 or frozen.get("provider") != self.config.provider
+                    or request.message_id != message_id or request.to != [recipient_email]
+                    or request.idempotency_key != message["provider_idempotency_key"]
+                    or (request.subject, request.html, request.text) != (rendered.subject, rendered.html, rendered.text)):
+                raise EmailTemplateError("Inconsistent delivery envelope")
+            return request
         return EmailSendRequest(
             message_id=message_id,
             from_address=self.config.from_address or "no-reply@example.invalid",
@@ -400,7 +433,8 @@ class EmailWorker:
             html=rendered.html,
             text=rendered.text,
             headers=rendered.headers,
-            tags=rendered.tags,
+            tags={**rendered.tags, **({"delivery_ref": message["delivery_ref"]}
+                                      if message.get("delivery_ref") else {})},
             idempotency_key=str(message.get("provider_idempotency_key") or message_id),
             reply_to=self.config.reply_to_address,
         )
@@ -416,174 +450,6 @@ class EmailWorker:
             return _patreon_link_proof_variables(variables, message=message)
         return variables
 
-    def _handle_permanent_failure(
-        self,
-        message: Mapping[str, Any],
-        *,
-        error_code: str,
-        exc: BaseException,
-    ) -> ProcessResult:
-        message_id = str(message.get("id") or message.get("email_message_id") or "")
-        metadata = self._attempt_metadata(message, status="permanent_failure", error_code=error_code, error_message=_public_error(exc))
-        self._record_attempt(message, status="permanent_failure", error_code=error_code, error_message=_public_error(exc), metadata=metadata)
-        self._finalize(message_id=message_id, status="dead", error_code=error_code, error_message=_public_error(exc))
-        return ProcessResult(message_id=message_id, status="dead", attempt_metadata=metadata)
-
-    def _handle_cancelled(
-        self,
-        message: Mapping[str, Any],
-        *,
-        error_code: str,
-        error_message: str,
-    ) -> ProcessResult:
-        message_id = str(message.get("id") or message.get("email_message_id") or "")
-        metadata = self._attempt_metadata(
-            message,
-            status="cancelled",
-            error_code=error_code,
-            error_message=error_message,
-        )
-        self._record_attempt(
-            message,
-            status="cancelled",
-            error_code=error_code,
-            error_message=error_message,
-            metadata=metadata,
-        )
-        self._finalize(
-            message_id=message_id,
-            status="cancelled",
-            error_code=error_code,
-            error_message=error_message,
-        )
-        return ProcessResult(message_id=message_id, status="cancelled", attempt_metadata=metadata)
-
-    def _handle_retryable_failure(
-        self,
-        message: Mapping[str, Any],
-        *,
-        error_code: str,
-        error_message: str,
-        retryable: bool,
-    ) -> ProcessResult:
-        message_id = str(message.get("id") or message.get("email_message_id") or "")
-        current_attempts = _as_int(message.get("attempt_count"), 0)
-        max_attempts = _as_int(message.get("max_attempts"), self.config.worker_max_attempts)
-        next_attempt_count = current_attempts + 1
-        terminal = (not retryable) or should_dead_letter(attempt_count=next_attempt_count, max_attempts=max_attempts)
-        status = "dead" if terminal else "retry"
-        retry_plan = compute_next_retry(
-            attempt_count=current_attempts,
-            base_schedule_seconds=self.config.worker_backoff_seconds,
-        )
-        attempt_status = "permanent_failure" if terminal else "temporary_failure"
-        metadata = self._attempt_metadata(
-            message,
-            status=attempt_status,
-            error_code=error_code,
-            error_message=error_message,
-            retry_after_seconds=0 if terminal else int(retry_plan.delay_seconds),
-        )
-        self._record_attempt(message, status=attempt_status, error_code=error_code, error_message=error_message, metadata=metadata)
-        self._finalize(
-            message_id=message_id,
-            status=status,
-            error_code=error_code,
-            error_message=error_message,
-            retry_after_seconds=None if terminal else int(retry_plan.delay_seconds),
-        )
-        return ProcessResult(message_id=message_id, status=status, attempt_metadata=metadata)
-
-    def _attempt_metadata(
-        self,
-        message: Mapping[str, Any],
-        *,
-        status: str,
-        provider_message_id: str | None = None,
-        raw_request_id: str | None = None,
-        reason: str | None = None,
-        error_code: str | None = None,
-        error_message: str | None = None,
-        retry_after_seconds: int | None = None,
-    ) -> dict[str, Any]:
-        metadata = {
-            "message_id": str(message.get("id") or message.get("email_message_id") or ""),
-            "provider": getattr(self.provider, "provider_name", self.config.provider),
-            "template_code": _template_code_for_message(message),
-            "purpose": str(message.get("purpose") or ""),
-            "status": status,
-            "recipient_hash": _hex_hash(message.get("recipient_hash")),
-            "attempt_count": _as_int(message.get("attempt_count"), 0) + 1,
-            "recorded_at": _utc_now().isoformat(),
-        }
-        if provider_message_id:
-            metadata["provider_message_id"] = provider_message_id
-        if raw_request_id:
-            metadata["raw_request_id"] = sanitize_email_log_value(raw_request_id)
-        if reason:
-            metadata["reason"] = reason
-        if error_code:
-            metadata["error_code"] = error_code
-        if error_message:
-            metadata["error_message"] = sanitize_email_log_value(error_message)
-        if retry_after_seconds is not None:
-            metadata["retry_after_seconds"] = retry_after_seconds
-        return metadata
-
-    def _record_attempt(
-        self,
-        message: Mapping[str, Any],
-        *,
-        status: str,
-        provider_message_id: str | None = None,
-        provider_event_id: str | None = None,
-        error_code: str | None = None,
-        error_message: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> None:
-        message_id = str(message.get("id") or message.get("email_message_id") or "")
-        if not message_id:
-            return
-        try:
-            self.db.record_email_delivery_attempt(
-                attempt_id=f"eda-{uuid.uuid4()}",
-                email_message_id=message_id,
-                attempt_no=_as_int(message.get("attempt_count"), 0) + 1,
-                provider=getattr(self.provider, "provider_name", self.config.provider),
-                status=status,
-                provider_message_id=provider_message_id,
-                provider_event_id=provider_event_id,
-                error_code=error_code,
-                error_message=sanitize_email_log_value(error_message) if error_message else None,
-                response_metadata=dict(metadata or {}),
-            )
-        except Exception:
-            logger.debug("Unable to record email delivery attempt", exc_info=True)
-
-    def _finalize(
-        self,
-        *,
-        message_id: str,
-        status: str,
-        provider_message_id: str | None = None,
-        error_code: str | None = None,
-        error_message: str | None = None,
-        retry_after_seconds: int | None = None,
-    ) -> None:
-        if not message_id:
-            return
-        try:
-            self.db.finalize_email_message(
-                email_message_id=message_id,
-                status=status,
-                provider_message_id=provider_message_id,
-                error_code=error_code,
-                error_message=sanitize_email_log_value(error_message) if error_message else None,
-                retry_after_seconds=retry_after_seconds,
-            )
-        except Exception:
-            logger.debug("Unable to finalize email message", exc_info=True)
-
     def _record_heartbeat(self, results: Sequence[ProcessResult]) -> None:
         try:
             from src.Util.system_metrics import SystemMetrics
@@ -592,6 +458,7 @@ class EmailWorker:
                 self.worker_id,
                 counters={
                     "processed": len(results),
+                    "uncertain": sum(1 for result in results if result.status in {"uncertain", "unconfirmed"}),
                     "sent": sum(1 for result in results if result.status == "sent"),
                     "suppressed": sum(1 for result in results if result.status == "suppressed"),
                     "retry": sum(1 for result in results if result.status == "retry"),
@@ -610,7 +477,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO)
-    worker = EmailWorker(worker_id=args.worker_id)
+    try:
+        worker = EmailWorker(worker_id=args.worker_id)
+    except EmailConfigError as exc:
+        logging.error("Invalid mail configuration: %s", exc)
+        return 78
     worker.run_forever(once=args.once)
     return 0
 

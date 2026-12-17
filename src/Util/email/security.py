@@ -70,6 +70,15 @@ def normalize_email(email: str) -> str:
     return str(email or "").strip().lower()
 
 
+def single_recipient(email: str) -> bool:
+    """Only one bare mailbox can be resolved from an outbox recipient."""
+    if len(email) > 255 or email.count("@") != 1:
+        return False
+    local, domain = email.split("@")
+    return bool(local and "." in domain and all(domain.split("."))
+                and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in '<>(),;:"[]\\' for c in email))
+
+
 def mask_email(email: str) -> str:
     """Return a display-safe masked email without exposing the full local part."""
 
@@ -199,3 +208,13 @@ def sanitize_email_log_value(value: Any) -> str:
         flags=re.IGNORECASE,
     )
     return sanitized
+
+
+def delivery_blocked(recipient_hash: bytes, lookup) -> bool:
+    """Only a successful, explicit negative can authorize transport."""
+    if not isinstance(recipient_hash, bytes) or len(recipient_hash) != 32:
+        raise ValueError("Invalid email delivery identity")
+    blocked = lookup(recipient_hash)
+    if type(blocked) is not bool:
+        raise RuntimeError("Suppression status unavailable")
+    return blocked

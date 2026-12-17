@@ -210,8 +210,8 @@ email. Display “Unable to request this email. Please contact support.” for o
 failures and report them through the application's normal error reporting; do not automatically
 retry a `400`.
 
-HTTPS and an explicit allowlist or valid pin are required for `production`, `staging`, and an
-unset/unknown `APP_ENV`. HTTP and the built-in development allowlist are permitted only with
+Every email link requires an explicit allowlist or a valid pin. HTTPS is required for
+`production`, `staging` and an unset or unknown `APP_ENV`. HTTP is permitted only with
 `APP_ENV=dev/development/local/test/testing/pytest`. List the exact localhost/LAN origins used by
 your development apps. CORS behavior is unchanged by the email-origin policy.
 

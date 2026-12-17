@@ -54,7 +54,13 @@ from src.Util.billing.security import encrypt_provider_ref, hmac_provider_ref, p
 from src.Util.billing import sync as billing_sync
 from src.Util.db import db_billing
 from src.Util.email.route_support import client_ip, user_agent
-from src.Util.error_handler import ErrorCode, NotFoundError, rate_limit_headers
+from src.Util.error_handler import (
+    STRIPE_BILLING_ERROR_HTTP_STATUS,
+    STRIPE_BILLING_ERROR_PUBLIC_MESSAGES,
+    ErrorCode,
+    NotFoundError,
+    rate_limit_headers,
+)
 from src.Util.stripe import checkout as stripe_checkout
 from src.Util.stripe import portal as stripe_portal
 from src.Util.stripe.account import (
@@ -278,6 +284,20 @@ def _generic_error_response(
     )
 
 
+def _subscription_already_active_response() -> JSONResponse:
+    """`409` for a subscription Checkout of a user who already has a subscription.
+
+    Unlike the other S2S refusals it carries `error_code`: the idempotency conflict is a
+    `409` too, and the caller has to tell them apart to send the user to the Portal.
+    """
+
+    code = ErrorCode.BILLING_SUBSCRIPTION_ALREADY_ACTIVE
+    return JSONResponse(
+        status_code=STRIPE_BILLING_ERROR_HTTP_STATUS[code],
+        content={"success": False, "message": STRIPE_BILLING_ERROR_PUBLIC_MESSAGES[code], "error_code": code.value},
+    )
+
+
 def _assert_safe_response_content(content: Mapping[str, Any]) -> None:
     assert_no_billing_forbidden_fields(content)
 
@@ -379,6 +399,21 @@ async def _resolve_scope(user_hash: str, project_hash: str) -> dict[str, Any]:
         message="User has no access to the requested project",
         error_code=ErrorCode.PROJECT_NOT_FOUND,
     )
+
+
+async def _user_holds_a_subscription(*, user_hash: str, project_hash: str, provider: str) -> bool:
+    """Whether the user already has a subscription in the billing group of the project.
+
+    Reads the stored status, the same one the billing status route returns, and answers
+    True for `trialing`, `active`, `past_due`, `unpaid` and `paused`. A read that fails
+    raises: the caller cannot treat an unknown status as "no subscription".
+    """
+
+    row = await _maybe_await(
+        get_current_by_user_project(user_hash=user_hash, project_hash=project_hash, provider=provider)
+    )
+    status = str(_plain_mapping(row).get("status") or "").strip().lower()
+    return status in billing_status.SUBSCRIPTION_STATUSES_HOLDING_A_PLAN
 
 
 def _safe_billing_model_from_row(row: Mapping[str, Any] | None) -> BillingSafeStatus:
@@ -905,7 +940,12 @@ async def get_internal_project_catalog(
     responses=_s2s_responses(
         {
             200: "Replay of an earlier request with the same idempotency key and body; returns the stored session.",
-            409: "`{\"success\": false, ...}`: the idempotency key was already used with a different body.",
+            409: (
+                "`{\"success\": false, ...}`: the idempotency key was already used with a different body. With "
+                "`BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, also a subscription Checkout for a user who "
+                "already has a subscription in the billing group (`trialing`, `active`, `past_due`, `unpaid` or "
+                "`paused`); only this second case carries `\"error_code\": \"EXT_8216\"`."
+            ),
             422: (
                 "`{\"success\": false, ...}`: missing `User-Agent`; `plan_code`/`tier_code` missing for a "
                 "subscription or `credit_product_code` missing for a credit purchase; a return URL outside the "
@@ -916,8 +956,9 @@ async def get_internal_project_catalog(
             503: (
                 "`{\"success\": false, ...}`: `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_CHECKOUT_ENABLED`, "
                 "`STRIPE_BILLING_ENABLED`, or `STRIPE_CHECKOUT_ENABLED` is off; or the group's Stripe account, customer, "
-                "or session could not be used or created. Stripe errors that carry their own HTTP status are returned "
-                "with that status."
+                "or session could not be used or created; or, with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, "
+                "the user's current subscription status could not be read. Stripe errors that carry their own HTTP "
+                "status are returned with that status."
             ),
         }
     ),
@@ -954,6 +995,11 @@ async def create_internal_billing_checkout(
 
     **Responses:** `202` with `checkout_ref`, `subscription_ref` or `purchase_ref`, and the hosted
     `url`. The user's Stripe customer in the billing group is created on first use.
+
+    **Second subscription:** with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, a subscription
+    Checkout for a user who already has a subscription in the billing group is refused with `409`
+    and `"error_code": "EXT_8216"`; no intent is stored and Stripe is not called. To change
+    plan, the user cancels in the Portal first. Credit purchases are not affected.
     """
 
     config_or_response = await _authorize_s2s(request)
@@ -976,6 +1022,21 @@ async def create_internal_billing_checkout(
         return rate_limited
 
     scope = await _resolve_scope(user_hash, checkout_request.project_hash)
+    if config.checkout_reject_second_subscription and checkout_request.intent_type == "subscription":
+        # Asked before the intent is stored and before Stripe is asked for a session: a second
+        # subscription of the same user and billing group would be charged but could not be
+        # stored. It also comes before the idempotent replay, so a repeated request for a
+        # Checkout the user has already paid gets this answer and not the used session.
+        try:
+            holds_a_subscription = await _user_holds_a_subscription(
+                user_hash=user_hash, project_hash=checkout_request.project_hash, provider=checkout_request.provider
+            )
+        except Exception as exc:
+            # The status is unknown, so the Checkout is refused and the caller can retry.
+            logger.warning("Billing checkout refused: subscription status could not be read (%s)", type(exc).__name__)
+            return _generic_error_response(status_code=503)
+        if holds_a_subscription:
+            return _subscription_already_active_response()
     checkout_ref = _new_ref("bco")
     subscription_ref = _new_ref("bsub") if checkout_request.intent_type == "subscription" else None
     purchase_ref = _new_ref("bpur") if checkout_request.intent_type == "credit_purchase" else None

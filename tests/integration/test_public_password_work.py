@@ -130,7 +130,7 @@ async def test_valid_proof_hashes_then_atomically_consumes_in_worker(client, int
     with patch("src.routes.auth.db_email.validate_password_reset_token", side_effect=record("proof", {"token_valid": True, "purpose": purpose})), \
          patch("src.routes.auth.hash_password", side_effect=record("hash", "hashed-password")), \
          patch("src.routes.auth.db_email.consume_password_reset_token", side_effect=record("consume", {"password_changed": True, "user_id": "user"})) as consume, \
-         patch("src.routes.auth.revoke_user_auth_state") as revoke:
+         patch("src.routes.auth.cleanup_committed_auth") as revoke:
         response = await client.post("/auth/password/reset", json={"token": "lookup.secret", "new_password": "Violet!Lake7392"})
     assert response.status_code == 202
     assert events == ["proof", "hash", "consume"]
@@ -140,8 +140,8 @@ async def test_valid_proof_hashes_then_atomically_consumes_in_worker(client, int
 
 @pytest.mark.asyncio
 async def test_idempotency_replay_skips_proof_and_hashing(client, integration_env):
-    with patch("src.routes.auth._safe_prepare_email_idempotency", return_value=EmailIdempotencyPlan(
-        raw_key="replay", scope="auth.password.reset", replay_response=auth.generic_accepted_response(),
+    with patch("src.routes.auth.prepare_idempotency", return_value=EmailIdempotencyPlan(
+        scope="auth.password.reset", replay_response=auth.generic_accepted_response(),
     )), patch("src.routes.auth.db_email.validate_password_reset_token") as proof, patch("src.routes.auth.hash_password") as hashing:
         response = await client.post("/auth/password/reset", json={"token": "lookup.secret", "new_password": "Violet!Lake7392"})
     assert response.status_code == 202

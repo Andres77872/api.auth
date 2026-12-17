@@ -25,6 +25,7 @@ def _make_user(user_type="consumer", user_id="1", user_hash="usr-login-001",
     u.username = username
     u.email = email
     u.user_type = user_type
+    u.auth_generation = 1
     u.is_active = True
     u.password_hash = "$argon2id$fake"
     return u

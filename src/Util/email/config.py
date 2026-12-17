@@ -185,6 +185,8 @@ def is_valid_reply_to_address(value: str | None) -> bool:
 def _enforce_no_real_send_guard(config: EmailConfig) -> None:
     if not config.delivery_enabled:
         return
+    if config.app_env.lower() in {"development", "dev", "local"} and config.provider == "resend":
+        raise EmailConfigError("development delivery requires Mailpit")
     if not config.explicit_test_runtime:
         return
     if config.provider not in REAL_SEND_PROVIDERS:
@@ -274,6 +276,8 @@ def validate_email_readiness(config: EmailConfig) -> EmailReadiness:
         missing.append(EMAIL_REPLY_TO_ADDRESS_ENV)
 
     if config.provider == "resend":
+        if config.app_env.lower() in {"development", "dev", "local"}:
+            missing.append(EMAIL_PROVIDER_ENV)
         if not config.resend_api_key:
             missing.append(RESEND_API_KEY_ENV)
         if not config.resend_webhook_secret:
@@ -281,6 +285,8 @@ def validate_email_readiness(config: EmailConfig) -> EmailReadiness:
         if config.app_env.lower() in {"prod", "production"} and not config.sender_domain_verified:
             missing.append(EMAIL_SENDER_DOMAIN_VERIFIED_ENV)
     elif config.provider == "mailpit":
+        if config.app_env.lower() in {"prod", "production"}:
+            missing.append(EMAIL_PROVIDER_ENV)
         if not config.mailpit_smtp_host:
             missing.append(MAILPIT_SMTP_HOST_ENV)
         if not config.mailpit_smtp_port:

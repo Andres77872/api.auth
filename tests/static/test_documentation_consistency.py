@@ -459,12 +459,12 @@ def test_schema_inventory_matches_canonical_sql():
         ),
     }
     assert expected_counts == {
-        "Tables": 89,
+        "Tables": 91,
         "Indexes": 77,
-        "Stored Procedures": 332,
+        "Stored Procedures": 338,
         "Functions": 1,
         "Views": 18,
-        "Triggers": 143,
+        "Triggers": 148,
     }
 
     for label, count in expected_counts.items():

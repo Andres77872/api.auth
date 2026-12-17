@@ -50,7 +50,7 @@ async def pilot(monkeypatch):
     store = fakeredis.FakeRedis()
     members = ["readers"]
     user = SimpleNamespace(
-        id="1", user_hash="user-a", username="reader", user_type="consumer", is_active=True
+        id="1", user_hash="user-a", username="reader", auth_generation=1, user_type="consumer", is_active=True
     )
     project = SimpleNamespace(id="2", project_hash="project-a", project_name="Project A", is_active=True)
     monkeypatch.setattr(auth_lifecycle, "redis_client", store)
@@ -1040,7 +1040,7 @@ async def test_default_scope_and_multiple_project_login_boundaries(pilot):
         await http.get("/oauth/authorize", params=params | {"login_project": "outside"})
     ).status_code == 403
     platform_user = SimpleNamespace(
-        id="root", user_hash="platform-root", username="operator", user_type="root", is_active=True
+        id="root", user_hash="platform-root", username="operator", auth_generation=1, user_type="root", is_active=True
     )
     original = auth_lifecycle._default_get_user_by_hash
     with pytest.MonkeyPatch.context() as mp:
@@ -1231,7 +1231,7 @@ async def test_project_session_can_choose_another_membership_before_consent(pilo
 async def test_root_platform_session_selects_among_all_current_projects(pilot, monkeypatch):
     pilot.resources[INTERNAL_RESOURCE] = replace(pilot.resources[INTERNAL_RESOURCE], project_hashes=None)
     root = SimpleNamespace(
-        id="r", user_hash="root-hash", username="operator", user_type="root", is_active=True
+        id="r", user_hash="root-hash", username="operator", auth_generation=1, user_type="root", is_active=True
     )
     monkeypatch.setattr(auth_lifecycle, "_default_get_user_by_hash", lambda *a, **k: root)
     pair = auth_lifecycle.issue_platform_token_pair(user=root)
@@ -1625,3 +1625,17 @@ def test_admin_resource_requires_one_project():
         with pytest.raises(ValueError):
             admin.ResourceCreate(display_name="Operations", enabled=True, audience="https://ops.example/mcp",
                                  project_hashes=projects, admin_only=True)
+
+
+async def test_generation_change_ends_derived_grants_without_redis_cleanup(pilot):
+    http = pilot.http
+    issued = await http.post("/oauth/token", data=await approved(http))
+    assert issued.status_code == 200
+    token = issued.json()["access_token"]
+    pending = await approved(http)
+    pilot.user.auth_generation = 2
+    assert (await http.post("/oauth/token", data=pending)).status_code == 400
+    assert (await call_tool(http, token)).status_code == 401
+    inspected = await http.post("/oauth/introspect", data={"token": token},
+                                auth=("api-auth-mcp", "fixture-introspection"))
+    assert inspected.json() == {"active": False}

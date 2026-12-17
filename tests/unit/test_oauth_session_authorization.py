@@ -32,7 +32,7 @@ def flow(monkeypatch):
     monkeypatch.setattr(oauth_state, "redis_client", redis)
     monkeypatch.setattr("src.Util.cache_manager.cache_manager.redis", redis)
     monkeypatch.setattr("src.Util.session_plan.resolve_session_plan", lambda *args, **kwargs: None)
-    user = SimpleNamespace(id="usr-victim", user_hash="uh-victim", username="victim", user_type="consumer", is_active=True, email=None)
+    user = SimpleNamespace(id="usr-victim", user_hash="uh-victim", username="victim", auth_generation=1, user_type="consumer", is_active=True, email=None)
     project = SimpleNamespace(id="prj-a", project_hash=PROJECT_A, project_name="A", project_description=None, is_active=True, archived=False)
     group = SimpleNamespace(id="grp-a", group_name="Consumers")
     db = SimpleNamespace(
@@ -106,12 +106,14 @@ def assert_rejected(response, flow, code=None):
 
 
 @pytest.mark.parametrize("purpose", ["link", "reauth"])
-@pytest.mark.parametrize("revocation", ["access", "logout", "all", "password_reset"])
+@pytest.mark.parametrize("revocation", ["access", "logout", "all", "password_reset", "generation"])
 async def test_revocation_invalidates_pending_callbacks(flow, purpose, revocation):
     flow.db.get_user_by_external_account.return_value = flow.user if purpose == "reauth" else None
     async with client(flow) as ac:
         state = await start(ac, flow, purpose)
-        if revocation == "access":
+        if revocation == "generation":
+            flow.user.auth_generation = 2
+        elif revocation == "access":
             auth_lifecycle.revoke_access_session(flow.pair.access_claims["jti"])
         elif revocation == "logout":
             auth_lifecycle.revoke_refresh_family(flow.pair.access_claims["family_id"], reason="logout")

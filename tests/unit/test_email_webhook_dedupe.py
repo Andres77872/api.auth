@@ -1,58 +1,53 @@
-"""Email webhook dedupe must not swallow the provider's retry of a failed event.
+"""Receipt-first delivery. Redis availability never changes acknowledgment."""
 
-Regression: the Redis dedupe marker was set before the delivery-state update. When
-the update failed (500), the provider's retry found the marker, was answered 204 as a
-duplicate, and the event was dropped for the marker's 24-hour TTL.
-"""
+from datetime import datetime, timezone
+from unittest.mock import Mock
 
-from __future__ import annotations
-
-from unittest.mock import MagicMock, patch
-
-import fakeredis
 import pytest
-from starlette.requests import Request
 
-from src.routes import email_webhooks
-from src.Util.cache_manager import CacheManager
+from src.routes import email_webhooks as routes
 
 
-EVENT = {"id": "evt_unit_1", "type": "email.delivered", "data": {"email_id": "re_msg_1"}}
+EVENT = {"id": "body_id_ignored", "type": "email.delivered", "data": {"email_id": "re_msg_1"}}
+HEADERS = {"svix-id": "msg_unit_1", "svix-timestamp": "1710000000"}
 
 
-def _request() -> Request:
-    return Request({
-        "type": "http", "method": "POST", "path": "/webhooks/email/resend", "raw_path": b"/webhooks/email/resend",
-        "root_path": "", "scheme": "http", "query_string": b"", "headers": [(b"svix-id", b"msg_unit_1")],
-        "client": ("203.0.113.10", 1234), "server": ("testserver", 80),
-    })
+def test_receipt_first_then_retry_without_a_redis_marker(monkeypatch):
+    receive = Mock(side_effect=[ConnectionError, {"receipt_status": "pending", "duplicate_count": 0}])
+    apply = Mock(side_effect=ConnectionError)
+    monkeypatch.setattr(routes, "receive_email_provider_event", receive)
+    monkeypatch.setattr(routes, "apply_email_provider_event", apply)
+    with pytest.raises(ConnectionError):
+        routes._persist(EVENT, HEADERS, b"original-raw")
+    apply.assert_not_called()
+    routes._persist(EVENT, HEADERS, b"original-raw")
+    assert receive.call_args.kwargs["provider_event_id"] == "msg_unit_1"
+    assert receive.call_args.kwargs["occurred_at"] == datetime.fromtimestamp(1710000000, timezone.utc).replace(tzinfo=None)
+    apply.assert_called_once_with(provider="resend", provider_event_id="msg_unit_1")
 
 
-@pytest.fixture
-def redis_client(monkeypatch):
-    client = fakeredis.FakeRedis(decode_responses=True)
-    monkeypatch.setattr(email_webhooks.db_config, "redis_client", client)
-    monkeypatch.setattr(email_webhooks.ActivityLogger, "log_activity", MagicMock(return_value=True))
-    return client
+@pytest.mark.parametrize("state", ["applied", "ignored", "review", "pending"])
+def test_immutable_duplicate_never_reprojects_on_receipt(monkeypatch, state):
+    receive = Mock(return_value={"receipt_status": state, "duplicate_count": 1})
+    apply = Mock()
+    monkeypatch.setattr(routes, "receive_email_provider_event", receive)
+    monkeypatch.setattr(routes, "apply_email_provider_event", apply)
+    routes._persist(EVENT, HEADERS, b"original-raw")
+    receive.assert_called_once()
+    apply.assert_not_called()
 
 
-def test_failed_update_releases_the_marker_so_the_retry_is_applied(redis_client):
-    apply = MagicMock(side_effect=[RuntimeError("db down"), None])
-    with patch.object(email_webhooks, "apply_email_provider_event", apply):
-        with pytest.raises(RuntimeError):
-            email_webhooks._apply_event(EVENT, _request())
-        assert not redis_client.exists(CacheManager.email_webhook_event_key("resend", "evt_unit_1"))
-
-        email_webhooks._apply_event(EVENT, _request())
-
-    assert apply.call_count == 2
-    assert redis_client.exists(CacheManager.email_webhook_event_key("resend", "evt_unit_1"))
-
-
-def test_applied_event_is_still_deduplicated(redis_client):
-    apply = MagicMock(return_value=None)
-    with patch.object(email_webhooks, "apply_email_provider_event", apply):
-        email_webhooks._apply_event(EVENT, _request())
-        email_webhooks._apply_event(EVENT, _request())
-
-    assert apply.call_count == 1
+@pytest.mark.parametrize(("kind", "bounce_type", "expected"), [
+    ("email.bounced", "Temporary", "ignored"), ("email.bounced", "Permanent", "pending"),
+    ("email.bounced", "", "review"), ("hard_bounce", "", "pending"),
+    ("email.bounced", "Undetermined", "review"), ("email.complained", "", "pending"),
+    ("email.suppressed", "", "pending"), ("email.opened", "", "ignored"), ("other type", "", "ignored"),
+])
+def test_minimal_receipt_and_classification(kind, bounce_type, expected):
+    event = {"type": kind, "id": "untrusted", "data": {
+        "email_id": "id-1", "to": ["private@example.test"], "subject": "private-subject",
+        "bounce": {"type": bounce_type}, "body": "sensitive-content",
+    }}
+    receipt = routes._receipt(event, HEADERS, b"test")
+    assert receipt["status"] == expected and len(receipt["recipient_hash"]) == 32
+    assert all(value not in repr(receipt) for value in ("private", "sensitive-content", "untrusted"))

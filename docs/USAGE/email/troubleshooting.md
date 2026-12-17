@@ -30,6 +30,7 @@ recovery procedures such as dead-letter redrive and secret rotation are in the
 | `400` "Email template is disabled" | Send-test refuses disabled codes | Re-enable with PUT or rollback, or use preview |
 | `400` "Email delivery is not ready (status: disabled)" | `EMAIL_DELIVERY_ENABLED=false` | Enable delivery |
 | `400` "Email delivery is not ready (status: not_ready)" | A required setting is missing or invalid | Fix the keys listed as `missing[]` in the `email_provider` health component |
+| `503` for a test email | Capture transport or the final recipient check is unavailable | Use Mailpit in development and restore database access |
 | `400` `INT_7005` "Too many test emails ..." | The `email_template_test` buckets are full, or Redis is down (the limiter fails closed) | Wait for the window, or restore Redis |
 | `400` "Test email could not be sent by the provider" | The provider rejected the send | Check provider credentials and connectivity in the application log |
 
@@ -50,12 +51,11 @@ recovery procedures such as dead-letter redrive and secret rotation are in the
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `400` "Invalid webhook signature" | A Svix header is missing, the secret is wrong or unset, the body was re-serialized, or the timestamp is more than 5 minutes off | Forward headers and raw body unchanged, set `RESEND_WEBHOOK_SECRET`, sync the server clock. `RESEND_WEBHOOK_TOLERANCE_SECONDS` has no effect. |
-| `204` but nothing changed | Unsupported event type, a duplicate event ID, or no local message matched the event | Expected for the first two. For the third, the provider message ID must match a message this service sent. |
-| A message never reaches `delivered` | Webhooks are not configured, or the provider does not send delivery events | Subscribe the endpoint to delivered, bounced and complained events |
-| `500` to webhook deliveries | The delivery-state update failed (database trouble) | Fix the database; the dedupe marker is released on failure, so the provider's next retry is applied |
-| A bounced address still receives mail | The bounce event did not match a message, so no suppression was written | Check that the event carries the provider message ID of a sent message |
-| A user can no longer sign in with their email address | A bounce or complaint marked their account email `suppressed` | They can sign in with their username and add a working address |
+| `400` invalid signature | Headers, bytes or timestamp changed | Preserve the raw body, check all Svix headers and synchronize clocks |
+| `200` with no immediate state change | Pending correlation, duplicate or ignored receipt | Inspect `email_provider_events` by signed ID and check worker health |
+| `503` on receipt | Verification secret or durable storage unavailable | Restore configuration or database access and let the provider retry |
+| `events_review` is positive | Conflicting signed content, mismatched identity or correlation timeout | Check the provider ID and receipt metadata before intervention |
+| Login by email fails after a complaint | The affected identity was suppressed | Sign in by username and add a working address |
 
 ## Worker
 
@@ -63,12 +63,13 @@ recovery procedures such as dead-letter redrive and secret rotation are in the
 | --- | --- | --- |
 | Rows stay `pending`; log says "Email delivery disabled; worker drain skipped" | `EMAIL_DELIVERY_ENABLED=false` | Enable delivery |
 | The worker exits at start with "Email delivery is not ready" | Delivery is enabled but readiness is `not_ready` | Fill the missing settings |
-| The worker exits at start with "real email sends are blocked in test runtime" | Test runtime with `resend` and an API key | Use `fake` or `mailpit`, set `APP_ENV=development` on a machine that should send, or set `EMAIL_ALLOW_REAL_SEND_IN_TESTS=true` for a smoke test |
+| The worker exits at start with "real email sends are blocked in test runtime" | Test runtime with `resend` and an API key | Use Mailpit for development and fake transport for unit tests |
+| `email_outbox` health is `unknown` and depths are null | MySQL did not supply reliable counters | Restore database access before interpreting the backlog |
 | `email_worker` health is `unknown` | No heartbeat in the last 120 seconds: the process is not running or is stuck | Start or restart the worker process |
 | Claims fail | MySQL older than 8.0 (no `SKIP LOCKED`) or the database is unreachable | Use MySQL 8.0 or later; check connectivity |
-| Messages end `dead` with `EMAIL_RENDER_FAILED` | The active template no longer renders with the stored variables | Fix or roll back the template, then redrive |
+| Messages end `dead` with `EMAIL_RENDER_FAILED` | The pinned version or stored variables failed validation | Fix the template and issue a fresh request |
 | Messages cycle through `retry` with `EMAIL_PROVIDER_FAILED` | Provider outage or bad credentials | Fix the provider; retries continue until `max_attempts` (8) |
-| Messages end `cancelled` with `EMAIL_TEMPLATE_DISABLED` | The code was disabled | Re-enable the template, then redrive if the mail is still needed |
+| Messages end `cancelled` with `EMAIL_TEMPLATE_DISABLED` | The code was disabled | Re-enable the template and issue a fresh request if needed |
 | Messages end `suppressed` | The recipient is on the suppression list after a bounce or complaint | Expected; the address must be fixed by the user |
 | Render payloads and addresses are never purged | The worker runs only with `--once`, or `EMAIL_RETENTION_PURGE_INTERVAL_SECONDS=0` | Run the long-lived worker, or schedule `CALL sp_email_retention_purge()` |
 | Changing `EMAIL_TERMINAL_RETENTION_DAYS` or `EMAIL_DELIVERY_ATTEMPT_RETENTION_DAYS` has no effect | The purge uses fixed 30- and 365-day windows | Expected; the first setting only affects `send-template` payloads |

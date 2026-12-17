@@ -312,6 +312,7 @@ def create_e2e_session(fake_redis, token: str, user_type="consumer",
     family_id = family_id or f"family-{token}"
     payload = {
         "session_id": 99999,
+        "auth_generation": 1,
         "access_jti": token,
         "jti": token,
         "family_id": family_id,
@@ -337,6 +338,8 @@ def create_e2e_session(fake_redis, token: str, user_type="consumer",
         f"refresh_family:{family_id}",
         json.dumps({
             "family_id": family_id,
+            "session_id": 99999,
+            "auth_generation": 1,
             "user_id": user_id,
             "user_hash": user_hash,
             "status": "active",

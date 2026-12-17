@@ -646,7 +646,7 @@ class OAuthPipeline:
         if issue is None:
             from src.Util.auth_lifecycle import issue_project_token_pair as issue
         token_pair = issue(
-            user=_user_dict(user),
+            user={**_user_dict(user), "auth_generation": field_of(user, "auth_generation")},
             project=_project_dict(target_project),
             permissions=[],
             groups=[name for name in (text_of(group, "group_name") for group in user_groups) if name],
@@ -768,6 +768,11 @@ class OAuthPipeline:
             from src.Util.password_security import hash_password
             from src.Util.uuid_generator import generate_user_group_member_id, generate_user_hash, generate_user_id
 
+            from src.Util.email.config import load_email_config
+            from src.Util.email.security import hash_email, normalize_email
+
+            address = normalize_email(key.email_normalized) if key.email_normalized else None
+            delivery_hash = hash_email(address, pepper=load_email_config().hash_pepper_bytes) if address else None
             seed = (key.email_normalized.split("@", 1)[0] if key.email_normalized else f"{key.provider_type}_user")[:40]
             created = db.create_consumer_user_from_external_account(
                 user_id=generate_user_id(),
@@ -782,7 +787,7 @@ class OAuthPipeline:
                 provider_email_masked=key.email_masked,
                 provider_email_verified_at_link=key.email_verified,
                 user_email_id=f"uem-{uuid4().hex}" if key.email_normalized else None,
-                email_normalized=key.email_normalized,
+                email_normalized=address, delivery_hash=delivery_hash,
                 group_member_id=generate_user_group_member_id(),
                 user_group_id=group_id,
                 # NULL: created_by/assigned_by are FKs to users(id); a self-service

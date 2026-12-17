@@ -2,7 +2,7 @@
 
 The service sends transactional account email only: activation links, password-reset links,
 security notices, delivery notices and a few integration messages. It is not a marketing or
-newsletter system. Request handlers never send mail directly; they write a row to a MySQL outbox
+newsletter system. Normal requests write a row to a MySQL outbox
 that a separate worker delivers. Root users manage the email templates, trusted companion
 services queue internal notices, and the provider reports delivery results through a signed
 webhook.
@@ -17,12 +17,13 @@ webhook.
 - **Provider**: `resend` for real mail, `mailpit` for local SMTP capture, or `fake` in tests,
   chosen by `EMAIL_PROVIDER`. Nothing is sent while `EMAIL_DELIVERY_ENABLED=false` (the default).
 - **Templates**: each code has a catalog row (purpose, allowed and required variables, enabled
-  flag, revision) and a history of stored versions. Built-in codes fall back to bodies in
-  `src/Util/email/templates.py` until a version is saved. Placeholders use `$name`.
+  flag, revision) and a history of stored versions. The accepted version is fixed at enqueue.
+  Only enabled controls can authorize delivery. Placeholders use `$name`.
 - **Suppression**: a bounce or complaint reported by the provider blocks later sends to that
   address and marks a matching account email `suppressed`.
 - **Privacy**: recipients are stored as a peppered hash plus a masked form (`a***e@example.com`);
-  render variables are encrypted until sent and then cleared.
+  the outbox also holds the delivery address until the retention purge. The encrypted variables
+  and envelope are cleared at terminal transitions.
 
 ### Built-in template codes
 
@@ -63,14 +64,14 @@ apply to this suite:
 - **JSON bodies.** A body that fails schema validation returns `400` `VAL_3001`
   ("Request validation failed").
 - **Only send-test bypasses the outbox.** `POST /admin/email-templates/{template_code}/send-test`
-  sends immediately to the caller's own activated address. Everything else is queued.
+  uses a capture transport and the caller's own active, unsuppressed mailbox.
 - **Disabling a built-in template stops that email.** Queued messages for a disabled code are
   cancelled when the worker claims them.
 - **Link origins.** Activation, password-reset and Patreon proof links use a valid
   `AUTH_EMAIL_PUBLIC_BASE_URL` pin (legacy aliases: `PUBLIC_AUTH_BASE_URL`, then `BASE_URL`),
   otherwise an exact-allowlisted `X-Public-Base-Url`, otherwise an exact-allowlisted request
-  origin. `*` never authorizes email links. HTTPS and an explicit trust configuration are
-  required outside explicit development/test environments. No trusted request origin returns
+  origin. Neither `*` nor the default CORS list authorizes email links. HTTPS is required
+  outside explicit development and test environments. An untrusted request origin returns
   `400` `VAL_3001`; missing/invalid trust configuration returns `503` `INT_7003`, before token
   issuance or enqueueing. There is no automatic localhost fallback. See the
   [client migration guide](../client-authentication-guide.md#email-link-origins-and-client-migration).

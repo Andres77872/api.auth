@@ -21,18 +21,16 @@ per-code allowlist before substitution.
 
 Template source
 ---------------
-``render_transactional_template`` resolves each ``template_code`` to its active
-DB-managed version when present. Built-in templates can fall back to the in-code
-:data:`TEMPLATES` defaults for editor/offline rendering, but worker delivery
-passes ``fail_closed_on_db_error=True`` so disabled or dynamic template state is
-never bypassed when mail is actually sent.
+The catalog authorizes each code. Sending requires an enabled control row
+and the exact body revision accepted when the message entered the outbox.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from string import Template
 from typing import Any, Mapping
@@ -98,7 +96,7 @@ ALLOWED_TEMPLATE_VARIABLES: dict[str, frozenset[str]] = {
         {"app_name", "recipient_masked", "expires_in", "support_email", "reset_link"}
     ),
     "admin_password_reset": frozenset(
-        {"app_name", "recipient_masked", "expires_in", "support_email", "reset_link"}
+        {"app_name", "recipient_masked", "expires_in", "support_email", "reset_link", "admin_notice"}
     ),
     "security_notification": frozenset(
         {"app_name", "support_email", "event_title", "message"}
@@ -487,15 +485,13 @@ TEMPLATES: dict[str, TransactionalEmailTemplate] = {
         code="admin_password_reset",
         purpose="admin_password_reset",
         subject_template="Reset your $app_name password",
-        required_variables=("reset_link",),
+        required_variables=("reset_link", "admin_notice"),
         html_template=_document(
             title="Reset your password",
             preheader="An administrator requested a password reset for your account.",
             content_html=(
                 _heading("Reset your password")
-                + _paragraph(
-                    "An authorized administrator requested a password reset for your $app_name account."
-                )
+                + _paragraph("$admin_notice")
                 + _button("$reset_link", "Reset password")
                 + _link_fallback("$reset_link")
                 + _paragraph(
@@ -508,7 +504,7 @@ TEMPLATES: dict[str, TransactionalEmailTemplate] = {
         text_template=(
             "Reset your $app_name password\n"
             "=============================\n\n"
-            "An authorized administrator requested a password reset for your $app_name account:\n\n"
+            "$admin_notice\n\n"
             "$reset_link\n\n"
             "This link expires in $expires_in. If this looks wrong, contact $support_email."
         ),
@@ -735,9 +731,12 @@ def _template_from_row(code: str, row: Mapping[str, Any]) -> TransactionalEmailT
         )
 
     if not (subject and html and text):
-        if code in TEMPLATES and not flags["is_dynamic"]:
+        if (version is None and not (subject or html or text)
+                and code in TEMPLATES and not flags["is_dynamic"] and flags["revision"] == 1
+                and not row.get("has_versions")
+                and row.get("builtin_digest") == template_digest(TEMPLATES[code])):
             return _code_template_from_catalog(code, row)
-        raise EmailTemplateError("dynamic DB template row is missing subject/html/text")
+        raise EmailTemplateError("Incomplete email template version")
 
     used = validate_template_identifiers(
         template_code=code,
@@ -770,79 +769,81 @@ def _template_from_row(code: str, row: Mapping[str, Any]) -> TransactionalEmailT
     )
 
 
-def resolve_template(
-    template_code: str,
-    *,
-    fail_closed_on_db_error: bool = False,
-    allow_disabled: bool = False,
-) -> TransactionalEmailTemplate:
-    """Resolve a template to its active DB version, falling back to in-code.
+def template_digest(template: TransactionalEmailTemplate) -> str:
+    """Content identity shared with the MySQL outbox trigger."""
+    parts = (template.subject_template, template.html_template, template.text_template)
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
-    Resilience contract: an empty ``email_templates`` table OR any database
-    error falls back to the in-code default so transient DB issues never break
-    delivery (a render failure would dead-letter the message).
-    """
 
-    code = str(template_code or "").strip().lower()
-    if not code:
-        raise EmailTemplateError("template is not allowed for transactional auth email")
+def _catalog_control(code):
+    from src.Util.db import db_email_templates
 
-    row: Mapping[str, Any] | None = None
     try:
-        from src.Util.db import db_email_templates  # local import avoids import cycle
-
         row = db_email_templates.get_active_template(code)
-    except Exception:  # pragma: no cover - defensive: DB unavailable
-        if fail_closed_on_db_error:
-            raise EmailTemplateLookupError("email template state could not be read") from None
-        logger.warning(
-            "email template DB lookup failed; using in-code fallback for %s",
-            sanitize_email_log_value(code),
-            exc_info=True,
-        )
-        row = None
-
-    if row:
-        try:
-            template = _template_from_row(code, row)
-            if not template.is_enabled and not allow_disabled:
-                raise EmailTemplateDisabled(f"email template is disabled: {sanitize_email_log_value(code)}")
-            return template
-        except EmailTemplateDisabled:
-            raise
-        except Exception:
-            if fail_closed_on_db_error:
-                raise
-            logger.warning(
-                "invalid DB email template row; using in-code fallback for %s",
-                sanitize_email_log_value(code),
-                exc_info=True,
-            )
-    if code not in TEMPLATES:
-        raise EmailTemplateError("template is not allowed for transactional auth email")
-    return TEMPLATES[code]
+    except Exception:
+        raise EmailTemplateLookupError("Email template state unavailable") from None
+    if not row:
+        raise EmailTemplateError("Missing email template control")
+    if (row.get("template_code") != code or row.get("is_enabled") not in (True, False, 0, 1)
+            or row.get("is_builtin") not in (True, False, 0, 1)
+            or bool(row["is_builtin"]) != (code in TEMPLATES)
+            or not row.get("purpose") or not _int_or_none(row.get("revision"))
+            or not isinstance(row.get("allowed_variables"), (tuple, list))
+            or not isinstance(row.get("required_variables"), (tuple, list))):
+        raise EmailTemplateError("Inconsistent email template control")
+    return row
 
 
-def get_transactional_template(
-    template_code: str,
-    *,
-    fail_closed_on_db_error: bool = False,
-    allow_disabled: bool = False,
-) -> TransactionalEmailTemplate:
-    """Return a template only if it belongs to the auth transactional scope."""
+def resolve_template(template_code: str, *, allow_disabled: bool = False) -> TransactionalEmailTemplate:
+    from src.Util.email.action_contract import validate_layout
 
     code = str(template_code or "").strip().lower()
-    if code in TRANSACTIONAL_TEMPLATE_CODES or code in TEMPLATES:
-        return resolve_template(
-            code,
-            fail_closed_on_db_error=fail_closed_on_db_error,
-            allow_disabled=allow_disabled,
-        )
-    return resolve_template(
-        code,
-        fail_closed_on_db_error=fail_closed_on_db_error,
-        allow_disabled=allow_disabled,
-    )
+    row = _catalog_control(code)
+    if not row["is_enabled"] and not allow_disabled:
+        raise EmailTemplateDisabled("Email template disabled")
+    template = _template_from_row(code, row)
+    if template.is_enabled:
+        validate_layout(template)
+    return template
+
+
+def pinned_template(message: Mapping[str, Any]) -> TransactionalEmailTemplate:
+    """An edit affects future queue entries. An emergency disable affects all of them."""
+    from src.Util.db import db_email_templates
+
+    code = str(message.get("template_code") or "")
+    control = _catalog_control(code)
+    if not control["is_enabled"]:
+        raise EmailTemplateDisabled("Email template disabled")
+    version = _int_or_none(message.get("template_version"))
+    revision = _int_or_none(message.get("template_revision"))
+    if not revision or version is None or version < 0 or control["purpose"] != message.get("purpose"):
+        raise EmailTemplateError("Missing or invalid email version binding")
+    if version == 0:
+        if code not in TEMPLATES:
+            raise EmailTemplateError("No built-in email template")
+        template = _code_template_from_catalog(code, control)
+    else:
+        if control.get("version") == version:
+            row = control
+        else:
+            try:
+                row = db_email_templates.get_template_version(code, version)
+            except Exception:
+                raise EmailTemplateLookupError("Email template version unavailable") from None
+        if not row or row.get("version") != version or row.get("template_code") != code:
+            raise EmailTemplateError("Pinned email version missing")
+        template = _template_from_row(code, {**control, **row})
+    if template_digest(template) != message.get("template_digest"):
+        raise EmailTemplateError("Pinned email content changed")
+    return replace(template, revision=revision)
+
+
+def get_transactional_template(template_code: str, *, allow_disabled: bool = False) -> TransactionalEmailTemplate:
+    return resolve_template(template_code, allow_disabled=allow_disabled)
+
+
+_ADMIN_NOTICE = "An authorized administrator requested a password reset for your account."
 
 
 def render_template_parts(
@@ -850,6 +851,7 @@ def render_template_parts(
     variables: Mapping[str, Any] | None = None,
     *,
     message_id: str | None = None,
+    delivery: bool = False,
 ) -> RenderedEmailTemplate:
     """Render an explicit template object — the single render funnel.
 
@@ -877,8 +879,18 @@ def render_template_parts(
     if not template.is_enabled:
         raise EmailTemplateDisabled(f"email template is disabled: {sanitize_email_log_value(template.code)}")
 
-    values = _base_variables(variables)
-    missing = [name for name in template.required_variables if not values.get(name)]
+    from src.Util.email.action_contract import validate_layout, validate_rendered
+
+    validate_layout(template)
+    raw = variables or {}
+    if template.code == "admin_password_reset":
+        # A caller or an editor cannot erase the reason this email was issued.
+        raw = {**raw, "admin_notice": _ADMIN_NOTICE}
+    for key in template_identifiers(template.subject_template) | SENSITIVE_TEMPLATE_VARIABLES:
+        if any(c in str(raw.get(key, "")) for c in ("\r", "\n", "\x00")):
+            raise EmailTemplateError("Control characters in subject or action")
+    values = _base_variables(raw)
+    missing = [name for name in template.required_variables if not _clean_text(raw.get(name))]
     if missing:
         raise EmailTemplateError(f"missing required template variables: {', '.join(missing)}")
 
@@ -886,6 +898,7 @@ def render_template_parts(
     subject = _substitute(template.subject_template, values)
     html = _substitute(template.html_template, html_values)
     text = _substitute(template.text_template, values)
+    validate_rendered(template, values, subject, html, text, delivery=delivery)
 
     headers = {
         "X-Transactional-Scope": AUTH_TRANSACTIONAL_SCOPE,
@@ -923,11 +936,10 @@ def render_transactional_template(
     variables: Mapping[str, Any] | None = None,
     *,
     message_id: str | None = None,
-    fail_closed_on_db_error: bool = False,
 ) -> RenderedEmailTemplate:
     """Resolve a template (DB active version → in-code fallback) and render it."""
 
-    template = get_transactional_template(template_code, fail_closed_on_db_error=fail_closed_on_db_error)
+    template = get_transactional_template(template_code)
     return render_template_parts(template, variables, message_id=message_id)
 
 
@@ -978,7 +990,9 @@ def sample_variables(
     }
     if code == "email_activation":
         return {**common, "activation_link": _SAMPLE_LINK}
-    if code in ("password_reset", "admin_password_reset"):
+    if code == "admin_password_reset":
+        return {**common, "reset_link": _SAMPLE_RESET_LINK, "admin_notice": _ADMIN_NOTICE}
+    if code == "password_reset":
         return {**common, "reset_link": _SAMPLE_RESET_LINK}
     if code == "security_notification":
         return {

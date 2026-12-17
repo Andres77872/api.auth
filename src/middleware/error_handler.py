@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.Util.audit_session_id import audit_session_id
+from src.middleware.log_privacy import route_label
 from src.Util.error_handler import (
     AppException,
     build_error_response,
@@ -159,10 +160,10 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
     """
     # Build request context for logging and error details
     request_context = {
-        "path": request.url.path,
+        "path": route_label(request),
         "method": request.method,
         "client": request.client.host if request.client else "unknown",
-        "query_params": dict(request.query_params) if request.query_params else {},
+        "query_params": {},
         "user_agent": request.headers.get("user-agent")
     }
     
@@ -202,7 +203,7 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
             response_data["error"]["details"]["api_error"] = {}
         
         response_data["error"]["details"]["api_error"].update({
-            "endpoint": request.url.path,
+            "endpoint": route_label(request),
             "method": request.method,
             "query_params": request_context["query_params"],
             "client_host": request_context["client"]
@@ -280,9 +281,9 @@ async def http_exception_handler(request: Request, exc: Union[HTTPException, Sta
             "error_type": type(exc).__name__,
             "error_message": sanitized_detail,
             "api_error": {
-                "endpoint": request.url.path,
+                "endpoint": route_label(request),
                 "method": request.method,
-                "query_params": dict(request.query_params) if request.query_params else {},
+                "query_params": {},
                 "client_host": request.client.host if request.client else "unknown"
             }
         }
@@ -290,14 +291,14 @@ async def http_exception_handler(request: Request, exc: Union[HTTPException, Sta
         # Include trace
         exc_info = sys.exc_info()
         if exc_info[0] is not None:
-            response["error"]["trace"] = ''.join(traceback.format_exception(*exc_info))
+            response["error"]["trace"] = ''.join(traceback.format_tb(exc_info[2]))
         else:
             response["error"]["trace"] = ''.join(traceback.format_stack())
     
     logger.warning(
         f"HTTP {status_code} - {sanitized_detail}",
         extra={
-            "path": request.url.path,
+            "path": route_label(request),
             "method": request.method,
             "status_code": status_code
         }
@@ -305,10 +306,10 @@ async def http_exception_handler(request: Request, exc: Union[HTTPException, Sta
     
     # Log to database
     request_context = {
-        "path": request.url.path,
+        "path": route_label(request),
         "method": request.method,
         "client": request.client.host if request.client else "unknown",
-        "query_params": dict(request.query_params) if request.query_params else {},
+        "query_params": {},
         "user_agent": request.headers.get("user-agent")
     }
     user_context = extract_user_context_from_request(request)
@@ -371,16 +372,16 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     
     if DEBUG_MODE:
         error_dict["details"]["api_error"] = {
-            "endpoint": request.url.path,
+            "endpoint": route_label(request),
             "method": request.method,
-            "query_params": dict(request.query_params) if request.query_params else {},
+            "query_params": {},
             "client_host": request.client.host if request.client else "unknown"
         }
         
         # Include trace
         exc_info = sys.exc_info()
         if exc_info[0] is not None:
-            error_dict["trace"] = ''.join(traceback.format_exception(*exc_info))
+            error_dict["trace"] = ''.join(traceback.format_tb(exc_info[2]))
         else:
             error_dict["trace"] = ''.join(traceback.format_stack())
     
@@ -390,9 +391,9 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     }
     
     logger.warning(
-        f"Validation error on {request.url.path}",
+        f"Validation error on {route_label(request)}",
         extra={
-            "path": request.url.path,
+            "path": route_label(request),
             "method": request.method,
             "errors": validation_errors
         }
@@ -400,10 +401,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     
     # Log to database
     request_context = {
-        "path": request.url.path,
+        "path": route_label(request),
         "method": request.method,
         "client": request.client.host if request.client else "unknown",
-        "query_params": dict(request.query_params) if request.query_params else {},
+        "query_params": {},
         "user_agent": request.headers.get("user-agent")
     }
     user_context = extract_user_context_from_request(request)
@@ -434,16 +435,16 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
     """
     # Build request context
     request_context = {
-        "path": request.url.path,
+        "path": route_label(request),
         "method": request.method,
         "client": request.client.host if request.client else "unknown",
-        "query_params": dict(request.query_params) if request.query_params else {},
+        "query_params": {},
         "user_agent": request.headers.get("user-agent")
     }
     
     # Log the full error with traceback
     logger.error(
-        f"Unhandled exception on {request.url.path}: {str(exc)}",
+        f"Unhandled exception on {route_label(request)}: {str(exc)}",
         exc_info=True,
         extra=request_context
     )
@@ -471,9 +472,9 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
             response["error"]["details"]["api_error"] = {}
         
         response["error"]["details"]["api_error"].update({
-            "endpoint": request.url.path,
+            "endpoint": route_label(request),
             "method": request.method,
-            "query_params": dict(request.query_params) if request.query_params else {},
+            "query_params": {},
             "client_host": request.client.host if request.client else "unknown"
         })
     

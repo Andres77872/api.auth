@@ -61,6 +61,7 @@ REQUIRED_PROCEDURES = (
     "sp_billing_customer_upsert",
     "sp_billing_get_customer_operational_ref",
     "sp_billing_webhook_delivery_record",
+    "sp_billing_webhook_delivery_mark",
     "sp_billing_subscription_observe",
     "sp_billing_purchase_event_record",
     "sp_billing_resolve_event_scope",

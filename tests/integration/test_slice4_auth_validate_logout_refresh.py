@@ -27,6 +27,7 @@ def _make_user(user_type="consumer", user_id="1", user_hash="usr-test-001",
     u.username = username
     u.email = email
     u.user_type = user_type
+    u.auth_generation = 1
     u.is_active = True
     return u
 
@@ -67,6 +68,7 @@ def _issue_project_access_token(user=None, project=None, permissions=None, group
     project = project or _make_project()
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": user.id,
             "user_hash": user.user_hash,
             "username": user.username,
@@ -89,6 +91,7 @@ def _issue_platform_access_token(user=None, permissions=None, groups=None):
     user = user or _make_user(user_type="admin", user_id="2", user_hash="usr-admin-001")
     pair = lifecycle.issue_platform_token_pair(
         user={
+            "auth_generation": 1,
             "id": user.id,
             "user_hash": user.user_hash,
             "username": user.username,
@@ -121,7 +124,8 @@ def _write_refresh_anchor_from_existing_state(fake_redis, pair):
     assert family is not None
 
     anchor = {
-        "anchor_version": 1,
+        "anchor_version": 2,
+        "auth_generation": family["auth_generation"],
         "family_id": family_id,
         "session_id": session["session_id"],
         "status": "active",
@@ -419,7 +423,7 @@ async def test_refresh_response_rotates_refresh_token_and_old_access_session(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
             groups=[group.group_name],
             permissions=[],
@@ -459,22 +463,24 @@ async def test_refresh_when_mysql_recycle_fails_after_request_audit(
     original = fake_redis.get(token_key)
     cursor = make_db_cursor_mock(fetchone=(
         user.id, user.user_hash, user.username, user.email, "hash", user.user_type,
-        None, datetime.now(timezone.utc), None, None, 1,
+        None, datetime.now(timezone.utc), None, None, 1, 1, None,
     ))
     session = make_db_connection_mock(cursor)
     session.ping.side_effect = [None, None if live else pymysql.OperationalError(2006, "gone")]
     failure = pymysql.OperationalError(1040, "private connection details")
-    recovered = make_db_connection_mock()
+    recovered = make_db_connection_mock(make_db_cursor_mock(fetchone=cursor.fetchone.return_value))
+    # Rotation rechecks the generation after publishing to Redis.
+    audited = make_db_connection_mock() if live else recovered
     monkeypatch.setattr(db_config, "_pool", None)
     monkeypatch.setattr(db_config, "DB_POOL_MAXUSAGE", 1)
     monkeypatch.setattr(db_config, "DB_POOL_PING", 1)
-    with patch.object(pymysql, "connect", side_effect=[session, failure, recovered]):
+    with patch.object(pymysql, "connect", side_effect=[session, failure, recovered, audited]):
         response = await client.post(
             "/auth/refresh", data={"refresh_token": pair.refresh_token}, headers={"User-Agent": "test"},
         )
 
     assert cursor.callproc.call_args_list[0].args[0] == "sp_log_api_request"
-    assert recovered.cursor.return_value.callproc.call_args.args[0] == "sp_update_api_response"
+    assert audited.cursor.return_value.callproc.call_args.args[0] == "sp_update_api_response"
     assert "1040" in caplog.text
     assert "private connection details" not in response.text + caplog.text
     if live:
@@ -504,7 +510,7 @@ async def test_refresh_succeeds_after_old_access_session_eviction(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
             groups=[group.group_name],
             permissions=["read"],
@@ -603,7 +609,7 @@ async def test_refresh_missing_family_uses_refresh_invalid_classification(
     project = _make_project()
     group = _make_group()
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],
@@ -640,7 +646,7 @@ async def test_refresh_reuse_uses_refresh_reused_classification(
     project = _make_project()
     group = _make_group()
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],
@@ -690,7 +696,7 @@ async def test_refresh_reuse_outside_grace_window_revokes_family(
     project = _make_project()
     group = _make_group()
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],
@@ -752,7 +758,7 @@ async def test_refresh_revoked_family_uses_family_revoked_classification(
     project = _make_project()
     group = _make_group()
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],
@@ -790,7 +796,7 @@ async def test_refresh_hash_mismatch_uses_refresh_invalid_classification(
     project = _make_project()
     group = _make_group()
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],
@@ -897,7 +903,7 @@ async def test_refresh_response_carries_real_group_hashes_and_plan(
     project = _make_project()
     group = _make_group(group_hash="grp-real-hash-001", group_name="Test Group")
     pair = issue_project_token_pair(
-        user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+        user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
         project={"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name},
         groups=[group.group_name],
         permissions=["read"],

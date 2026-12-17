@@ -66,7 +66,24 @@ def test_route_pattern_is_the_matched_template():
         _client().get("/widgets/abc-123")
 
     assert log_request.call_args.kwargs["route_pattern"] == "/widgets/{widget_id}"
-    assert log_request.call_args.kwargs["endpoint_path"] == "/widgets/abc-123"
+    assert log_request.call_args.kwargs["endpoint_path"] == "/widgets/{widget_id}"
+
+
+def test_exact_path_lookup_ignores_queries_and_never_indexes_unmatched_paths():
+    from src.Util.audit_paths import audit_path_digest
+
+    request_patch, response_patch = _capture()
+    with request_patch as log_request, response_patch:
+        client = _client()
+        client.get("/widgets/one", params={"token": "private-sentinel"})
+        client.get("/widgets/two")
+        client.get("/unmatched/private-sentinel")
+    first, second, unknown = [c.kwargs for c in log_request.call_args_list]
+    assert first["endpoint_digest"] == audit_path_digest("/widgets/one")
+    assert len(first["endpoint_digest"]) == 32
+    assert second["endpoint_digest"] != first["endpoint_digest"]
+    assert unknown["endpoint_digest"] is None
+    assert "private-sentinel" not in repr(log_request.call_args_list)
 
 
 def test_method_mismatch_still_names_the_template_and_unknown_paths_stay_null():

@@ -31,7 +31,7 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon member hash must be 32 bytes';
     END IF;
 
-    IF NEW.expires_at <= NOW() THEN
+    IF NEW.expires_at <= UTC_TIMESTAMP() THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof expiry must be in the future';
     END IF;
 
@@ -68,6 +68,16 @@ BEGIN
 
     IF NEW.purge_after_at > DATE_ADD(NEW.expires_at, INTERVAL 24 HOUR) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof retention cannot exceed expiry plus 24 hours';
+    END IF;
+END//
+
+DROP TRIGGER IF EXISTS trg_patreon_email_proof_terminal//
+CREATE TRIGGER trg_patreon_email_proof_terminal AFTER UPDATE ON patreon_link_proofs FOR EACH ROW
+BEGIN
+    IF OLD.status='pending' AND NEW.status <> 'pending' THEN
+        UPDATE email_messages SET status='cancelled', last_error_code='EMAIL_PROOF_CLOSED',
+            terminal_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()
+        WHERE id=NEW.email_message_id AND status IN ('pending','retry','processing');
     END IF;
 END//
 

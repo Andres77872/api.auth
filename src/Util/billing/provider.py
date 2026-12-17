@@ -97,6 +97,9 @@ class BillingClassificationResult:
     resync_required: bool = False
     reason: str | None = None
     safe_metadata: Mapping[str, Any] = field(default_factory=dict)
+    # The event says a subscription changed but carries no status to store: providers do
+    # not deliver events in order, so the caller reads the subscription's current state.
+    subscription_changed: bool = False
 
     @property
     def status(self) -> str | None:
@@ -113,6 +116,7 @@ class BillingClassificationResult:
             "resync_required": self.resync_required,
             "reason": self.reason,
             "safe_metadata": dict(self.safe_metadata),
+            "subscription_changed": self.subscription_changed,
         }
 
 

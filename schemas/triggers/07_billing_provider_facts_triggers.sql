@@ -170,11 +170,17 @@ END//
 DROP TRIGGER IF EXISTS trg_billing_customers_before_insert//
 CREATE TRIGGER trg_billing_customers_before_insert BEFORE INSERT ON billing_customers FOR EACH ROW
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM v_user_billing_group_access
-        WHERE user_id = NEW.user_id AND billing_group_id = NEW.billing_group_id
-          AND billing_group_provider = NEW.provider
-    ) AND NOT EXISTS (
+    -- The access view is read with SELECT ... INTO and filtered by local variables, never
+    -- by NEW.column and never inside IF EXISTS: only this form reaches the user's rows by
+    -- index and takes no row locks (see schemas/stored_procedures/17_billing_provider_facts.sql).
+    DECLARE v_user_id VARCHAR(64) DEFAULT NEW.user_id;
+    DECLARE v_group_id VARCHAR(64) DEFAULT NEW.billing_group_id;
+    DECLARE v_provider VARCHAR(32) DEFAULT NEW.provider;
+    DECLARE v_group_access INT DEFAULT 0;
+    SELECT COUNT(*) INTO v_group_access FROM v_user_billing_group_access
+    WHERE user_id = v_user_id AND billing_group_id = v_group_id
+      AND billing_group_provider = v_provider;
+    IF v_group_access = 0 AND NOT EXISTS (
         SELECT 1 FROM billing_checkout_intents
         WHERE user_id = NEW.user_id AND billing_group_id = NEW.billing_group_id AND provider = NEW.provider
     ) AND NOT EXISTS (
@@ -233,6 +239,12 @@ END//
 DROP TRIGGER IF EXISTS trg_billing_checkout_intents_before_insert//
 CREATE TRIGGER trg_billing_checkout_intents_before_insert BEFORE INSERT ON billing_checkout_intents FOR EACH ROW
 BEGIN
+    -- Local copies for the access view read below; see trg_billing_customers_before_insert.
+    DECLARE v_user_id VARCHAR(64) DEFAULT NEW.user_id;
+    DECLARE v_project_id VARCHAR(64) DEFAULT NEW.project_id;
+    DECLARE v_group_id VARCHAR(64) DEFAULT NEW.billing_group_id;
+    DECLARE v_provider VARCHAR(32) DEFAULT NEW.provider;
+    DECLARE v_group_access INT DEFAULT 0;
     CALL sp_billing_assert_customer_owner(NEW.user_id, NEW.billing_group_id, NEW.provider, NEW.customer_id);
     IF EXISTS (
         SELECT 1 FROM billing_purchase_events WHERE purchase_ref = NEW.purchase_ref
@@ -245,11 +257,10 @@ BEGIN
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing checkout reference ownership conflict';
     END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM v_user_billing_group_access
-        WHERE user_id = NEW.user_id AND project_id = NEW.project_id
-          AND billing_group_id = NEW.billing_group_id AND billing_group_provider = NEW.provider
-    ) THEN
+    SELECT COUNT(*) INTO v_group_access FROM v_user_billing_group_access
+    WHERE user_id = v_user_id AND project_id = v_project_id
+      AND billing_group_id = v_group_id AND billing_group_provider = v_provider;
+    IF v_group_access = 0 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Billing checkout project ownership conflict';
     END IF;
     IF NEW.provider_price_ref_hmac IS NULL OR OCTET_LENGTH(NEW.provider_price_ref_hmac) <> 32 THEN

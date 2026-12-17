@@ -29,6 +29,7 @@ def _make_platform_user(user_id="2", user_hash="usr-admin-001", user_type="admin
     user.username = "adminuser"
     user.email = "admin@example.com"
     user.user_type = user_type
+    user.auth_generation = 1
     user.is_active = True
     return user
 
@@ -109,7 +110,7 @@ async def test_platform_refresh_preserves_platform_scope_and_permissions(
     user = _make_platform_user()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_platform_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             permissions=["admin", "manage_users", "manage_roles"],
             groups=["platform_admins"],
             remember_me=True,

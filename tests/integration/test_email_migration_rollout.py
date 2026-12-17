@@ -86,7 +86,9 @@ def test_email_template_stored_procedures_are_catalog_aware():
     assert "is_enabled = FALSE" in sql
     assert "revision = revision + 1" in sql
     assert "p_purpose NOT IN ('delivery_operation','security_notification')" in sql
-    assert "WHEN p_status IN ('sent','retry','dead','suppressed','cancelled')" in sql
+    close = _procedure_body(sql, "sp_finalize_email_message")
+    assert "('sent','suppressed','cancelled','retry','dead','uncertain')" in close
+    assert "attempt_count=v_no" in close and "claim_id=BINARY p_claim" in close
 
 
 def test_schema_sync_catches_existing_env_latest_template_delivery_rollout():
@@ -117,7 +119,7 @@ def test_disabled_delivery_rollout_env_is_documented_without_dropping_tables():
     compose_test = (ROOT / "docker-compose.test.yml").read_text()
 
     assert "EMAIL_DELIVERY_ENABLED=false" in env_example
-    assert "EMAIL_PROVIDER=fake" in env_example
+    assert "\nEMAIL_PROVIDER=mailpit\n" in env_example
     assert "mailpit" in compose_test.lower()
     assert "axllent/mailpit" in compose_test.lower()
 
@@ -155,7 +157,8 @@ def test_docker_email_worker_deployment_uses_runtime_env_contract():
 
 def _email_template_seed_statements() -> list[str]:
     sql = (ROOT / "schemas/tables/09_email_activation_tables.sql").read_text()
-    statements = [chunk for chunk in sql.split(";") if "INSERT INTO email_templates" in chunk]
+    from scripts.schema_sync import _split_sql_statements
+    statements = [chunk for chunk in _split_sql_statements(sql) if "INSERT INTO email_templates" in chunk]
     assert len(statements) == 2, "expected the patreon_link_proof and email_credit_grant_notification seeds"
     return statements
 
@@ -257,3 +260,21 @@ def test_schema_sync_deactivates_the_stale_template_and_never_deletes_template_h
 
     source = (ROOT / "scripts/schema_sync.py").read_text()
     assert "DELETE FROM email_templates" not in source
+
+
+def test_incompatible_outbox_stops_before_schema_changes(monkeypatch):
+    from unittest.mock import MagicMock
+
+    schema = _load_schema_sync()
+    conn = MagicMock()
+    monkeypatch.setattr(schema, "_connect", lambda: conn)
+    monkeypatch.setattr(schema, "_target_label", lambda: "test")
+    monkeypatch.setattr(schema, "_table_exists", lambda cursor, table: True)
+    monkeypatch.setattr(schema, "_column_type", lambda cursor, table, col: None)
+    patches = MagicMock()
+    monkeypatch.setattr(schema, "_apply_enum_patches", patches)
+    assert schema.run(dry_run=False, apply=True, verify=True) == 1
+    conn.cursor.return_value.__enter__.return_value.execute.assert_not_called()
+    patches.assert_not_called()
+    conn.commit.assert_not_called()
+    conn.close.assert_called_once()

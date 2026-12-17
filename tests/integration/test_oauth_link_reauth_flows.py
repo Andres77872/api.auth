@@ -31,7 +31,7 @@ def _enabled(monkeypatch, oauth_google_source):
 def _session_and_seams(fake_google_token_exchange, fake_google_verifier, *, recent_reauth=True):
     from src.Util import auth_lifecycle, db
 
-    user = SimpleNamespace(id=SESSION.user_id, user_hash=SESSION.user_hash, username="link-user", user_type="consumer", is_active=True)
+    user = SimpleNamespace(id=SESSION.user_id, user_hash=SESSION.user_hash, username="link-user", auth_generation=1, user_type="consumer", is_active=True)
     project = SimpleNamespace(id="prj-test-google", project_hash=SESSION.project_hash, project_name="OAuth test", is_active=True, archived=False)
     group = SimpleNamespace(id="grp-test-google", group_name="Consumers")
     db.get_user_by_hash.return_value = user

@@ -36,7 +36,7 @@ PROJECTS_BY_ID = {project.id: project for project in (PROJECT_A, PROJECT_B)}
 def _user(user_id: str, user_type: str) -> SimpleNamespace:
     return SimpleNamespace(
         id=user_id, user_hash=f"uh-{user_id}", username=user_id, email=f"{user_id}@example.com",
-        user_type=user_type, is_active=True, created_at=None,
+        user_type=user_type, auth_generation=1, is_active=True, created_at=None,
         last_login=None, updated_at=None, password_hash="$argon2id$fake",
     )
 

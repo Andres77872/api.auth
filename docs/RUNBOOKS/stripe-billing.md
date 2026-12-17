@@ -30,6 +30,9 @@ Stripe provider switches:
 - `STRIPE_CHECKOUT_ENABLED=false`
 - `STRIPE_PORTAL_ENABLED=false`
 - `STRIPE_SYNC_ENABLED=false`
+- `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false` stops the webhook from calling the Stripe
+  API. Subscription events are handed to sync jobs instead
+  ([webhooks read subscriptions from Stripe](#webhooks-read-subscriptions-from-stripe)).
 
 `BILLING_ENABLED` and `STRIPE_BILLING_ENABLED` are both global gates. The
 Checkout and Portal S2S routes return `503` while either one is false, even with
@@ -42,7 +45,7 @@ status — to confirm a kill took effect.
 Operational isolation controls:
 
 - Block `/webhooks/stripe/*` at ingress during active webhook incidents.
-- Stop `src/workers/billing_sync_worker.py` to pause source-of-truth repair and retention cadence. The Docker entrypoint starts it in every API container: turn off `BILLING_SYNC_ENABLED` and `STRIPE_SYNC_ENABLED` (the worker then only writes heartbeats), or redeploy with `BILLING_SYNC_WORKER_ENABLED=0`.
+- Stop `src/workers/billing_sync_worker.py` to pause source-of-truth repair and retention cadence. The Docker entrypoint starts it in every API container: turn off `BILLING_SYNC_ENABLED` and `STRIPE_SYNC_ENABLED` (the worker then only writes heartbeats), or redeploy with `BILLING_SYNC_WORKER_ENABLED=0`. While both sync flags are off, a subscription event that cannot be read from Stripe or written is answered `500` instead of being handed to a job, and Stripe retries it.
 - Disable consumer S2S pulls in the companion service if `api.auth` billing needs isolation.
 
 Do not use destructive schema rollback after live or test billing evidence exists.
@@ -117,6 +120,15 @@ STRIPE_PORTAL_ENABLED=false
 STRIPE_SYNC_ENABLED=false
 ```
 
+One more flag changes an answer of the Checkout route and is not a kill switch:
+
+```text
+BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION=false
+```
+
+Turn it on after every consumer handles `409` with `error_code` `EXT_8216`
+([one subscription per user](#one-subscription-per-user-and-billing-group)).
+
 Server-only credential/config key names:
 
 ```text
@@ -174,6 +186,7 @@ BILLING_WEBHOOK_DELIVERY_RETENTION_DAYS=90
 BILLING_RAW_PAYLOAD_RETENTION_DAYS=30
 STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS=300
 STRIPE_ALLOWED_WEBHOOK_EVENTS=<the 9 handled types, or a subset to pause some>
+STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=true
 ```
 
 Return-origin allow-list values (`BILLING_RETURN_URL_ALLOWLIST`) are not secrets, but keep them environment-specific and exact. Do not use wildcard production origins. The allow-list fails closed: while it is empty, every Checkout and Portal request is refused with `503`.
@@ -257,7 +270,7 @@ Inspect only non-secret billing components:
 
 - `billing` — generic enablement, S2S, Checkout, Portal, sync readiness.
 - `billing_provider_stripe` — provider status, SDK/API version labels, missing key names, mismatch labels.
-- `billing_webhooks` — signature failure rate, delivery lag, duplicate delivery count.
+- `billing_webhooks` — signature failure rate; and, for deliveries of the last 24 hours, the longest delivery lag, deliveries waiting for a retry (`retrying_deliveries`), failed deliveries (`failed_deliveries_24h`), deliveries abandoned past their 10-minute lease (`abandoned_deliveries_24h`), and duplicates of processed events (`duplicate_events_24h`).
 - `billing_sync` — pending/running/retry/failed jobs, oldest pending age, worker heartbeat, decrypt failures, retention health.
 
 Disabled billing should not degrade unrelated local authentication health. Enabled but not-ready billing should be visible as a separate component.
@@ -366,11 +379,13 @@ Monitor these safe signals:
 | Billing readiness status | Confirms default-off/not-ready/ready posture. |
 | Stripe SDK/API mismatch labels | Prevents version drift provider mutation. |
 | Webhook signature failures | Detects bad secret, proxy mutation, or hostile traffic. |
-| Webhook lag | Detects receiver/DB/provider retry issues. |
+| Webhook lag | Detects receiver/DB/provider retry issues. Measured from first receipt to the recorded outcome, retries included. |
+| Failed webhook deliveries | Events that were not applied. Some are expected (events of other products on the same Stripe account); a rise means writes are failing or being refused. Read the outcomes in [troubleshooting](../USAGE/stripe-billing/troubleshooting.md#webhooks-return-200-but-facts-do-not-change). |
+| Abandoned webhook deliveries | A process died, or could not record the outcome, after recording the delivery. The next retry or resend processes the event. |
 | Duplicate deliveries | Expected with retries, but spikes may indicate instability. |
 | Idempotency conflicts | Consumer retry or idempotency-key misuse. |
 | Stale snapshot count | Provider/source-of-truth freshness risk. |
-| Sync pending/running/retry/failed jobs | Worker and provider repair health. |
+| Sync pending/running/retry/failed jobs | Worker and provider repair health. A rise in pending jobs together with `resync_required` deliveries whose outcome is `subscription_read_failed` means the webhook cannot read from Stripe. |
 | Decrypt failures | Key rotation/config incident. |
 | Retention purge counts | Confirms bounded evidence cleanup. |
 
@@ -412,6 +427,9 @@ Metrics must not contain raw provider refs, secrets, signatures, idempotency key
 
 1. Check worker heartbeat and queue counts.
 2. Confirm provider readiness and rate limits.
+   While Stripe's API is unreachable, each subscription event waits up to 4 seconds and then
+   queues a sync job. For a long outage set `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false`
+   so events are handed to the worker without the wait; set it back when Stripe recovers.
 3. Restart worker only after config is safe.
 4. Preserve stale/unknown facts until source-of-truth confirmation succeeds.
 5. Do not downgrade product membership in `api.auth`; consumer policy decides local behavior.
@@ -542,10 +560,378 @@ Builds before the webhook fixes wrote almost no facts after Checkout: the Checko
 1. **Re-apply the billing procedures.** Apply `schemas/stored_procedures/17_billing_provider_facts.sql` (it replaces procedure definitions only; no table or row changes). It adds `sp_billing_resolve_event_scope` and `sp_billing_get_sync_context` and updates `sp_billing_subscription_observe`. Without them webhook events resolve from metadata only and resync jobs fail with `missing_local_customer`. Confirm with `scripts/migrations/billing_provider_bootstrap.py --dry-run --check-db`.
 2. **Configure the return-URL allow-list** before re-enabling Checkout or Portal; an empty list now refuses them with `503`.
 3. **Repair subscriptions.** Existing Stripe subscriptions still carry no metadata, but their events now resolve through the user's stored Stripe customer, so the next renewal fixes them. To fix them now, with `BILLING_SYNC_ENABLED` and the worker running, queue a resync per affected user: `POST /internal/users/{user_hash}/billing/resync` with the project hash. The worker writes each user's current Stripe subscription.
-4. **Repair credit purchases.** A purchase whose `checkout.session.completed` was never recorded has no row, so its refunds and disputes cannot be attributed and the purchase read answers `404`. Resend those `checkout.session.completed` events from the group's Stripe account (Dashboard event page, or the Stripe CLI); they now resolve through their Checkout ref even with the masked project hash. Then resend the purchase's `charge.refunded` or `charge.dispute.*` events, if any.
+4. **Repair credit purchases.** A purchase whose `checkout.session.completed` was never recorded has no row, so its refunds and disputes cannot be attributed and the purchase read answers `404`. Resend those `checkout.session.completed` events from the group's Stripe account (Dashboard event page, or the Stripe CLI); they now resolve through their Checkout ref even with the masked project hash. Then resend the purchase's `charge.refunded` or `charge.dispute.*` events, if any. A resend is processed only when the delivery ledger does not hold the event as `processed`, which needs the build and procedures described in [the delivery ledger records outcomes](#the-delivery-ledger-records-outcomes); Stripe resends an event only during the 15 days after it was created. Resending in any order is safe for purchases, because a purchase never moves backwards.
 5. **Verify.** The S2S status read returns the paid status with `project_hash` as sent, and `billing_sync_jobs` shows the resync jobs `completed`.
 
 Customer rows recorded by older webhook code with `bcustref-...` refs remain valid.
+
+## The delivery ledger records outcomes
+
+Earlier builds recorded every verified delivery as `received` and never updated it, and
+answered `200` when a fact could not be written. An event that was not applied could not be
+repaired: Stripe did not retry it, and a manual resend was answered as a duplicate. From this
+build on, each delivery ends with an outcome, and only a `processed` event is a duplicate
+([architecture](../USAGE/stripe-billing/architecture.md#webhook-processing)).
+
+Deploy:
+
+1. Dry-run the procedure replacement and review its report. It replaces procedure and trigger
+   definitions only: it adds `sp_billing_webhook_delivery_mark` and changes
+   `sp_billing_webhook_delivery_record` and `sp_billing_purchase_event_record`. No table or row
+   changes.
+
+   ```bash
+   ./.venv/bin/python scripts/migrations/billing_scope_upgrade.py --env-file /secure/path/billing-db.env --expected-host <host>
+   ```
+
+2. Pause webhook intake (`STRIPE_WEBHOOKS_ENABLED=false`) and billing sync, as in
+   [deploying webhook ownership validation](#deploying-webhook-ownership-validation). A paused
+   endpoint answers `503` before recording anything, and Stripe retries for up to 3 days.
+3. Stop the API and the worker, then apply the same command with
+   `--apply --processes-stopped --backup-dir <new private directory>`.
+4. Confirm readiness with `billing_provider_bootstrap.py --dry-run --check-db`, start the
+   updated API and worker, then restore the webhook and sync flags.
+5. Confirm new deliveries end `processed`:
+
+   ```sql
+   SELECT status, COUNT(*) AS deliveries, MAX(received_at) AS latest
+   FROM billing_webhook_deliveries
+   GROUP BY status;
+   ```
+
+What changes for operators:
+
+- Stripe now sees `500` when a purchase cannot be written, and `503` for a retry that arrives
+  while the first delivery is still running. Both are retried by Stripe and need no action
+  unless they persist.
+- Deliveries recorded by earlier builds stay `received`. They are no longer treated as
+  duplicates, so resending one processes it. Use this to repair events from the last 15 days
+  that were not applied; a resent subscription event stores the state Stripe holds when it
+  is resent, so any event of the subscription repairs it.
+- The old build can run against the new procedures. With it, no outcome is recorded, a
+  redelivery after 10 minutes is processed again, and `retrying_deliveries` counts every
+  delivery of its window.
+
+## Webhooks read subscriptions from Stripe
+
+Earlier builds stored the subscription state each event described. Stripe does not deliver
+events in order, so a late event could bring back a canceled plan; a paid invoice marked a
+canceled subscription `active` and dropped a scheduled cancellation; and the first invoice
+of a free trial turned `trialing` into `active`. From this build on, the webhook reads the
+subscription from Stripe for every subscription, invoice, and subscription Checkout event and
+stores what Stripe returns
+([architecture](../USAGE/stripe-billing/architecture.md#subscription-state-is-read-from-stripe)).
+
+Before deploying, confirm:
+
+- The API servers can reach `api.stripe.com`. Until now only Checkout, Portal, the admin
+  routes, and the worker called Stripe.
+- Each group's secret key can read Subscriptions. A restricted key (`rk_`) needs that
+  permission.
+- `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on and the worker is running. The sync
+  job is what repairs an event whose read failed; without it those events are answered `500`.
+- Replica clocks are synchronized (NTP). The order of two reads is decided by the time each
+  started, to the second.
+
+Deploy:
+
+1. Replace the procedures as in
+   [the delivery ledger records outcomes](#the-delivery-ledger-records-outcomes), steps 1 to 4.
+   The only change is in `sp_billing_subscription_observe`: it discards a write whose read
+   started before the stored `last_synced_at` and returns an `applied` column. No table or
+   row changes. Apply the procedures before the new code, or together with it.
+2. Start the updated API and worker with `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED` unset or
+   `true`.
+3. Send or wait for a subscription event and confirm how it ended:
+
+   ```sql
+   SELECT event_type, status,
+          JSON_UNQUOTE(JSON_EXTRACT(sanitized_metadata, '$.outcome')) AS outcome,
+          COUNT(*) AS deliveries, MAX(received_at) AS latest
+   FROM billing_webhook_deliveries
+   WHERE received_at >= NOW() - INTERVAL 1 HOUR
+   GROUP BY event_type, status, outcome
+   ORDER BY latest DESC;
+   ```
+
+   Subscription events should end `processed` with `facts_written`, or
+   `stale_observation_discarded` when a newer read was already stored.
+
+What changes for operators:
+
+- Each subscription event costs one Stripe API read with the group's key. Stripe sends
+  several events for one change (a new subscription produces three or more), so expect that
+  many reads.
+- `resync_required` with outcome `subscription_read_failed` means Stripe could not be read
+  within 4 seconds and a job was queued. Occasional ones need no action; a steady stream is
+  covered in [troubleshooting](../USAGE/stripe-billing/troubleshooting.md#the-webhook-cannot-read-subscriptions-from-stripe).
+- `failed` with outcome `subscription_not_found_at_provider` is expected for test events whose
+  subscription was deleted. For a real subscription it means the group's key belongs to
+  another Stripe account or mode.
+- An invoice or Checkout Session that names no subscription is answered `ignored_noop`.
+  Earlier builds created a subscription row for it.
+- A resent subscription event now stores the state Stripe holds when it is resent, not the
+  state in the event. Resending any event of a subscription repairs it.
+- `checkout.session.completed` no longer writes `pending`. Rows that still hold `pending` or
+  an old status change at their next event; to change them now,
+  [request a resync](../USAGE/stripe-billing/usage.md#queue-a-resync).
+- Two subscription or purchase writes running at the same moment can deadlock in MySQL, as in
+  earlier builds. A subscription write is now run again (up to 3 attempts). A purchase write
+  is not: its event is answered `500` and repaired by Stripe's retry.
+  [Billing writes lock only their own rows](#billing-writes-lock-only-their-own-rows) removes
+  most of these deadlocks.
+
+Mixed versions are safe. The earlier build runs against the new procedure and ignores
+`applied`. The new build runs against the earlier procedure, treats every write as applied,
+and has no protection against reads that finish out of order until the procedure is replaced.
+
+To stop the webhook from calling Stripe without reverting the code, set
+`STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false` and restart the API. Subscription events are
+then handed to sync jobs and the plan changes when the worker runs them. It does not bring
+back the earlier behavior: an event's own state is never stored.
+
+## Billing writes lock only their own rows
+
+Earlier builds checked who owns a customer, subscription, or purchase with one query over
+several keys. It read every row of the table and kept a shared lock on each, so any two
+billing writes running at once deadlocked and MySQL rolled one back, even for two different
+users. The lookup every webhook delivery starts with locked the whole purchase table the same
+way. From this build on, each check looks rows up by one indexed key and each write locks
+its own row first ([architecture](../USAGE/stripe-billing/architecture.md#writes-running-at-the-same-moment)).
+The ownership rules themselves did not change.
+
+The check that a user can reach a billing group had a second problem. It read the view
+`v_user_billing_group_access` inside `IF EXISTS`, a form in which MySQL builds the view for
+every user, so each Checkout read the whole of `users` and the group and project tables and
+kept a shared lock on every row. It now reads the view with a plain `SELECT`, reaches the
+user's rows by index, and locks none. Who is let through did not change.
+
+The change is in the database only: two new indexes on `billing_purchase_events`, and new
+definitions of `sp_billing_assert_customer_upsert`, `sp_billing_assert_subscription_upsert`,
+`sp_billing_assert_purchase_upsert`, `sp_billing_assert_purchase_scope`,
+`sp_billing_customer_upsert`, `sp_billing_subscription_observe`,
+`sp_billing_purchase_event_record`, and `sp_billing_resolve_event_scope`, and of the triggers
+`trg_billing_customers_before_insert` and `trg_billing_checkout_intents_before_insert`. No
+column or row changes, and no new code is needed to use it.
+
+Deploy:
+
+1. Add the indexes. The script reports what is missing and changes nothing until `--apply`:
+
+   ```bash
+   ./.venv/bin/python scripts/migrations/billing_purchase_indexes.py --env-file /secure/path/billing-db.env --expected-host <host>
+   ```
+
+   ```bash
+   ./.venv/bin/python scripts/migrations/billing_purchase_indexes.py --env-file /secure/path/billing-db.env --expected-host <host> --apply
+   ```
+
+   MySQL builds them online, so the API and the worker keep running. The script gives up
+   after 15 seconds if a long transaction holds the table, and can be run again: it adds only
+   what is missing. It refuses to touch an index of the same name over other columns.
+2. Replace the procedures and triggers as in
+   [the delivery ledger records outcomes](#the-delivery-ledger-records-outcomes), steps 1 to 4.
+3. Confirm both indexes are `present` by running the first command of step 1 again.
+
+Do step 1 first. The new procedures also work without the indexes, but then a purchase write
+and every webhook lookup still read and lock the whole purchase table. A fresh database gets
+the indexes from `schemas/tables/12_billing_provider_facts.sql`, and the dev database from
+`scripts/schema_sync.py`.
+
+What stays as before:
+
+- Two writes of a row that is not stored yet still deadlock: the first two writes of a user's
+  first subscription in a group, and the first two writes of a new purchase. Starting a
+  Checkout stores no purchase row; the first purchase event creates it. First writes of two
+  different users deadlock occasionally, when their new rows are neighbours in an index. The
+  subscription write is run again; a purchase event is answered `500` and repaired by
+  Stripe's retry.
+- `Subscription write lost a deadlock` in the API or worker log is that retry. A few around
+  new subscriptions are expected; a steady stream for subscriptions that already exist means
+  the procedures were not replaced.
+
+To check that a purchase write no longer locks the table, run this in one session against a
+purchase that exists and count the rows it reports. It should report a handful, not one per
+purchase:
+
+```sql
+START TRANSACTION;
+CALL sp_billing_assert_purchase_upsert('<purchase id>', '<user id>', '<project id>', '<group id>', 'stripe', '<purchase ref>', NULL, NULL);
+SELECT OBJECT_NAME, INDEX_NAME, LOCK_MODE, COUNT(*) AS locks
+FROM performance_schema.data_locks
+WHERE THREAD_ID = (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID())
+  AND LOCK_TYPE = 'RECORD'
+GROUP BY OBJECT_NAME, INDEX_NAME, LOCK_MODE;
+ROLLBACK;
+```
+
+To check that the access check reaches one user's rows by index, look at the plan for a
+user, project and billing group that exist:
+
+```sql
+EXPLAIN FORMAT=TREE
+SELECT COUNT(*) FROM v_user_billing_group_access
+WHERE user_id = '<user id>' AND project_id = '<project id>'
+  AND billing_group_id = '<group id>' AND billing_group_provider = 'stripe';
+```
+
+The plan must show `Index lookup on ugm using uk_user_group_member (user_id=...)` and no
+`Table scan`. A table scan means this MySQL version does not apply the filter inside the
+view, and each Checkout reads every user again. This was verified on MySQL 8.0.46.
+
+Also note `SELECT @@binlog_format`. With `ROW` the check locks nothing. With `MIXED` or
+`STATEMENT`, the check inside the two triggers keeps a shared lock on the user's own
+membership, group and project rows, and on the index gaps next to them, until the write
+ends.
+
+Rolling back: apply the procedure and trigger files of the previous release with that
+release's `billing_scope_upgrade.py`. The indexes can stay; nothing else depends on them.
+
+## One subscription per user and billing group
+
+The database stores one live subscription per user and billing group. A second one is
+charged by Stripe and its facts are refused, so the user pays and keeps the old plan. Four
+changes contain this. They are application code only: no table, procedure, or trigger
+changes. The flag and the repair do not depend on each other. The repair needs the first
+change running in the worker: older code stores an expired subscription as `incomplete`
+again.
+
+| Change | Effect | Needs |
+| --- | --- | --- |
+| `incomplete_expired` is stored as `canceled` | A subscription whose first payment was never made stops holding the slot, and the user's next one is stored. It used to be stored as `incomplete`, for good | Deploying the code |
+| `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` | A subscription Checkout for a user who already has a subscription is refused with `409` and `error_code` `EXT_8216`, before an intent is stored or Stripe is called | Consumers that handle the answer, then the flag |
+| A user-level sync job is queued when a stored subscription ends | A subscription the database refused while the slot was taken is stored when the one that held it ends, not at its next invoice | Deploying the code to the API and the worker; the sync worker running with `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` on |
+| `scripts/migrations/billing_stuck_subscriptions.py` | Rows stored as `incomplete` before the first change are read from Stripe again | The sync worker running with `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` on |
+
+Order:
+
+1. Deploy the code with the flag off. From then on an `incomplete_expired` subscription is
+   stored as `canceled`; consumers that showed `incomplete` for it now show `canceled`.
+2. Tell the consumers about the `409`. They tell it apart from the idempotency conflict by
+   `error_code`, send the user to the Portal, and stop offering a plan to a user whose status
+   is `trialing`, `active`, `past_due`, `unpaid`, or `paused`
+   ([change plan](../USAGE/stripe-billing/scenarios.md#change-plan)).
+3. Set `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION=true` and restart the API. Check that a
+   subscription Checkout for a test user with an `active` plan gets `409` with `EXT_8216`, and
+   that a credit purchase for the same user still gets `202`.
+4. Repair the stuck rows ([below](#subscriptions-stuck-in-incomplete)).
+
+What the flag does not cover: two subscription Checkouts opened before either is paid both
+pass, and a subscription created in the Stripe Dashboard never goes through Checkout. With
+the flag on, a failed read of the user's status answers `503`, so a database outage stops
+subscription Checkouts; credit purchases are not affected.
+
+Rolling back: set the flag to `false`, or deploy the previous code. A subscription stored as
+`canceled` stays `canceled`, which is what Stripe holds for it.
+
+### A subscription the database refused
+
+An event of a second subscription is answered `200` and left `failed` with
+`fact_write_rejected` in `billing_webhook_deliveries`. Stripe does not deliver it again and
+no sync job is queued for it. It is stored later, by one of these:
+
+1. The subscription that holds the slot ends and that end is stored as `canceled`. The
+   webhook, or the worker if a sync job read the end, queues a `webhook_resync` job for the
+   user with reason `subscription_ended`. The worker lists the customer's subscriptions and
+   stores the current one
+   ([reference](../USAGE/stripe-billing/reference.md#after-a-subscription-ends)).
+2. Its own next event after the slot is free, normally its next invoice.
+3. A [resync](../USAGE/stripe-billing/usage.md#queue-a-resync) for the user after the slot is
+   free.
+
+The jobs queued by the first:
+
+```sql
+SELECT status, source, last_error_redacted, COUNT(*)
+FROM billing_sync_jobs
+WHERE job_type = 'webhook_resync' AND JSON_EXTRACT(sanitized_metadata, '$.reason') = 'subscription_ended'
+GROUP BY status, source, last_error_redacted;
+```
+
+- Every cancellation queues one of these jobs, also for a user with no other subscription.
+  It costs one Stripe API call and stores the canceled subscription once more, which adds
+  one row to `billing_entitlement_history`. `source` is `webhook` or `scheduled`.
+- The job is queued only while a sync flag is on. With both off, the end is stored and
+  nothing is queued.
+- While both subscriptions are live the user pays for both. Cancel one in Stripe; the job
+  does not do that.
+
+### Subscriptions stuck in incomplete
+
+Stripe keeps a subscription `incomplete` for 23 hours at most. A row still `incomplete` or
+`pending` a day after it was created missed the last change: Stripe sends no more events for
+an ended subscription, so nothing reads it again. Count them:
+
+```sql
+SELECT billing_group_id, status, COUNT(*)
+FROM billing_subscriptions
+WHERE provider = 'stripe' AND status IN ('incomplete', 'pending')
+  AND created_at < NOW() - INTERVAL 1 DAY
+GROUP BY billing_group_id, status;
+```
+
+List them with the repair script. Without `--apply` it changes nothing:
+
+```bash
+./.venv/bin/python scripts/migrations/billing_stuck_subscriptions.py --env-file .env --expected-host <db-host>
+```
+
+The report has one entry per row (row id, user id, billing group, status, creation time,
+whether a Stripe id is stored) and the counts per group. It never reads or prints a Stripe
+id. Review it, then queue the repair one billing group at a time:
+
+```bash
+./.venv/bin/python scripts/migrations/billing_stuck_subscriptions.py --env-file .env --expected-host <db-host> --billing-group-id <group-id> --apply
+```
+
+For each row `--apply` queues two sync jobs and edits nothing else:
+
+1. a `subscription` job that reads that subscription from Stripe and stores what Stripe
+   holds: `canceled` for one that expired unpaid, `active` for one whose payment was never
+   recorded;
+2. a `webhook_resync` job for the user, due 15 minutes later (`--resync-delay-minutes`), that
+   lists the customer's subscriptions and stores the current one. This registers a
+   subscription the user paid for while the slot was taken.
+
+- `--apply` refuses to queue while both sync flags are off in the environment it runs with:
+  the worker would close the jobs without running them.
+- A run handles 200 rows (`--limit`, up to 1000), oldest first. `more_than_limit` `true`
+  means there are more: wait for the worker to finish them and run it again.
+- Running it twice is safe. A job that is still queued is not queued again.
+- The jobs have a lower priority than the ones webhooks queue, so live traffic goes first.
+  Each job makes one Stripe API call with the group's key.
+- A row without a stored Stripe id (`without_stripe_id`) cannot be read by id and gets only
+  the user-level job. It is repaired only if the customer's current subscription in Stripe
+  carries that row's `api_auth_subscription_ref`; otherwise it stays listed and needs a
+  manual review.
+- If the user-level job runs before the subscription job could (Stripe failed for the first
+  read), its write is refused, it goes to `retry`, and it is stored on a later attempt.
+- When the subscription job stores the row as `canceled`, the worker queues its own
+  user-level job as well ([above](#a-subscription-the-database-refused)). It runs on the
+  next pass, usually before the one this script delayed, so the customer's subscriptions
+  can be listed twice: up to three Stripe API calls for a repaired row. That job has
+  `source` `scheduled` and reason `subscription_ended`, so the query below does not count it.
+
+Check the result when the worker has run the jobs:
+
+```sql
+SELECT job_type, status, last_error_redacted, COUNT(*)
+FROM billing_sync_jobs
+WHERE source = 'manual' AND JSON_EXTRACT(sanitized_metadata, '$.reason') = 'stuck_subscription_repair'
+GROUP BY job_type, status, last_error_redacted;
+```
+
+Then run the dry-run again. A row that is still listed was not repaired: its job is in
+`retry` (the worker tries 8 times over about 22 hours) or ended `failed` with the reason in
+`last_error_redacted`. A subscription Stripe still reports as `incomplete` after a day is not
+expected; look at it in the Stripe Dashboard.
+
+The repair cannot be undone and does not need to be: it stores the state Stripe holds, and
+adds snapshot and history rows.
+
+From this build on a row leaves `incomplete` when the event Stripe sends at the end of the 23
+hours is processed. Run the dry-run now and then: a row it lists means that event did not
+arrive or was not applied, and the same `--apply` repairs it.
 
 ## Non-Destructive Rollback
 

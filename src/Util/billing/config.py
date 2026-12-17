@@ -21,6 +21,7 @@ BILLING_S2S_ENABLED_ENV = "BILLING_S2S_ENABLED"
 BILLING_CHECKOUT_ENABLED_ENV = "BILLING_CHECKOUT_ENABLED"
 BILLING_PORTAL_ENABLED_ENV = "BILLING_PORTAL_ENABLED"
 BILLING_SYNC_ENABLED_ENV = "BILLING_SYNC_ENABLED"
+BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV = "BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION"
 BILLING_S2S_BEARER_TOKEN_ENV = "BILLING_S2S_BEARER_TOKEN"
 BILLING_ID_HMAC_SECRET_ENV = "BILLING_ID_HMAC_SECRET"
 BILLING_PROVIDER_REF_ENCRYPTION_KEY_ENV = "BILLING_PROVIDER_REF_ENCRYPTION_KEY"
@@ -61,6 +62,9 @@ class BillingConfig:
     s2s_rate_limit: int = DEFAULT_BILLING_S2S_RATE_LIMIT
     s2s_rate_window_seconds: int = DEFAULT_BILLING_S2S_RATE_WINDOW_SECONDS
     return_url_allowlist: tuple[str, ...] = ()
+    # Refuse a subscription Checkout while the user already has a subscription in the billing
+    # group. Not a kill switch: it changes one answer of a route that is already on.
+    checkout_reject_second_subscription: bool = False
 
     @property
     def primary_feature_flags(self) -> dict[str, bool]:
@@ -202,6 +206,9 @@ def load_billing_config(*, env: Mapping[str, str] | None = None) -> BillingConfi
         checkout_enabled=_bool(_get(values, BILLING_CHECKOUT_ENABLED_ENV), default=False),
         portal_enabled=_bool(_get(values, BILLING_PORTAL_ENABLED_ENV), default=False),
         sync_enabled=_bool(_get(values, BILLING_SYNC_ENABLED_ENV), default=False),
+        checkout_reject_second_subscription=_bool(
+            _get(values, BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV), default=False
+        ),
         s2s_bearer_token=_get(values, BILLING_S2S_BEARER_TOKEN_ENV) or None,
         id_hmac_secret=_get(values, BILLING_ID_HMAC_SECRET_ENV) or None,
         provider_ref_encryption_key=_get(values, BILLING_PROVIDER_REF_ENCRYPTION_KEY_ENV) or None,
@@ -307,6 +314,7 @@ def validate_billing_readiness(
 
 __all__ = [
     "BILLING_CHECKOUT_ENABLED_ENV",
+    "BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV",
     "BILLING_ENABLED_ENV",
     "BILLING_ID_HMAC_SECRET_ENV",
     "BILLING_PORTAL_ENABLED_ENV",

@@ -212,9 +212,10 @@ address as an activated email; otherwise `matched: false`.
 2. Put its signing secret in `RESEND_WEBHOOK_SECRET` and restart the API.
 3. Make sure proxies forward the body unchanged; the signature covers the raw bytes.
 
-A valid event returns `204`. A missing Svix header or a bad signature returns
-`400 Invalid webhook signature` and changes nothing. Unsupported event types are acknowledged with
-`204` and ignored.
+Expect `200` after MySQL records the verified receipt. A missing Svix header or invalid
+signature returns `400`. A verification dependency or receipt failure returns `503`.
+The worker reconciles early events after provider acceptance. Check
+`events_pending`, `events_overdue` and `events_review` in the outbox health component.
 
 ## Run the worker
 

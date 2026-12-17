@@ -16,6 +16,8 @@ EXPECTED_TABLES = {
     "users",
     "user_project_api_keys",
     "user_emails",
+    "email_provider_events",
+    "email_recipient_controls",
     "user_external_accounts",
     "patreon_entitlements_current",
     "billing_groups",
@@ -28,6 +30,9 @@ EXPECTED_VIEWS = {
 EXPECTED_PROCEDURES = {
     "sp_create_api_key",
     "sp_claim_email_messages",
+    "sp_begin_email_dispatch",
+    "sp_finalize_email_message",
+    "sp_receive_email_provider_event",
     "sp_link_external_account",
     "sp_patreon_admin_list_entitlements",
     "sp_billing_checkout_intent_begin",
@@ -35,6 +40,9 @@ EXPECTED_PROCEDURES = {
 }
 EXPECTED_TRIGGERS = {
     "trg_email_messages_before_insert",
+    "trg_user_role_generation",
+    "trg_email_user_authority",
+    "trg_email_user_erasure",
     "trg_external_accounts_before_insert",
     "trg_patreon_current_before_insert",
     "trg_billing_groups_before_insert",

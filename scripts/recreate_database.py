@@ -36,6 +36,7 @@ DB_CONFIG = {
     'password': os.getenv('DB_MYSQL_PASSWORD'),
     'charset': 'utf8mb4',
     'cursorclass': pymysql.cursors.DictCursor,
+    'init_command': "SET SESSION time_zone='+00:00'",
     'autocommit': False
 }
 
@@ -351,7 +352,7 @@ def recreate_database():
         cursor.execute("""
             SELECT COUNT(*) as count 
             FROM information_schema.tables 
-            WHERE table_schema = 'magic_auth'
+            WHERE table_schema = 'magic_auth' AND table_type = 'BASE TABLE'
         """)
         table_count = cursor.fetchone()['count']
         print(f"  Tables created: {table_count}")

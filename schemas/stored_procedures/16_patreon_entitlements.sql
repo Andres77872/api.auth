@@ -36,9 +36,10 @@ CREATE PROCEDURE sp_patreon_proof_create(
     IN p_lookup_id VARCHAR(32),
     IN p_token_hash BINARY(32),
     IN p_token_fingerprint CHAR(12),
-    IN p_expires_at DATETIME,
+    IN p_proof_ttl_seconds INT,
     IN p_email_message_id VARCHAR(64),
     IN p_recipient_email VARCHAR(255),
+    IN p_delivery_hash BINARY(32),
     IN p_provider VARCHAR(50),
     IN p_provider_idempotency_key VARCHAR(128),
     IN p_render_payload_ciphertext LONGBLOB,
@@ -47,6 +48,9 @@ CREATE PROCEDURE sp_patreon_proof_create(
     IN p_metadata JSON
 )
 BEGIN
+    DECLARE v_proof_expires_at DATETIME;
+    DECLARE v_recipient BINARY(32);
+    DECLARE v_blocked BOOLEAN;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -61,16 +65,24 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof email hash must be 32 bytes';
     END IF;
 
-    IF p_expires_at <= NOW() THEN
+    SET v_proof_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL p_proof_ttl_seconds SECOND);
+    IF v_proof_expires_at IS NULL OR v_proof_expires_at <= UTC_TIMESTAMP() THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof expiry must be in the future';
     END IF;
 
     START TRANSACTION;
 
-    IF NOT EXISTS (SELECT 1 FROM v_users WHERE id = p_user_id AND is_active = TRUE) THEN
+    CALL sp_email_lock_recipient(p_delivery_hash,v_blocked);
+    IF v_blocked THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Email recipient unavailable';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_user_id AND is_active = TRUE FOR UPDATE) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof user is not active';
     END IF;
 
+    UPDATE patreon_link_proofs SET status='revoked', updated_at=UTC_TIMESTAMP()
+    WHERE user_id=p_user_id AND campaign_id <=> p_campaign_id AND status='pending';
+    SET v_proof_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL p_proof_ttl_seconds SECOND);
     -- The outbox message goes first: patreon_link_proofs.email_message_id references it.
     INSERT INTO email_messages (
         id, user_id, user_email_id, token_id, purpose, template_code,
@@ -79,23 +91,23 @@ BEGIN
         next_attempt_at, render_payload_ciphertext, payload_purge_at, created_at, updated_at
     ) VALUES (
         p_email_message_id, p_user_id, NULL, NULL, 'patreon_link_proof', 'patreon_link_proof',
-        p_recipient_email, p_proof_email_hash, p_proof_email_masked, COALESCE(p_provider, 'resend'),
+        p_recipient_email, p_delivery_hash, p_proof_email_masked, p_provider,
         p_provider_idempotency_key, 'pending', 4, 0, 8,
-        NOW(), p_render_payload_ciphertext, LEAST(DATE_ADD(NOW(), INTERVAL 30 DAY), DATE_ADD(p_expires_at, INTERVAL 24 HOUR)), NOW(), NOW()
+        UTC_TIMESTAMP(), p_render_payload_ciphertext, LEAST(DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY), DATE_ADD(v_proof_expires_at, INTERVAL 24 HOUR)), UTC_TIMESTAMP(), UTC_TIMESTAMP()
     );
 
     INSERT INTO patreon_link_proofs (
         id, user_id, campaign_id, patreon_user_id_hash, patreon_user_id_fingerprint,
-        member_id_hash, member_id_fingerprint, proof_email_hash, proof_email_masked,
+        member_id_hash, member_id_fingerprint, proof_email_hash, delivery_hash, proof_email_masked,
         lookup_id, token_hash, token_fingerprint, status, attempts, max_attempts,
         expires_at, purge_after_at, created_ip_hash, created_user_agent_hash,
         email_message_id, created_at, updated_at, metadata
     ) VALUES (
         p_proof_id, p_user_id, p_campaign_id, p_patreon_user_id_hash, p_patreon_user_id_fingerprint,
-        p_member_id_hash, p_member_id_fingerprint, p_proof_email_hash, p_proof_email_masked,
+        p_member_id_hash, p_member_id_fingerprint, p_proof_email_hash, p_delivery_hash, p_proof_email_masked,
         p_lookup_id, p_token_hash, p_token_fingerprint, 'pending', 0, 8,
-        p_expires_at, DATE_ADD(p_expires_at, INTERVAL 24 HOUR), p_created_ip_hash,
-        p_created_user_agent_hash, p_email_message_id, NOW(), NOW(), p_metadata
+        v_proof_expires_at, DATE_ADD(v_proof_expires_at, INTERVAL 24 HOUR), p_created_ip_hash,
+        p_created_user_agent_hash, p_email_message_id, UTC_TIMESTAMP(), UTC_TIMESTAMP(), p_metadata
     );
 
     COMMIT;
@@ -160,26 +172,26 @@ BEGIN
     ELSEIF v_status <> 'pending' THEN
         -- A proof is single-use: a replay must never look like a fresh consumption.
         SET v_result = CASE WHEN v_status = 'consumed' THEN 'already_consumed' ELSE v_status END;
-    ELSEIF v_stored_hash <> p_token_hash THEN
+    ELSEIF p_token_hash IS NULL OR v_stored_hash <> p_token_hash THEN
         UPDATE patreon_link_proofs
         SET attempts = attempts + 1,
-            status = CASE WHEN attempts + 1 >= max_attempts THEN 'blocked' ELSE status END,
-            updated_at = NOW()
+            status = CASE WHEN attempts >= max_attempts THEN 'blocked' ELSE status END,
+            updated_at = UTC_TIMESTAMP()
         WHERE id = v_proof_id;
         SET v_result = 'invalid';
-    ELSEIF v_expires_at <= NOW() THEN
+    ELSEIF v_expires_at <= UTC_TIMESTAMP() THEN
         UPDATE patreon_link_proofs
-        SET status = 'expired', updated_at = NOW()
+        SET status = 'expired', updated_at = UTC_TIMESTAMP()
         WHERE id = v_proof_id;
         SET v_result = 'expired';
     ELSE
         UPDATE patreon_link_proofs
         SET status = 'consumed',
-            consumed_at = NOW(),
+            consumed_at = UTC_TIMESTAMP(),
             consumed_ip_hash = p_consumed_ip_hash,
             consumed_user_agent_hash = p_consumed_user_agent_hash,
             attempts = attempts + 1,
-            updated_at = NOW()
+            updated_at = UTC_TIMESTAMP()
         WHERE id = v_proof_id;
         SET v_result = 'consumed';
     END IF;
@@ -1299,7 +1311,7 @@ BEGIN
     DECLARE v_sync_job_days INT DEFAULT LEAST(GREATEST(COALESCE(p_sync_job_retention_days, 30), 1), 365);
 
     DELETE FROM patreon_link_proofs
-    WHERE purge_after_at <= NOW()
+    WHERE purge_after_at <= UTC_TIMESTAMP()
        OR (expires_at <= DATE_SUB(NOW(), INTERVAL v_proof_hours HOUR));
     SET v_proof_rows = ROW_COUNT();
 

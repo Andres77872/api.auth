@@ -4,16 +4,24 @@ This router reads exact raw request bytes before JSON parsing, verifies the
 Stripe signature, records privacy-preserving delivery evidence, classifies only
 the approved MVP allow-list, and keeps all responses neutral/redacted.
 
+A purchase is written from its event. A subscription is not: Stripe does not deliver
+events in order, so a subscription event only says which subscription changed, and its
+current state is read from the Stripe API before it is stored.
+
 Trace: SDD change ``provider-agnostic-billing-stripe`` Phase 7 tasks 7.2, 7.3,
 and 7.4.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import inspect
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Annotated, Any, Mapping
 
@@ -29,11 +37,18 @@ from src.Util.billing.provider import BillingClassificationResult, VerifiedProvi
 from src.Util.billing.redaction import assert_no_billing_forbidden_fields, redact_billing_sensitive_data, sanitize_billing_sensitive_text
 from src.Util.billing.security import provider_ref_evidence, provider_ref_hmac_or_none
 from src.Util.db import db_billing
+from src.Util.db_error_wrapper import is_procedure_rejection
 from src.Util.email.route_support import client_ip, user_agent
 from src.Util.error_handler import ConflictError, rate_limit_headers
 from src.Util.stripe import classifier as stripe_classifier
+from src.Util.stripe import subscription_facts
 from src.Util.stripe import webhooks as stripe_webhook_adapter
-from src.Util.stripe.account import StripeAccountNotReadyError, get_stripe_account_secrets_for_group
+from src.Util.stripe.account import (
+    StripeAccountNotReadyError,
+    get_stripe_account_secrets_for_group,
+    get_stripe_client_for_group,
+)
+from src.Util.stripe.client import StripeAPIError
 from src.Util.stripe.config import load_stripe_config
 from src.Util.stripe.rate_limit import StripeRateLimitExceeded, StripeRateLimiter
 
@@ -45,6 +60,7 @@ router = APIRouter(tags=["Stripe Webhooks"])
 # Route-local seams for tests and later worker integration.
 rate_limiter = None
 record_webhook_delivery = db_billing.record_webhook_delivery
+mark_webhook_delivery = db_billing.mark_webhook_delivery
 observe_subscription = db_billing.observe_subscription
 record_purchase_event = db_billing.record_purchase_event
 upsert_customer = db_billing.upsert_customer
@@ -55,6 +71,32 @@ get_billing_group_by_hash = db_billing.get_billing_group_by_hash
 enqueue_sync_job = billing_sync.enqueue_sync_job
 classify_stripe_event = stripe_classifier.classify_stripe_event
 build_verified_provider_event = stripe_webhook_adapter.build_verified_provider_event
+
+
+def _read_subscription_from_stripe(*, billing_group_id: str, subscription_id: str, stripe_config: Any) -> dict[str, Any]:
+    """Read one subscription with the billing group's own Stripe key.
+
+    Blocking: it loads the group's credentials and calls Stripe, so it runs on a reader
+    thread, never on the event loop. One attempt with a short HTTP timeout: Stripe is
+    waiting for the webhook's answer, and a sync job covers a read that fails.
+    """
+
+    client = get_stripe_client_for_group(
+        billing_group_id=billing_group_id,
+        decryption_keys_by_id=load_billing_config().decryption_keys_by_id,
+        stripe_global_config=stripe_config,
+        timeout_seconds=constants.STRIPE_WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_SECONDS,
+        max_network_retries=0,
+    )
+    return client.retrieve_subscription(subscription_id)
+
+
+read_subscription = _read_subscription_from_stripe
+
+_SUBSCRIPTION_READ_EXECUTOR = ThreadPoolExecutor(
+    max_workers=constants.STRIPE_WEBHOOK_SUBSCRIPTION_READ_MAX_THREADS,
+    thread_name_prefix="stripe-webhook-read",
+)
 
 _WEBHOOK_PATH = constants.STRIPE_WEBHOOK_ROUTE
 _WEBHOOK_PATH_GROUP = constants.STRIPE_WEBHOOK_ROUTE + "/{billing_group_hash}"
@@ -75,7 +117,33 @@ _SAFE_METADATA_KEYS = frozenset(
     }
 )
 _SAFE_EVENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:_-.")
-_DELIVERY_MEMORY_LEDGER: set[str] = set()
+
+# How an accepted delivery ended, as stored in billing_webhook_deliveries.status. Only
+# `processed` is final: Stripe delivering any other event again gets it processed again.
+_DELIVERY_PROCESSED = "processed"  # facts written
+_DELIVERY_IGNORED = "ignored"  # event type not handled or disabled; nothing written
+_DELIVERY_RESYNC_REQUIRED = "resync_required"  # not written, but a sync job will repair it
+_DELIVERY_FAILED = "failed"  # not written and nothing queued
+
+# What the delivery ledger says to do with a verified delivery.
+_DECISION_PROCESS = "process"
+_DECISION_DUPLICATE = "duplicate"
+_DECISION_IN_PROGRESS = "in_progress"
+
+# What happened to the fact an event carries.
+_PERSIST_NOT_APPLICABLE = "not_applicable"  # the event names no object api.auth keeps
+_PERSIST_WRITTEN = "written"
+_PERSIST_UNATTRIBUTABLE = "unattributable"  # no local user, group or project to write it for
+_PERSIST_REJECTED = "rejected"  # the database refused it; repeating the write fails the same way
+_PERSIST_UNAVAILABLE = "unavailable"  # the write could not be done now; a retry can succeed
+
+_FAMILY_SUBSCRIPTION = "subscription"
+_FAMILY_PURCHASE = "purchase"
+
+# How reading a subscription from Stripe ended.
+_READ_OK = "ok"
+_READ_NOT_FOUND = "not_found"  # Stripe has no such subscription: asking again gives the same answer
+_READ_UNAVAILABLE = "unavailable"  # no answer in time, or an error that a later read can get past
 
 
 class WebhookScopeConflict(ValueError):
@@ -84,6 +152,36 @@ class WebhookScopeConflict(ValueError):
 
 class WebhookScopeUnavailable(RuntimeError):
     """Ownership could not be checked; the delivery must remain retryable."""
+
+
+class DeliveryLedgerUnavailable(RuntimeError):
+    """The delivery could not be recorded; nothing was processed and Stripe must retry."""
+
+
+@dataclass(frozen=True)
+class _PersistResult:
+    outcome: str  # one of the _PERSIST_* values
+    reason: str  # fixed code for the delivery ledger and logs; never provider data
+    family: str | None = None  # _FAMILY_SUBSCRIPTION or _FAMILY_PURCHASE
+    # Local ids that already exist, so a sync job for this event can be typed.
+    fact: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _WriteTarget:
+    """The local user, group and customer an event's fact is written for."""
+
+    user_id: str
+    group_id: str
+    customer_id: str | None
+    customer_error: Exception | None = None  # why the customer could not be stored, if it could not
+
+
+@dataclass(frozen=True)
+class _SubscriptionRead:
+    outcome: str  # one of the _READ_* values
+    started_at: datetime  # taken before the call; orders concurrent reads in the database
+    subscription: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 # --------------------------------------------------------------------------- OpenAPI documentation
@@ -120,7 +218,8 @@ _WEBHOOK_RESPONSES: dict[int | str, dict[str, Any]] = {
         "description": (
             "`{\"success\": true, \"status\": ...}` with `accepted` (processed, queued for resync, or not "
             "attributable to any user), `ignored_noop` (event type not handled or not in "
-            "`STRIPE_ALLOWED_WEBHOOK_EVENTS`), or `duplicate_replay_accepted` (already received)."
+            "`STRIPE_ALLOWED_WEBHOOK_EVENTS`, or an invoice or Checkout without a subscription), or "
+            "`duplicate_replay_accepted` (already processed)."
         )
     },
     401: {
@@ -131,6 +230,13 @@ _WEBHOOK_RESPONSES: dict[int | str, dict[str, Any]] = {
     },
     403: {"description": "Webhook rejected: billing ownership references disagree."},
     429: {"description": "Too many signature failures from this client IP; retry after `Retry-After`."},
+    500: {
+        "description": (
+            "`{\"success\": false, \"message\": \"Webhook unavailable.\"}`: the delivery could not be recorded, "
+            "or its facts could not be written and no sync job can repair them. Stripe retries the event and the "
+            "retry is processed."
+        )
+    },
 }
 
 
@@ -368,11 +474,13 @@ async def _signature_failure_response(*, request: Request, event_type: str, stat
 
 async def _record_delivery_ledger(
     event: VerifiedProviderEvent, *, billing_group_id: str, status: str, reason: str
-) -> tuple[bool, Mapping[str, Any] | None]:
-    # Dedupe key is now per (group, event), so include the group in the memory ledger too.
-    fingerprint = f"{billing_group_id}:{event.event_id_fingerprint}"
-    if fingerprint in _DELIVERY_MEMORY_LEDGER:
-        return True, {"status": "duplicate", "duplicate": True}
+) -> dict[str, Any]:
+    """Record the delivery and return the ledger row that says what to do with it.
+
+    The database is the only record of what was delivered. If the row cannot be written the
+    event is not processed, so a delivery is never handled without a trace of it.
+    """
+
     try:
         row = await _maybe_await(
             record_webhook_delivery(
@@ -389,14 +497,35 @@ async def _record_delivery_ledger(
             )
         )
     except Exception as exc:
-        logger.debug("Stripe webhook delivery ledger DB write unavailable: %s", type(exc).__name__)
-        row = None
+        raise DeliveryLedgerUnavailable() from exc
     item = _plain_mapping(row)
-    delivery_status = str(item.get("delivery_status") or item.get("status") or "").strip().lower()
-    duplicate = bool(item.get("duplicate") or delivery_status in {"duplicate", "replay", "replayed"})
-    if not duplicate:
-        _DELIVERY_MEMORY_LEDGER.add(fingerprint)
-    return duplicate, item
+    if not item:
+        raise DeliveryLedgerUnavailable()
+    return item
+
+
+def _delivery_decision(delivery: Mapping[str, Any]) -> str:
+    """Read the ledger row: process this delivery, acknowledge a duplicate, or wait for the one in flight."""
+
+    if str(delivery.get("delivery_status") or "").strip().lower() != "replay":
+        return _DECISION_PROCESS
+    return _DECISION_IN_PROGRESS if _truthy(delivery.get("in_progress")) else _DECISION_DUPLICATE
+
+
+async def _mark_delivery(delivery: Mapping[str, Any], status: str, reason: str) -> None:
+    """Record how an accepted delivery ended.
+
+    Best effort. A delivery whose outcome is not recorded stays unfinished, so the ledger
+    accepts the same event again once its lease runs out.
+    """
+
+    delivery_id = _string_field(delivery, "delivery_id")
+    if not delivery_id:
+        return
+    try:
+        await _maybe_await(mark_webhook_delivery(delivery_id=delivery_id, status=status, reason=reason))
+    except Exception as exc:
+        logger.warning("Stripe webhook delivery outcome was not recorded: %s", type(exc).__name__)
 
 
 def _event_object(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -427,21 +556,6 @@ def _event_metadata(event: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(own_metadata, Mapping):
         merged.update({str(key): value for key, value in own_metadata.items() if value not in (None, "")})
     return merged
-
-
-def _datetime_from_iso(value: Any) -> datetime | None:
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
 
 
 def _provider_ref_evidence(raw_id: str | None, *, kind: str) -> dict[str, Any] | None:
@@ -506,11 +620,6 @@ def _checkout_ref_from_event(event: VerifiedProviderEvent, metadata: Mapping[str
     return None
 
 
-def _usable_label(value: Any) -> str | None:
-    text = _string_field({"value": value}, "value")
-    return None if not text or text.lower() == "free" else text
-
-
 async def _upsert_customer_from_event(
     *,
     event: VerifiedProviderEvent,
@@ -524,26 +633,22 @@ async def _upsert_customer_from_event(
         return None
     customer_id = f"bcustrow-{uuid.uuid4().hex[:24]}"
     customer_ref = _string_field(_event_metadata(event.payload), "customer_ref", "api_auth_customer_ref") or f"bcust-{uuid.uuid4().hex}"
-    try:
-        row = await _maybe_await(
-            upsert_customer(
-                customer_id=customer_id,
-                user_id=user_id,
-                billing_group_id=billing_group_id,
-                provider=constants.STRIPE_PROVIDER_NAME,
-                customer_ref=customer_ref,
-                provider_customer_id_ciphertext=evidence["ciphertext"],
-                provider_customer_id_hmac=evidence["hmac"],
-                provider_customer_id_fingerprint=evidence["fingerprint"],
-                provider_ref_key_id=evidence["key_id"],
-                status="active",
-                safe_metadata={"route": _WEBHOOK_PATH, "contract_version": 2},
-            )
+    row = await _maybe_await(
+        upsert_customer(
+            customer_id=customer_id,
+            user_id=user_id,
+            billing_group_id=billing_group_id,
+            provider=constants.STRIPE_PROVIDER_NAME,
+            customer_ref=customer_ref,
+            provider_customer_id_ciphertext=evidence["ciphertext"],
+            provider_customer_id_hmac=evidence["hmac"],
+            provider_customer_id_fingerprint=evidence["fingerprint"],
+            provider_ref_key_id=evidence["key_id"],
+            status="active",
+            safe_metadata={"route": _WEBHOOK_PATH, "contract_version": 2},
         )
-        return _string_field(_plain_mapping(row), "customer_id") or customer_id
-    except Exception as exc:
-        logger.debug("Stripe webhook customer upsert unavailable: %s", type(exc).__name__)
-        return None
+    )
+    return _string_field(_plain_mapping(row), "customer_id") or customer_id
 
 
 def _invalidate_user_sessions(user_id: str | None) -> None:
@@ -702,6 +807,11 @@ async def _enqueue_resync_for_event(
             job_type = billing_sync.JOB_TYPE_WEBHOOK_RESYNC
     try:
         billing_config = load_billing_config()
+        if not (billing_config.sync_enabled or load_stripe_config().sync_enabled):
+            # The worker completes jobs without running them while sync is off, so a job
+            # queued now would repair nothing.
+            logger.debug("Stripe webhook resync skipped: billing sync is disabled")
+            return False
         secret = billing_config.id_hmac_secret
         if not secret:
             # No stable dedupe key without BILLING_ID_HMAC_SECRET — skip rather than fall back to a
@@ -748,150 +858,266 @@ async def _enqueue_resync_for_event(
         return False
 
 
-# Statuses a late `checkout.session.completed` (always `pending`) must not overwrite.
-_SUBSCRIPTION_STATUSES_AHEAD_OF_PENDING = frozenset({"incomplete", "trialing", "active", "past_due", "unpaid", "paused"})
+def _write_failure(exc: Exception, *, family: str, fact: Mapping[str, Any]) -> _PersistResult:
+    """Classify a failed fact write: refused by the database, or not possible right now."""
+
+    if is_procedure_rejection(exc):
+        logger.warning("Stripe webhook %s fact rejected by the database", family)
+        return _PersistResult(_PERSIST_REJECTED, "fact_write_rejected", family, fact)
+    logger.warning("Stripe webhook %s fact write failed: %s", family, type(exc).__name__)
+    return _PersistResult(_PERSIST_UNAVAILABLE, "fact_write_failed", family, fact)
 
 
-async def _persist_classification(
+async def _resolve_write_target(
+    event: VerifiedProviderEvent,
+    *,
+    scope: Mapping[str, Any] | None,
+    billing_group_id: str | None,
+    lookup: Mapping[str, Any],
+    family: str,
+) -> _WriteTarget | _PersistResult:
+    """Who the event's fact belongs to, or the reason it belongs to nobody here.
+
+    The customer is the row already stored for the event's Stripe customer, or a new one
+    made from the event. Failing to store it is reported on the target, not raised: a
+    purchase can be written without a customer and a subscription cannot.
+    """
+
+    if not scope:
+        return _PersistResult(_PERSIST_UNATTRIBUTABLE, "event_scope_unresolved", family)
+    user_id = _string_field(scope, "user_id")
+    group_id = billing_group_id or _string_field(scope, "billing_group_id")
+    if billing_group_id and _string_field(scope, "billing_group_id") != billing_group_id:
+        return _PersistResult(_PERSIST_REJECTED, "billing_group_mismatch", family)
+    if not user_id or not group_id:
+        return _PersistResult(_PERSIST_UNATTRIBUTABLE, "event_scope_unresolved", family)
+    customer_id = _string_field(lookup, "customer_id")
+    customer_error: Exception | None = None
+    if not customer_id:
+        try:
+            customer_id = await _upsert_customer_from_event(event=event, scope=scope, billing_group_id=group_id)
+        except Exception as exc:
+            customer_error = exc
+            logger.debug("Stripe webhook customer upsert unavailable: %s", type(exc).__name__)
+    return _WriteTarget(user_id=user_id, group_id=group_id, customer_id=customer_id, customer_error=customer_error)
+
+
+async def _read_current_subscription(
+    raw_subscription_id: str, *, billing_group_id: str, stripe_config: Any
+) -> _SubscriptionRead:
+    """Ask Stripe for the subscription's current state, off the event loop and within a deadline."""
+
+    started_at = subscription_facts.read_started_at()
+    call = functools.partial(
+        read_subscription,
+        billing_group_id=billing_group_id,
+        subscription_id=raw_subscription_id,
+        stripe_config=stripe_config,
+    )
+    try:
+        payload = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(_SUBSCRIPTION_READ_EXECUTOR, call),
+            timeout=constants.STRIPE_WEBHOOK_SUBSCRIPTION_READ_DEADLINE_SECONDS,
+        )
+    except StripeAPIError as exc:
+        if exc.status_code == 404:
+            return _SubscriptionRead(_READ_NOT_FOUND, started_at)
+        logger.warning("Stripe webhook subscription read failed: provider status %s", exc.status_code)
+        return _SubscriptionRead(_READ_UNAVAILABLE, started_at)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Stripe webhook subscription read exceeded %s seconds",
+            constants.STRIPE_WEBHOOK_SUBSCRIPTION_READ_DEADLINE_SECONDS,
+        )
+        return _SubscriptionRead(_READ_UNAVAILABLE, started_at)
+    except Exception as exc:
+        logger.warning("Stripe webhook subscription read failed: %s", type(exc).__name__)
+        return _SubscriptionRead(_READ_UNAVAILABLE, started_at)
+    subscription = _plain_mapping(payload)
+    if _id_field(subscription.get("id")) != raw_subscription_id:
+        logger.warning("Stripe webhook subscription read returned a different object")
+        return _SubscriptionRead(_READ_UNAVAILABLE, started_at)
+    return _SubscriptionRead(_READ_OK, started_at, subscription)
+
+
+async def _persist_subscription(
     event: VerifiedProviderEvent,
     classification: BillingClassificationResult,
     *,
     scope: Mapping[str, Any] | None,
     billing_group_id: str | None,
-    lookup: Mapping[str, Any] | None = None,
-) -> Mapping[str, Any] | None:
-    metadata = _event_metadata(event.payload)
-    if not scope:
-        return None
+    lookup: Mapping[str, Any] | None,
+    stripe_config: Any,
+) -> _PersistResult:
+    """Read the subscription the event is about from Stripe and store what Stripe returns.
+
+    Nothing the event says about the subscription's state is stored. A failure is
+    returned, never raised and never hidden: the caller needs to know whether to queue a
+    sync job, ask Stripe for the event again, or record it as not applicable.
+    """
+
+    family = _FAMILY_SUBSCRIPTION
     lookup = _plain_mapping(lookup)
-    user_id = _string_field(scope, "user_id")
-    group_id = billing_group_id or _string_field(scope, "billing_group_id")
-    if billing_group_id and _string_field(scope, "billing_group_id") != billing_group_id:
-        raise WebhookScopeConflict()
-    if not user_id or not group_id:
-        return None
-    safe_meta = _plain_mapping(classification.safe_metadata)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+    raw_subscription_id = _subscription_provider_id(event)
+    if not raw_subscription_id:
+        # A one-off invoice, or a Checkout that created no subscription.
+        return _PersistResult(_PERSIST_NOT_APPLICABLE, "no_subscription_in_event", family)
+    target = await _resolve_write_target(event, scope=scope, billing_group_id=billing_group_id, lookup=lookup, family=family)
+    if isinstance(target, _PersistResult):
+        return target
+    # Only ids of rows that already exist: a sync job cannot reference a row this write did not create.
+    known = {
+        "subscription_id": _string_field(lookup, "subscription_id"),
+        "customer_id": target.customer_id,
+        "billing_group_id": target.group_id,
+    }
+    if not target.customer_id:
+        # billing_subscriptions.customer_id is required; the resync worker can recover it.
+        if target.customer_error is not None and is_procedure_rejection(target.customer_error):
+            return _PersistResult(_PERSIST_REJECTED, "customer_write_rejected", family, known)
+        return _PersistResult(_PERSIST_UNAVAILABLE, "customer_unavailable", family, known)
+    if not getattr(stripe_config or load_stripe_config(), "webhook_subscription_read_enabled", True):
+        return _PersistResult(_PERSIST_UNAVAILABLE, "subscription_read_disabled", family, known)
+
+    read = await _read_current_subscription(raw_subscription_id, billing_group_id=target.group_id, stripe_config=stripe_config)
+    if read.outcome == _READ_NOT_FOUND:
+        return _PersistResult(_PERSIST_REJECTED, "subscription_not_found_at_provider", family, known)
+    if read.outcome != _READ_OK:
+        return _PersistResult(_PERSIST_UNAVAILABLE, "subscription_read_failed", family, known)
     try:
-        customer_id = _string_field(lookup, "customer_id") or await _upsert_customer_from_event(event=event, scope=scope, billing_group_id=group_id)
-        if classification.subscription_status:
-            if not customer_id:
-                # billing_subscriptions.customer_id is required; the resync worker can recover it.
-                return None
-            subscription_ref = (
-                _string_field(metadata, "api_auth_subscription_ref", "subscription_ref")
-                or _string_field(lookup, "subscription_ref")
-                or f"bsub-{uuid.uuid4().hex}"
-            )
-            subscription_id = _string_field(lookup, "subscription_id") or f"bsubrow-{uuid.uuid4().hex[:24]}"
-            status = classification.subscription_status
-            known_status = _string_field(lookup, "subscription_status")
-            if status == "pending" and known_status in _SUBSCRIPTION_STATUSES_AHEAD_OF_PENDING:
-                status = known_status
-            subscription_evidence = _provider_ref_evidence(_subscription_provider_id(event), kind="subscription_id")
-            observed = await _maybe_await(
-                observe_subscription(
-                    snapshot_id=f"bss-{uuid.uuid4().hex}",
-                    history_id=f"beh-{uuid.uuid4().hex}",
-                    current_id=f"bec-{uuid.uuid4().hex}",
-                    subscription_id=subscription_id,
-                    customer_id=customer_id,
-                    user_id=user_id,
-                    billing_group_id=group_id,
-                    provider=constants.STRIPE_PROVIDER_NAME,
-                    subscription_ref=subscription_ref,
-                    provider_subscription_id_ciphertext=subscription_evidence["ciphertext"] if subscription_evidence else None,
-                    provider_subscription_id_hmac=subscription_evidence["hmac"] if subscription_evidence else None,
-                    provider_subscription_id_fingerprint=subscription_evidence["fingerprint"] if subscription_evidence else None,
-                    provider_ref_key_id=subscription_evidence["key_id"] if subscription_evidence else None,
-                    observed_at=now,
-                    sync_source="webhook",
-                    normalized_status=status,
-                    plan_code=_string_field(metadata, "consumer_plan_code", "plan_code")
-                    or _usable_label(lookup.get("plan_code"))
-                    or _usable_label(lookup.get("catalog_plan_code"))
-                    or safe_meta.get("plan_code"),
-                    tier_code=_string_field(metadata, "consumer_tier_code", "tier_code")
-                    or _string_field(lookup, "tier_code", "catalog_tier_code")
-                    or safe_meta.get("tier_code"),
-                    tier_name=_string_field(metadata, "consumer_tier_name", "tier_name")
-                    or _string_field(lookup, "tier_name", "catalog_tier_name")
-                    or safe_meta.get("tier_name"),
-                    cancel_at_period_end=bool(safe_meta.get("cancel_at_period_end")),
-                    current_period_end=_datetime_from_iso(safe_meta.get("current_period_end")),
-                    trial_end=_datetime_from_iso(safe_meta.get("trial_end")),
-                    payload_hash=event.raw_body_sha256,
-                    is_complete=not classification.resync_required,
-                    requires_resync=classification.resync_required,
-                    stale_after=None,
-                    reason=classification.reason,
-                    safe_metadata={"event_type": event.event_type, "classification_version": 2},
-                )
-            )
-            # Entitlement may have transitioned — drop the cached validate results so the
-            # next /auth/validate recomputes the plan promptly (best-effort, no sign-out).
-            _invalidate_user_sessions(user_id)
-            return {
-                "job_type": billing_sync.JOB_TYPE_SUBSCRIPTION,
-                "subscription_id": _string_field(_plain_mapping(observed), "subscription_id") or subscription_id,
-                "customer_id": customer_id,
-                "billing_group_id": group_id,
-            }
-        if classification.purchase_status:
-            project_id = _string_field(scope, "project_id") or _string_field(lookup, "project_id")
-            if not project_id:
-                return None
-            purchase_ref = (
-                _string_field(metadata, "api_auth_purchase_ref", "purchase_ref")
-                or _string_field(lookup, "purchase_ref")
-                or f"bpur-{uuid.uuid4().hex}"
-            )
-            purchase_id = _string_field(lookup, "purchase_id") or f"bpe-{uuid.uuid4().hex}"
-            payment_intent_evidence = _provider_ref_evidence(_payment_intent_provider_id(event), kind="payment_intent_id")
-            charge_evidence = _provider_ref_evidence(_charge_provider_id(event), kind="charge_id")
-            quantity = _safe_int(lookup.get("quantity"), 0) or None
-            recorded = await _maybe_await(
-                record_purchase_event(
-                    purchase_id=purchase_id,
-                    history_id=f"bph-{uuid.uuid4().hex}",
-                    user_id=user_id,
-                    project_id=project_id,
-                    billing_group_id=group_id,
-                    customer_id=customer_id,
-                    provider=constants.STRIPE_PROVIDER_NAME,
-                    purchase_ref=purchase_ref,
-                    checkout_ref=_string_field(metadata, "api_auth_checkout_ref", "checkout_ref") or _string_field(lookup, "checkout_ref"),
-                    status=classification.purchase_status,
-                    credit_product_code=_string_field(metadata, "consumer_credit_product_code", "credit_product_code")
-                    or _string_field(lookup, "credit_product_code"),
-                    quantity=quantity,
-                    provider_payment_intent_id_ciphertext=payment_intent_evidence["ciphertext"] if payment_intent_evidence else None,
-                    provider_payment_intent_id_hmac=payment_intent_evidence["hmac"] if payment_intent_evidence else None,
-                    provider_payment_intent_id_fingerprint=payment_intent_evidence["fingerprint"] if payment_intent_evidence else None,
-                    provider_charge_id_ciphertext=charge_evidence["ciphertext"] if charge_evidence else None,
-                    provider_charge_id_hmac=charge_evidence["hmac"] if charge_evidence else None,
-                    provider_charge_id_fingerprint=charge_evidence["fingerprint"] if charge_evidence else None,
-                    provider_ref_key_id=(charge_evidence or payment_intent_evidence or {}).get("key_id"),
-                    observed_at=now,
-                    sync_source="webhook",
-                    paid_at=now if classification.purchase_status == "paid" else None,
-                    refunded_at=now if "refund" in classification.purchase_status else None,
-                    disputed_at=now if "dispute" in classification.purchase_status else None,
-                    stale_after=None,
-                    reason=classification.reason,
-                    safe_metadata={"event_type": event.event_type, "classification_version": 2},
-                )
-            )
-            return {
-                "job_type": billing_sync.JOB_TYPE_PURCHASE,
-                "purchase_id": _string_field(_plain_mapping(recorded), "purchase_id") or purchase_id,
-                "customer_id": customer_id,
-                "billing_group_id": group_id,
-            }
+        written = await subscription_facts.write_subscription_fact(
+            subscription=read.subscription,
+            observe_subscription=observe_subscription,
+            config=load_billing_config(),
+            user_id=target.user_id,
+            billing_group_id=target.group_id,
+            customer_id=target.customer_id,
+            observed_at=read.started_at,
+            sync_source="webhook",
+            reason=classification.reason or "subscription_changed",
+            known_row=lookup,
+            catalog=lookup,
+            safe_metadata={"event_type": event.event_type, "classification_version": stripe_classifier.CLASSIFICATION_VERSION},
+        )
     except Exception as exc:
-        logger.debug("Stripe webhook classification persistence unavailable: %s", type(exc).__name__)
-        return None
-    return None
+        return _write_failure(exc, family=family, fact=known)
+    if written.applied:
+        # Entitlement may have transitioned — drop the cached validate results so the
+        # next /auth/validate recomputes the plan promptly (best-effort, no sign-out).
+        _invalidate_user_sessions(target.user_id)
+    if subscription_facts.released_the_slot(written, previous_status=lookup.get("subscription_status")):
+        # While this subscription held the user's place in the group, the database refused
+        # any other subscription of the same user, and an event answered that way is not
+        # delivered or queued again. A job that lists the customer's subscriptions stores
+        # the one that is live, if there is one. Not being able to queue it changes nothing
+        # about this event: its own fact is stored.
+        queued = await _enqueue_resync_for_event(
+            event=event,
+            classification=classification,
+            reason=subscription_facts.SUBSCRIPTION_ENDED_RESYNC_REASON,
+            # No project and no row ids: the worker must queue the same job under the same key.
+            scope={"user_id": target.user_id, "billing_group_id": target.group_id},
+            persisted_fact={"billing_group_id": target.group_id},
+        )
+        logger.info("Stripe webhook stored an ended subscription; user resync %s", "queued" if queued else "not queued")
+    return _PersistResult(
+        _PERSIST_WRITTEN,
+        # A read that started later is already stored; this one changed nothing.
+        "facts_written" if written.applied else "stale_observation_discarded",
+        family,
+        {
+            "job_type": billing_sync.JOB_TYPE_SUBSCRIPTION,
+            "subscription_id": written.subscription_id,
+            "customer_id": target.customer_id,
+            "billing_group_id": target.group_id,
+        },
+    )
+
+
+async def _persist_purchase(
+    event: VerifiedProviderEvent,
+    classification: BillingClassificationResult,
+    *,
+    scope: Mapping[str, Any] | None,
+    billing_group_id: str | None,
+    lookup: Mapping[str, Any] | None,
+) -> _PersistResult:
+    """Write the purchase fact the event carries and report what happened.
+
+    A failed write is returned, never raised and never hidden: the caller needs to know
+    whether to ask Stripe for the event again or record it as not applicable.
+    """
+
+    family = _FAMILY_PURCHASE
+    metadata = _event_metadata(event.payload)
+    lookup = _plain_mapping(lookup)
+    target = await _resolve_write_target(event, scope=scope, billing_group_id=billing_group_id, lookup=lookup, family=family)
+    if isinstance(target, _PersistResult):
+        return target
+    user_id, group_id, customer_id = target.user_id, target.group_id, target.customer_id
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    known = {"purchase_id": _string_field(lookup, "purchase_id"), "customer_id": customer_id, "billing_group_id": group_id}
+    project_id = _string_field(scope, "project_id") or _string_field(lookup, "project_id")
+    if not project_id:
+        return _PersistResult(_PERSIST_UNATTRIBUTABLE, "purchase_project_unresolved", family, known)
+    try:
+        purchase_ref = (
+            _string_field(metadata, "api_auth_purchase_ref", "purchase_ref")
+            or _string_field(lookup, "purchase_ref")
+            or f"bpur-{uuid.uuid4().hex}"
+        )
+        purchase_id = _string_field(lookup, "purchase_id") or f"bpe-{uuid.uuid4().hex}"
+        payment_intent_evidence = _provider_ref_evidence(_payment_intent_provider_id(event), kind="payment_intent_id")
+        charge_evidence = _provider_ref_evidence(_charge_provider_id(event), kind="charge_id")
+        quantity = _safe_int(lookup.get("quantity"), 0) or None
+        recorded = await _maybe_await(
+            record_purchase_event(
+                purchase_id=purchase_id,
+                history_id=f"bph-{uuid.uuid4().hex}",
+                user_id=user_id,
+                project_id=project_id,
+                billing_group_id=group_id,
+                customer_id=customer_id,
+                provider=constants.STRIPE_PROVIDER_NAME,
+                purchase_ref=purchase_ref,
+                checkout_ref=_string_field(metadata, "api_auth_checkout_ref", "checkout_ref") or _string_field(lookup, "checkout_ref"),
+                status=classification.purchase_status,
+                credit_product_code=_string_field(metadata, "consumer_credit_product_code", "credit_product_code")
+                or _string_field(lookup, "credit_product_code"),
+                quantity=quantity,
+                provider_payment_intent_id_ciphertext=payment_intent_evidence["ciphertext"] if payment_intent_evidence else None,
+                provider_payment_intent_id_hmac=payment_intent_evidence["hmac"] if payment_intent_evidence else None,
+                provider_payment_intent_id_fingerprint=payment_intent_evidence["fingerprint"] if payment_intent_evidence else None,
+                provider_charge_id_ciphertext=charge_evidence["ciphertext"] if charge_evidence else None,
+                provider_charge_id_hmac=charge_evidence["hmac"] if charge_evidence else None,
+                provider_charge_id_fingerprint=charge_evidence["fingerprint"] if charge_evidence else None,
+                provider_ref_key_id=(charge_evidence or payment_intent_evidence or {}).get("key_id"),
+                observed_at=now,
+                sync_source="webhook",
+                paid_at=now if classification.purchase_status == "paid" else None,
+                refunded_at=now if "refund" in classification.purchase_status else None,
+                disputed_at=now if "dispute" in classification.purchase_status else None,
+                stale_after=None,
+                reason=classification.reason,
+                safe_metadata={"event_type": event.event_type, "classification_version": stripe_classifier.CLASSIFICATION_VERSION},
+            )
+        )
+    except Exception as exc:
+        return _write_failure(exc, family=family, fact=known)
+    recorded_row = _plain_mapping(recorded)
+    # The procedure keeps a purchase from moving backwards; a late event it set aside is still handled.
+    discarded = recorded_row.get("applied") is not None and not _truthy(recorded_row.get("applied"))
+    return _PersistResult(
+        _PERSIST_WRITTEN,
+        "stale_observation_discarded" if discarded else "facts_written",
+        family,
+        {
+            "job_type": billing_sync.JOB_TYPE_PURCHASE,
+            "purchase_id": _string_field(recorded_row, "purchase_id") or purchase_id,
+            "customer_id": customer_id,
+            "billing_group_id": group_id,
+        },
+    )
 
 
 def _classification_result(value: Any, event_type: str) -> BillingClassificationResult:
@@ -908,6 +1134,7 @@ def _classification_result(value: Any, event_type: str) -> BillingClassification
         resync_required=bool(item.get("resync_required")),
         reason=_string_field(item, "reason"),
         safe_metadata=_plain_mapping(item.get("safe_metadata")),
+        subscription_changed=bool(item.get("subscription_changed")),
     )
 
 
@@ -949,6 +1176,175 @@ def _event_type_enabled(stripe_config: Any, event_type: str) -> bool:
     return str(event_type or "").strip() in set(allowed)
 
 
+def _repairable_by_subscription_sync(event: VerifiedProviderEvent) -> bool:
+    """Whether a sync job can stand in for this event.
+
+    A sync job re-reads a user's subscription from Stripe. It cannot rebuild a purchase, so a
+    purchase event that fails has to be delivered again.
+    """
+
+    event_type = str(event.event_type or "")
+    if event_type.startswith(("customer.subscription.", "invoice.")):
+        return True
+    mode = str(_event_object(event.payload).get("mode") or "").strip().lower()
+    return event_type == "checkout.session.completed" and mode == "subscription"
+
+
+async def _finish_delivery(
+    request: Request,
+    event: VerifiedProviderEvent,
+    delivery: Mapping[str, Any],
+    *,
+    ledger_status: str,
+    reason: str,
+    activity_event: str,
+    status_code: int = 200,
+    body_status: str = "accepted",
+    details: Mapping[str, Any] | None = None,
+) -> JSONResponse:
+    """Record the outcome of an accepted delivery in the ledger, then answer Stripe."""
+
+    await _mark_delivery(delivery, ledger_status, reason)
+    await record_stripe_webhook_activity(
+        ActivityType.STRIPE_WEBHOOK_RECEIVED,
+        event=activity_event,
+        outcome=reason,
+        request=request,
+        status_code=status_code,
+        details={"event_type": event.event_type, **(details or {})},
+    )
+    if status_code >= 400:
+        return _webhook_json_response(status_code=status_code, message=_GENERIC_UNAVAILABLE_MESSAGE)
+    return _webhook_json_response(status_code=status_code, status=body_status)
+
+
+async def _process_accepted_delivery(
+    request: Request,
+    event: VerifiedProviderEvent,
+    delivery: Mapping[str, Any],
+    *,
+    scope: Mapping[str, Any] | None,
+    lookup: Mapping[str, Any] | None,
+    billing_group_id: str,
+    stripe_config: Any,
+) -> JSONResponse:
+    """Handle a delivery the ledger accepted. Every path ends by recording its outcome."""
+
+    if not _event_type_enabled(stripe_config, event.event_type):
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_IGNORED, reason="event_type_disabled",
+            activity_event="webhook_ignored", body_status="ignored_noop",
+            details={"ignored": True, "allowed_event": False},
+        )
+
+    try:
+        raw_classification = await _maybe_await(classify_stripe_event(event=event.payload))
+        classification = _classification_result(raw_classification, event.event_type)
+    except Exception as exc:
+        logger.warning("Stripe webhook classifier failed: %s", type(exc).__name__)
+        resync_enqueued = _repairable_by_subscription_sync(event) and await _enqueue_resync_for_event(
+            event=event,
+            classification=BillingClassificationResult(provider="stripe", event_type=event.event_type),
+            reason="classifier_failed",
+            scope=scope,
+        )
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_RESYNC_REQUIRED if resync_enqueued else _DELIVERY_FAILED,
+            reason="classifier_failed",
+            activity_event="webhook_resync_required" if resync_enqueued else "webhook_failed",
+            status_code=200 if resync_enqueued else 500,
+            details={"resync_enqueued": resync_enqueued},
+        )
+
+    if classification.ignored or classification.no_mutation:
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_IGNORED,
+            reason="unsupported_event" if classification.ignored else "no_mutation",
+            activity_event="webhook_ignored", body_status="ignored_noop",
+            details={"ignored": classification.ignored, "allowed_event": False},
+        )
+
+    group_id = billing_group_id or _string_field(scope or {}, "billing_group_id")
+    if classification.subscription_changed:
+        result = await _persist_subscription(
+            event, classification, scope=scope, billing_group_id=group_id, lookup=lookup, stripe_config=stripe_config,
+        )
+    elif classification.purchase_status:
+        result = await _persist_purchase(event, classification, scope=scope, billing_group_id=group_id, lookup=lookup)
+    else:
+        result = _PersistResult(_PERSIST_UNAVAILABLE, "no_fact_in_classification")
+    details: dict[str, Any] = {
+        "classification_status": classification.status,
+        "allowed_event": event.event_type in constants.STRIPE_MVP_ALLOWED_WEBHOOK_EVENTS,
+    }
+
+    if result.outcome == _PERSIST_NOT_APPLICABLE:
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_IGNORED, reason=result.reason,
+            activity_event="webhook_ignored", body_status="ignored_noop",
+            details={**details, "ignored": True},
+        )
+
+    if result.outcome == _PERSIST_WRITTEN:
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_PROCESSED, reason=result.reason,
+            activity_event="webhook_processed",
+            details={**details, "resync_enqueued": False},
+        )
+
+    if result.outcome in {_PERSIST_UNATTRIBUTABLE, _PERSIST_REJECTED}:
+        # Delivering the same event again cannot change the answer, so Stripe is not asked to
+        # retry. The ledger keeps it `failed`: once the data is repaired, a manual resend is
+        # processed. A subscription Stripe no longer has ends here too.
+        logger.warning(
+            "Stripe webhook event acknowledged without writing a fact: %s (%s)",
+            result.reason, _safe_event_type(event.event_type),
+        )
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_FAILED, reason=result.reason,
+            activity_event="webhook_failed",
+            details={**details, "resync_enqueued": False},
+        )
+
+    if result.family == _FAMILY_PURCHASE:
+        # No sync job can create a purchase, so Stripe must deliver the event again. A purchase
+        # that already has a row also gets its own job, which repairs it before Stripe's retry.
+        resync_enqueued = bool(result.fact.get("purchase_id")) and await _enqueue_resync_for_event(
+            event=event, classification=classification, reason=result.reason, scope=scope, persisted_fact=result.fact,
+        )
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_FAILED, reason=result.reason,
+            activity_event="webhook_failed", status_code=500,
+            details={**details, "resync_enqueued": resync_enqueued},
+        )
+
+    # The subscription was not read or not stored. A sync job reads it again and stores
+    # it; without one, Stripe has to deliver the event again.
+    resync_enqueued = await _enqueue_resync_for_event(
+        event=event, classification=classification, reason=result.reason, scope=scope, persisted_fact=result.fact,
+    )
+    if resync_enqueued:
+        return await _finish_delivery(
+            request, event, delivery,
+            ledger_status=_DELIVERY_RESYNC_REQUIRED, reason=result.reason,
+            activity_event="webhook_resync_required",
+            details={**details, "resync_enqueued": True},
+        )
+    return await _finish_delivery(
+        request, event, delivery,
+        ledger_status=_DELIVERY_FAILED, reason=result.reason,
+        activity_event="webhook_failed", status_code=500,
+        details={**details, "resync_enqueued": False},
+    )
+
+
 async def _process_event(
     request: Request,
     event: VerifiedProviderEvent,
@@ -973,8 +1369,17 @@ async def _process_event(
         return _webhook_json_response(status_code=503, message=_GENERIC_UNAVAILABLE_MESSAGE)
     group_id = billing_group_id
 
-    duplicate, _ = await _record_delivery_ledger(event, billing_group_id=group_id, status="received", reason="verified")
-    if duplicate:
+    try:
+        delivery = await _record_delivery_ledger(event, billing_group_id=group_id, status="received", reason="verified")
+    except DeliveryLedgerUnavailable:
+        logger.warning("Stripe webhook delivery could not be recorded; answered as retryable")
+        return _webhook_json_response(status_code=500, message=_GENERIC_UNAVAILABLE_MESSAGE)
+
+    decision = _delivery_decision(delivery)
+    if decision == _DECISION_IN_PROGRESS:
+        # Answering 2xx here would end Stripe's retries while the first delivery can still die.
+        return _webhook_json_response(status_code=503, message=_GENERIC_UNAVAILABLE_MESSAGE)
+    if decision == _DECISION_DUPLICATE:
         try:
             await _maybe_await(_current_rate_limiter().check_webhook_replay(event_fingerprint=event.event_id_fingerprint, ip_address=client_ip(request)))
         except Exception:
@@ -989,81 +1394,15 @@ async def _process_event(
         )
         return _webhook_json_response(status_code=200, status="duplicate_replay_accepted")
 
-    if not _event_type_enabled(stripe_config, event.event_type):
-        await record_stripe_webhook_activity(
-            ActivityType.STRIPE_WEBHOOK_RECEIVED,
-            event="webhook_ignored",
-            outcome="event_type_disabled",
-            request=request,
-            status_code=200,
-            details={"event_type": event.event_type, "ignored": True, "allowed_event": False},
-        )
-        return _webhook_json_response(status_code=200, status="ignored_noop")
-
     try:
-        raw_classification = await _maybe_await(classify_stripe_event(event=event.payload))
-        classification = _classification_result(raw_classification, event.event_type)
+        return await _process_accepted_delivery(
+            request, event, delivery,
+            scope=scope, lookup=lookup, billing_group_id=group_id, stripe_config=stripe_config,
+        )
     except Exception as exc:
-        logger.debug("Stripe webhook classifier failed safely: %s", type(exc).__name__)
-        resync = await _enqueue_resync_for_event(
-            event=event,
-            classification=BillingClassificationResult(provider="stripe", event_type=event.event_type),
-            reason="classifier_failed",
-            scope=scope,
-        )
-        await record_stripe_webhook_activity(
-            ActivityType.STRIPE_WEBHOOK_RECEIVED,
-            event="webhook_resync_required",
-            outcome="classifier_failed",
-            request=request,
-            status_code=200,
-            details={"event_type": event.event_type, "resync_enqueued": resync},
-        )
-        return _webhook_json_response(status_code=200, status="accepted")
-
-    if classification.ignored or classification.no_mutation:
-        await record_stripe_webhook_activity(
-            ActivityType.STRIPE_WEBHOOK_RECEIVED,
-            event="webhook_ignored",
-            outcome="unsupported_event" if classification.ignored else "no_mutation",
-            request=request,
-            status_code=200,
-            details={"event_type": event.event_type, "ignored": classification.ignored, "allowed_event": False},
-        )
-        return _webhook_json_response(status_code=200, status="ignored_noop")
-
-    persisted_fact = await _persist_classification(
-        event,
-        classification,
-        scope=scope,
-        billing_group_id=billing_group_id or _string_field(scope or {}, "billing_group_id"),
-        lookup=lookup,
-    )
-    persisted = persisted_fact is not None
-    resync_enqueued = False
-    if classification.resync_required or not persisted:
-        resync_enqueued = await _enqueue_resync_for_event(
-            event=event,
-            classification=classification,
-            reason=classification.reason or "webhook_source_of_truth_resync",
-            scope=scope,
-            persisted_fact=persisted_fact,
-        )
-
-    await record_stripe_webhook_activity(
-        ActivityType.STRIPE_WEBHOOK_RECEIVED,
-        event="webhook_processed" if persisted else "webhook_resync_required",
-        outcome="processed" if persisted else "resync_enqueued" if resync_enqueued else "accepted",
-        request=request,
-        status_code=200,
-        details={
-            "event_type": event.event_type,
-            "classification_status": classification.status,
-            "resync_enqueued": resync_enqueued,
-            "allowed_event": event.event_type in constants.STRIPE_MVP_ALLOWED_WEBHOOK_EVENTS,
-        },
-    )
-    return _webhook_json_response(status_code=200, status="accepted")
+        logger.warning("Stripe webhook processing failed after the delivery was recorded: %s", type(exc).__name__)
+        await _mark_delivery(delivery, _DELIVERY_FAILED, "processing_error")
+        return _webhook_json_response(status_code=500, message=_GENERIC_UNAVAILABLE_MESSAGE)
 
 
 @router.post(
@@ -1076,7 +1415,9 @@ async def _process_event(
                 "`{\"success\": false, \"message\": \"Webhook unavailable.\"}`: `BILLING_ENABLED` or "
                 "`STRIPE_WEBHOOKS_ENABLED` is off, `BILLING_ID_HMAC_SECRET` is not set, or the group is unknown, "
                 "not `active`, has its `webhooks_enabled` capability off, has inactive credentials, or has no usable "
-                "webhook secret. Unknown, disabled, and unconfigured groups are indistinguishable."
+                "webhook secret. Unknown, disabled, and unconfigured groups are indistinguishable. Also returned "
+                "when ownership could not be checked, and while an earlier delivery of the same event is still "
+                "being processed."
             )
         },
     },
@@ -1106,9 +1447,23 @@ async def receive_stripe_webhook_for_group(
     have active credentials with a stored webhook secret; otherwise the delivery is answered
     `503` before its signature is checked or anything is recorded, and Stripe retries it later.
 
-    **Processing:** record delivery once, resolve the user within this group, and update
-    subscription or purchase facts. Duplicate deliveries are acknowledged without processing.
-    Events without a resolvable user write no entitlement facts.
+    **Processing:** resolve the user within this group, record the delivery, update
+    subscription or purchase facts, and record how the delivery ended. An event that was
+    already processed is acknowledged without processing it again. An event whose earlier
+    delivery failed, or never finished, is processed again when Stripe retries it or it is
+    resent from the Dashboard. Events without a resolvable user write no entitlement facts.
+
+    **Subscriptions:** `customer.subscription.*`, `invoice.*` and a subscription-mode
+    `checkout.session.completed` only say which subscription changed. Its state is read
+    from the Stripe API and that is what gets stored, so the order events arrive in does
+    not matter. An invoice or Checkout without a subscription is acknowledged as
+    `ignored_noop`.
+
+    **Failures:** when a purchase cannot be written the answer is `500` and Stripe retries.
+    When a subscription cannot be read from Stripe or written, a sync job reads it again
+    and the answer is `200`; if the job cannot be queued, or billing sync is off, the
+    answer is `500`. A purchase never moves backwards: a late `paid` event does not replace
+    a refund or a dispute.
     \f
     The group is taken from the URL, so its own webhook signing secret is selected
     deterministically (single-attempt, constant-time verification — no trial-verify).

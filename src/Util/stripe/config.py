@@ -43,6 +43,8 @@ class StripeConfig:
     api_version: str = SUPPORTED_STRIPE_API_VERSION
     allowed_webhook_events: tuple[str, ...] = constants.DEFAULT_STRIPE_ALLOWED_WEBHOOK_EVENTS
     webhook_signature_tolerance_seconds: int = DEFAULT_STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS
+    # Off: the webhook does not call Stripe and hands every subscription event to a sync job.
+    webhook_subscription_read_enabled: bool = constants.DEFAULT_STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED
     installed_sdk_version: str | None = None
 
     @property
@@ -190,6 +192,10 @@ def load_stripe_config(*, env: Mapping[str, str] | None = None) -> StripeConfig:
             values,
             STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS_ENV,
             DEFAULT_STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+        ),
+        webhook_subscription_read_enabled=_bool(
+            _get(values, constants.STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED_ENV),
+            default=constants.DEFAULT_STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED,
         ),
         installed_sdk_version=get_installed_stripe_sdk_version(),
     )

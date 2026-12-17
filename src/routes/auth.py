@@ -69,16 +69,16 @@ from src.Util.session_issue import (
     project_is_auth_accessible as _project_is_auth_accessible,
     set_token_pair_cookies as _set_token_pair_cookies,
 )
-from src.Util.auth_lifecycle import issue_platform_token_pair, issue_project_token_pair, rotate_refresh_family, revoke_refresh_family, revoke_user_auth_state, revoke_user_auth_state_except_current, validate_access_session
+from src.Util.auth_cleanup import cleanup_committed_auth
+from src.Util.auth_lifecycle import issue_platform_token_pair, issue_project_token_pair, rotate_refresh_family, revoke_refresh_family, session_binding, validate_access_session
 from src.Util.db.db_enhanced import validate_session as validate_enhanced_session
 from src.middleware.authentication import validate_api_key_context
 from src.Util.email.rate_limit import EmailRateLimiter, RateLimitExceeded
 from src.Util.email.route_support import (
     EMAIL_LINK_ERROR_RESPONSES,
     PUBLIC_BASE_URL_HEADER_PARAMETER,
-    EmailIdempotencyPlan,
     client_ip,
-    complete_idempotency,
+    email_change_notice,
     db_bool,
     generic_accepted_response,
     hash_route_value,
@@ -284,36 +284,6 @@ def _registration_token_pair(register_result: Any):
     if _string_attr(register_result, "access_token") and _string_attr(register_result, "refresh_token"):
         return register_result
     return None
-
-
-def _safe_prepare_email_idempotency(
-    *,
-    raw_key: str | None,
-    scope: str,
-    user_id: str | None,
-    recipient_hash: bytes | None,
-    body: dict[str, Any],
-    config,
-) -> EmailIdempotencyPlan:
-    try:
-        return prepare_idempotency(
-            raw_key=raw_key,
-            scope=scope,
-            user_id=user_id,
-            recipient_hash=recipient_hash,
-            body=body,
-            config=config,
-        )
-    except Exception:
-        logger.warning("Email idempotency begin failed; continuing with generic route posture", exc_info=True)
-        return EmailIdempotencyPlan(raw_key=None, scope=scope)
-
-
-def _safe_complete_email_idempotency(plan: EmailIdempotencyPlan, *, email_message_id: str | None = None) -> None:
-    try:
-        complete_idempotency(plan, email_message_id=email_message_id)
-    except Exception:
-        logger.warning("Email idempotency complete failed", exc_info=True)
 
 
 def _safe_log_email_activity(
@@ -614,12 +584,12 @@ async def verify_email_activation(
 
     config = load_route_email_config()
     lookup_hash = hash_route_value(lookup_id, config)
-    plan = _safe_prepare_email_idempotency(
+    plan = prepare_idempotency(
         raw_key=request.headers.get("idempotency-key"),
         scope="auth.email.verify",
         user_id=None,
         recipient_hash=lookup_hash,
-        body={"lookup_id": lookup_id, "purpose": "email_activation"},
+        body={"lookup_id": lookup_id, "secret": secret, "purpose": "email_activation"},
         config=config,
     )
     if plan.replay_response is not None:
@@ -637,16 +607,19 @@ async def verify_email_activation(
             ),
             consumed_ip_hash=hash_route_value(client_ip(request), config),
             consumed_user_agent_hash=hash_route_value(user_agent(request), config),
+            **email_change_notice(config),
+            **idempotency_kwargs(plan),
         )
     except Exception:
-        logger.warning("Email activation consume failed; returning generic public response", exc_info=True)
+        logger.warning("Email activation consume failed")
 
     if row and db_bool(row.get("identity_changed")) and row.get("user_id"):
-        revoke_user_auth_state(str(row["user_id"]), reason="email_activation")
+        cleanup_committed_auth(str(row["user_id"]), reason="email_activation")
         _safe_log_email_activity(
             user_id=str(row["user_id"]),
             activity_type=ActivityType.USER_EMAIL_ACTIVATED,
-            details={"action": "email_activated", "user_email_id": row.get("user_email_id")},
+            details={"action": "email_activated", "user_email_id": row.get("user_email_id"),
+                     "notice_status": row.get("notice_status")},
             request=request,
             target_user_id=str(row["user_id"]),
         )
@@ -662,7 +635,6 @@ async def verify_email_activation(
             row.get("user_email_id"),
         )
 
-    _safe_complete_email_idempotency(plan, email_message_id=None)
     return generic_accepted_response()
 
 
@@ -727,7 +699,7 @@ async def forgot_password_link(
             details={"missing_fields": ["email_or_username"]},
         )
 
-    public_base_url(request)
+    origin = public_base_url(request)
     config = load_route_email_config()
     recipient_hash = hash_route_value(normalize_email(identifier), config)
     limited = _check_email_send_rate_limit(
@@ -739,12 +711,12 @@ async def forgot_password_link(
     if limited is not None:
         return limited
 
-    plan = _safe_prepare_email_idempotency(
+    plan = prepare_idempotency(
         raw_key=request.headers.get("idempotency-key"),
         scope="auth.password.forgot",
         user_id=None,
         recipient_hash=recipient_hash,
-        body={"identifier": normalize_email(identifier), "purpose": "password_reset"},
+        body={"identifier": identifier, "origin": origin, "purpose": "password_reset"},
         config=config,
     )
     if plan.replay_response is not None:
@@ -765,7 +737,7 @@ async def forgot_password_link(
             lookup_id=generated.lookup_id,
             token_hash=generated.token_hash,
             token_fingerprint=generated.token_fingerprint,
-            token_expires_at=generated.expires_at,
+            token_ttl_seconds=config.password_reset_token_ttl_seconds,
             email_message_id=f"em-{secrets.token_hex(16)}",
             provider=config.provider,
             provider_idempotency_key=f"password-reset-{generated.lookup_id}",
@@ -775,7 +747,7 @@ async def forgot_password_link(
         )
         email_message_id = row.get("email_message_id") if row else None
     except Exception:
-        logger.warning("Password reset enqueue failed; returning generic public response", exc_info=True)
+        logger.warning("Password reset enqueue failed")
 
     if row and row.get("user_id"):
         _safe_log_email_activity(
@@ -785,7 +757,6 @@ async def forgot_password_link(
             request=request,
             target_user_id=str(row["user_id"]),
         )
-    _safe_complete_email_idempotency(plan, email_message_id=email_message_id)
     return generic_accepted_response()
 
 
@@ -868,8 +839,7 @@ def _consume_password_reset_job(request: Request, new_password: str, lookup_id: 
 
     config = load_route_email_config()
     lookup_hash = hash_route_value(lookup_id, config)
-    password_binding_hash = hash_route_value(new_password, config)
-    plan = _safe_prepare_email_idempotency(
+    plan = prepare_idempotency(
         raw_key=request.headers.get("idempotency-key"),
         scope="auth.password.reset",
         user_id=None,
@@ -877,7 +847,8 @@ def _consume_password_reset_job(request: Request, new_password: str, lookup_id: 
         body={
             "lookup_id": lookup_id,
             "purpose": "password_reset",
-            "new_password_hash": password_binding_hash.hex() if password_binding_hash else None,
+            "secret": secret,
+            "new_password": new_password,
         },
         config=config,
     )
@@ -895,11 +866,10 @@ def _consume_password_reset_job(request: Request, new_password: str, lookup_id: 
             admin_token_hash=candidates["admin_password_reset"],
         )
     except Exception:
-        logger.warning("Password reset validation failed; returning generic public response", exc_info=True)
+        logger.warning("Password reset validation failed")
         proof = None
     purpose = proof.get("purpose") if proof and db_bool(proof.get("token_valid")) else None
     if purpose not in candidates:
-        _safe_complete_email_idempotency(plan, email_message_id=None)
         return generic_accepted_response()
 
     new_password_hash = hash_password(new_password)
@@ -912,12 +882,13 @@ def _consume_password_reset_job(request: Request, new_password: str, lookup_id: 
             new_password_hash=new_password_hash,
             consumed_ip_hash=hash_route_value(client_ip(request), config),
             consumed_user_agent_hash=hash_route_value(user_agent(request), config),
+            **idempotency_kwargs(plan),
         )
     except Exception:
-        logger.warning("Password reset consume failed; returning generic public response", exc_info=True)
+        logger.warning("Password reset consume failed")
 
     if row and db_bool(row.get("password_changed")) and row.get("user_id"):
-        revoke_user_auth_state(str(row["user_id"]), reason="password_reset")
+        cleanup_committed_auth(str(row["user_id"]), reason="password_reset")
         _safe_log_email_activity(
             user_id=str(row["user_id"]),
             activity_type=ActivityType.PASSWORD_RESET_CONSUMED,
@@ -926,7 +897,6 @@ def _consume_password_reset_job(request: Request, new_password: str, lookup_id: 
             target_user_id=str(row["user_id"]),
         )
 
-    _safe_complete_email_idempotency(plan, email_message_id=None)
     return generic_accepted_response()
 
 
@@ -1023,6 +993,8 @@ async def change_password(
         result = change_user_password(
             user_id=str(log_context.user_id),
             current_password=change_request.current_password,
+            session_binding=session_binding(str(log_context.user_id), claims),
+            auth_generation=claims["auth_generation"],
             new_password=change_request.new_password,
             username=getattr(log_context, "username", None),
         )
@@ -1041,12 +1013,7 @@ async def change_password(
         credential_proof_present=True,
     )
 
-    revocation_summary = revoke_user_auth_state_except_current(
-        str(log_context.user_id),
-        current_access_jti=current_access_jti,
-        current_family_id=current_family_id,
-        reason="password_change",
-    )
+    revocation_summary = cleanup_committed_auth(str(log_context.user_id), reason="password_change")
     _safe_log_email_activity(
         user_id=str(log_context.user_id),
         activity_type=ActivityType.PASSWORD_CHANGED,

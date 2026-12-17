@@ -16,8 +16,17 @@ GENERIC_ACCEPTED_BODY = {
 }
 
 
+@pytest.fixture
+def recent_sign_in():
+    import time
+    with patch("src.Util.JWT_Security.JWTTokenHandler.decode_access_token", return_value={
+        "auth_generation": 1, "session_id": "current", "family_id": "family", "auth_time": int(time.time()),
+    }):
+        yield
+
+
 @pytest.mark.asyncio
-async def test_authenticated_email_add_returns_generic_202(client, integration_env):
+async def test_authenticated_email_add_returns_generic_202(client, integration_env, recent_sign_in):
     response = await client.post(
         "/users/me/emails",
         data={"email": " Person@Example.COM "},
@@ -43,7 +52,7 @@ async def test_authenticated_email_list_exposes_only_owner_state(client, integra
 
 
 @pytest.mark.asyncio
-async def test_authenticated_email_resend_returns_generic_202(client, integration_env):
+async def test_authenticated_email_resend_returns_generic_202(client, integration_env, recent_sign_in):
     response = await client.post(
         "/users/me/emails/ue-123/resend",
         headers={"Authorization": "Bearer test-token", "Idempotency-Key": "idem-resend-1"},
@@ -111,6 +120,7 @@ async def test_activated_email_login_uses_existing_login_contract(client, integr
     user.username = "person"
     user.email = "person@example.com"
     user.user_type = "consumer"
+    user.auth_generation = 1
 
     project = MagicMock()
     project.id = "proj-1"
@@ -131,3 +141,14 @@ async def test_activated_email_login_uses_existing_login_contract(client, integr
 
     assert response.status_code == 200
     credentials_lookup.assert_called_once_with("Person@Example.COM", "SecureP@ss123")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "status"), [("invalid key", 400), ("valid-key", 503)])
+async def test_keyed_requests_cannot_fall_back_to_unprotected_enqueue(client, integration_env, key, status):
+    with patch("src.Util.email.route_support.db_email.get_email_idempotency", side_effect=ConnectionError), \
+         patch("src.routes.auth.db_email.enqueue_password_reset_link") as effect:
+        response = await client.post("/auth/password/forgot", json={"email_or_username": "unknown@example.test"},
+                                     headers={"Idempotency-Key": key})
+    assert response.status_code == status
+    effect.assert_not_called()

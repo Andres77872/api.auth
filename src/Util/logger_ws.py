@@ -7,6 +7,8 @@ LOG_TOKEN_REALM = os.environ.get("LOG_TOKEN_REALM")
 
 
 async def logger(payload: dict, realm: str, collection: str):
+    if not LOG_TOKEN_USER or not LOG_TOKEN_REALM or os.getenv("APP_ENV", "").lower() in {"test", "dev", "development", "local"}:
+        return
     url = 'https://log.arz.ai'
     headers = {
         'X-token-user': LOG_TOKEN_USER,
@@ -17,4 +19,4 @@ async def logger(payload: dict, realm: str, collection: str):
                                headers=headers,
                                json={'data': payload}) as res:
             if res.status != 202:
-                print(res)
+                raise RuntimeError("Access logger did not accept the request")

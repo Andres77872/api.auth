@@ -38,6 +38,8 @@ async def test_oversized_real_webhook_stops_before_verification_or_disabled_gate
     with patch.object(module, seam) as business_work:
         response = await client.post(path, content=chunks(), headers=headers)
     assert response.status_code == 413
+    assert response.headers['referrer-policy'] == 'no-referrer'
+    assert response.headers['cache-control'] == 'no-store'
     assert response.json()["error"]["code"] == "VAL_3010"
     business_work.assert_not_called()
     assert yielded == (0 if declared else MAX_REQUEST_BODY_BYTES + 64 * 1024)

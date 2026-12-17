@@ -150,6 +150,7 @@ def _user(user_id: str = "usr-workspace-1", email: str = "member@acme.example"):
         user_hash=f"uh-{user_id}",
         username=user_id,
         email=email,
+        auth_generation=1,
         user_type="consumer",
         is_active=True,
     )
@@ -203,7 +204,7 @@ def _authenticated_session(db):
     from src.Util import auth_lifecycle
 
     user = SimpleNamespace(
-        id=LINK_USER_ID, user_hash=LINK_USER_HASH, username="link-user", user_type="consumer", is_active=True
+        id=LINK_USER_ID, user_hash=LINK_USER_HASH, username="link-user", auth_generation=1, user_type="consumer", is_active=True
     )
     project = _project()
     group = SimpleNamespace(id="grp-workspace", group_name="Workspace Members")

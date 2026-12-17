@@ -33,11 +33,17 @@ declare -A REAL_DB_ONLY_TARGETS=(
   ["tests/integration/test_slice24_real_default_groups.py"]=1
   ["tests/integration/test_oauth_real_db.py"]=1
   ["tests/integration/test_billing_real_db.py"]=1
+  ["tests/integration/test_billing_delivery_ledger_real_db.py"]=1
+  ["tests/integration/test_billing_subscription_read_order_real_db.py"]=1
+  ["tests/integration/test_billing_concurrent_writes_real_db.py"]=1
+  ["tests/integration/test_billing_group_access_check_real_db.py"]=1
+  ["tests/integration/test_billing_subscription_slot_real_db.py"]=1
   ["tests/integration/test_billing_scope_real_db.py"]=1
   ["tests/integration/test_api_key_procedures_real_db.py"]=1
   ["tests/integration/test_permission_resolution_real_db.py"]=1
   ["tests/integration/test_patreon_real_db.py"]=1
   ["tests/integration/test_password_reset_tokens_real_db.py"]=1
+  ["tests/integration/test_email_delivery_real_db.py"]=1
   ["tests/integration/test_password_work_real_redis.py"]=1
 )
 

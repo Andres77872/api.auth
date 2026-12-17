@@ -23,7 +23,7 @@ ENV_EXAMPLE = ROOT / ".env.example"
 ORIGIN_CONSUMERS = (
     "src/main.py",
     "src/middleware/request_validation.py",
-    "src/Util/email/route_support.py",
+    "src/middleware/body_limit.py",
 )
 DEAD_KEY_FILES = (
     ".env.example",
@@ -151,6 +151,12 @@ def test_allowed_origins_fallback_has_a_single_source_of_truth():
     ]
 
     assert offenders == []
+
+
+def test_link_destinations_have_no_implicit_cors_fallback():
+    source = (ROOT / "src/Util/email/route_support.py").read_text(encoding="utf-8")
+    assert not _imports_origin_constant(source)
+    assert [ast.literal_eval(arg) for arg in _allowed_origins_defaults(source)] == [""]
 
 
 def test_allowed_origins_guard_rejects_a_module_private_origin_copy():

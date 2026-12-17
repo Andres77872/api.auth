@@ -20,6 +20,7 @@ def _make_user():
     user.username = "e2euser"
     user.email = "e2e@example.com"
     user.user_type = "consumer"
+    user.auth_generation = 1
     user.is_active = True
     return user
 

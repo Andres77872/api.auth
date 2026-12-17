@@ -224,11 +224,13 @@ for provisioning and backup requirements.
 | `user_emails` | Authoritative account email identity + lifecycle (`pending`/`activated`/`removed`/`suppressed`); uniqueness enforced via VIRTUAL generated columns |
 | `user_email_link_tokens` | Hash-only split (`lookup_id.secret`) link tokens for activation / password reset / admin reset; only `BINARY(32)` HMAC hashes stored |
 | `email_messages` | Durable transactional-auth outbox (delivery ledger); claimed by the worker with `FOR UPDATE SKIP LOCKED` |
-| `email_delivery_attempts` | Append-only sanitized worker/provider attempt + webhook-event ledger |
+| `email_delivery_attempts` | One numbered attempt per reservation with a repeatable result |
+| `email_provider_events` | Verified delivery receipts, correlation, duplicate counts and review status |
+| `email_recipient_controls` | Serialization by recipient digest for issuance, dispatch and suppression |
 | `email_suppressions` | Hashed suppression ledger for hard bounces / complaints / manual blocks (no plaintext recipient) |
 | `email_idempotency_keys` | Durable replay authority for public/authenticated send + consume flows |
 | `email_template_catalog` | One row per template code: purpose, allowed/required variables, built-in/dynamic flag, enabled state, revision, disabled audit metadata |
-| `email_templates` | Versioned subject/html/text bodies for cataloged templates; active version resolved by the worker immediately before send |
+| `email_templates` | Versioned subject, HTML and text. The outbox pins the version and content digest at admission. |
 
 ---
 
@@ -455,7 +457,7 @@ for provisioning and backup requirements.
 | `sp_get_activity_context` | Procedure | Get current context (debug) |
 | `fn_get_context_user_id` | Function | Helper function for context resolution |
 
-### Email Activation (`14_email_activation.sql`) - 28 Procedures
+### Email Activation (`14_email_activation.sql`) - 34 Procedures
 
 Stored procedures own all email lifecycle state transitions; Python `db_email`
 wrappers call them positionally. Procedures never accept or store token secrets —
@@ -474,8 +476,11 @@ callers pass `lookup_id` plus an app-computed `BINARY(32)` HMAC `token_hash`.
 | `sp_consume_password_reset_token` | Atomically consume reset/admin-reset proof and update the password hash; do not expose raw token material |
 | `sp_claim_email_messages` | Worker batch claim with `FOR UPDATE SKIP LOCKED` + lease + suppression flag |
 | `sp_finalize_email_message` | Apply sent/retry/dead-letter outcome, backoff, and terminal payload purge |
-| `sp_record_email_delivery_attempt` | Append a sanitized delivery attempt row |
-| `sp_apply_email_provider_event` | Dedupe provider webhooks; update delivery state; upsert suppression and flip `user_emails` to `suppressed` on bounce/complaint |
+| `sp_begin_email_dispatch` | Check lease, proof, channel and template, then open the attempt |
+| `sp_recover_email_dispatches` | Separate in-flight timeouts from reclaimable reservations |
+| `sp_receive_email_provider_event` | Persist the receipt before acknowledging it |
+| `sp_email_suppress_recipient` | Apply an incident or transport suppression in the caller's transaction |
+| `sp_apply_email_provider_event` | Correlate and apply one pending signed event and its suppression effects |
 | `sp_email_idempotency_begin` / `_complete` / `_get` | Durable idempotency lifecycle |
 | `sp_email_retention_purge` | Redact payloads + recipient PII, delete expired tokens, strip old attempts, expire idempotency keys (run by the worker on a cadence) |
 | `sp_anonymize_user_email_data` | GDPR erasure of a user's email PII while preserving non-PII evidence |
@@ -488,7 +493,7 @@ definition. Additional authoritative procedure families are:
 | `13_api_keys.sql` | 9 | API-key lifecycle and validation |
 | `15_external_accounts.sql` | 5 | External identity linking |
 | `16_patreon_entitlements.sql` | 21 | Patreon link/entitlement facts |
-| `17_billing_provider_facts.sql` | 17 | Provider-neutral billing facts |
+| `17_billing_provider_facts.sql` | 24 | Provider-neutral billing facts |
 | `18_billing_groups.sql` | 28 | Billing groups, catalog, credentials, and session-plan resolution |
 
 ---
@@ -607,12 +612,15 @@ definition. Additional authoritative procedure families are:
 | `trg_after_ugpgr_update` | `user_group_project_group_roles` | UPDATE | `role_removed` |
 | `trg_after_ugpgr_delete` | `user_group_project_group_roles` | DELETE | `role_removed` |
 
-### Email Activation Triggers (`04_email_activation_triggers.sql`) - 8 Triggers
+### Email Activation Triggers (`04_email_activation_triggers.sql`) - 12 Triggers
 
 Guard rails and activity logging for the transactional-auth email lifecycle
 (`user_emails`, `user_email_link_tokens`, `email_messages`). See the schema file
 for the exact trigger set; together with the stored procedures they keep
 payload-purge timing, status transitions, and email activity events consistent.
+`trg_user_role_generation` increments the account generation and clears the
+preserved login on each actual change of user type. Access, refresh and pending
+links therefore lose their old authority even if Redis cleanup is interrupted.
 `trg_email_messages_after_insert` records `email_message_enqueued` and
 `trg_email_messages_after_update` records `email_message_dead_lettered` when a
 message moves to `dead`.
@@ -735,12 +743,12 @@ as a known schema/runtime gap before enabling billing activity persistence.
 - **Database**: MySQL 8.0+
 - **Character Set**: utf8mb4
 - **Collation**: utf8mb4_unicode_ci
-- **Tables**: 89 CREATE TABLE declarations (including the OAuth issuer registry, versioned client-resource bindings, local MCP settings and tool policies)
+- **Tables**: 91 CREATE TABLE declarations (including the OAuth issuer registry, versioned client-resource bindings, local MCP settings and tool policies)
 - **Indexes**: 77 explicit `CREATE INDEX` / `CREATE UNIQUE INDEX` statements
-- **Stored Procedures**: 332
+- **Stored Procedures**: 338
 - **Functions**: 1
 - **Views**: 18
-- **Triggers**: 143 total, including 19 group-scope coordination triggers
+- **Triggers**: 148 total, including 19 group-scope coordination triggers
 - **Activity Types**: 100 seeded (including 21 provider-agnostic `oauth_*` rows, `act-cat-107` to `act-cat-127`); 16 billing IDs reserved in runtime but not yet seeded
 
 ---

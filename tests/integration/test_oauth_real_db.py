@@ -96,6 +96,7 @@ def cleanup(real_db_conn):
         for user_id in created["users"]:
             cursor.execute("DELETE FROM user_external_accounts WHERE user_id = %s", (user_id,))
             cursor.execute("DELETE FROM user_group_members WHERE user_id = %s", (user_id,))
+            cursor.execute("DELETE FROM user_emails WHERE user_id = %s", (user_id,))
             cursor.execute("DELETE FROM users WHERE id = %s", (user_id,))
     real_db_conn.commit()
 
@@ -223,7 +224,12 @@ def test_triggers_fail_closed_on_activation_endpoints_and_namespace(chain, clean
 
 
 def test_provisioning_group_comes_from_the_binding_not_from_the_caller(chain, cleanup, settings, real_db_conn):
+    from src.Util.email.config import load_email_config
+    from src.Util.email.security import hash_email
     built, unrelated = chain
+    address = "test-" + secrets.token_hex(8) + "@example.test"
+    delivery = hash_email(address, pepper=load_email_config().hash_pepper_bytes)
+    external = hash_email(address, pepper=b"external-domain")
     project_id, project_hash, group_id = _ids(built)
     with _real_db():
         connection_id, _ = _connection(cleanup)
@@ -235,12 +241,17 @@ def test_provisioning_group_comes_from_the_binding_not_from_the_caller(chain, cl
             user_id=user_id, user_hash=f"uh-{secrets.token_hex(8)}", username=f"oauth_{secrets.token_hex(4)}",
             password_hash="oauth-disabled-x", external_account_id=f"uea-{secrets.token_hex(8)}", provider="google",
             provider_sub_hash=secrets.token_bytes(32), provider_sub_fingerprint="fp0123456789",
+            provider_email_hash=external, delivery_hash=delivery, provider_email_masked="t***@example.test",
+            email_normalized=address, user_email_id="uem-" + secrets.token_hex(8),
             user_group_id=unrelated["id"],  # a caller asserting some other group
             identity_namespace="google", connection_id=connection_id, binding_id=binding_id,
         )
     with real_db_conn.cursor() as cursor:
         cursor.execute("SELECT user_group_id FROM user_group_members WHERE user_id = %s", (user_id,))
         memberships = [row["user_group_id"] for row in cursor.fetchall()]
+        cursor.execute("SELECT e.email_hash, a.provider_email_hash FROM user_emails e "
+                       "JOIN user_external_accounts a ON e.user_id=a.user_id WHERE e.user_id=%s", (user_id,))
+        assert cursor.fetchone() == {"email_hash": delivery, "provider_email_hash": external}
     assert memberships == [group_id]
 
 

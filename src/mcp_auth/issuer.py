@@ -299,6 +299,9 @@ class Issuer(AuthorizationServer):
         if (
             revoked
             or family.get("status") != "active"
+            or not grant.get("auth_generation")
+            or family.get("auth_generation") != grant.get("auth_generation")
+            or family.get("session_id") != grant.get("session_id")
             or family.get("scope") != session_scope
             or family.get("user_hash") != grant["user_hash"]
             or (session_scope == "project" and family.get("project_hash") != grant["project_hash"])
@@ -308,6 +311,9 @@ class Issuer(AuthorizationServer):
             {
                 "user_hash": grant["user_hash"],
                 "user_id": family["user_id"],
+                "session_id": family["session_id"],
+                "family_id": family_id,
+                "auth_generation": family["auth_generation"],
                 "scope": "project",
                 "project_hash": grant["project_hash"],
             },
@@ -358,6 +364,8 @@ class Issuer(AuthorizationServer):
                 grant_id=grant.get("grant_id"),
                 auth_time=grant.get("auth_time"),
                 session_id=grant.get("session_id"),
+                family_id=grant.get("family_id"),
+                auth_generation=grant.get("auth_generation"),
             )
         return identity, context
 

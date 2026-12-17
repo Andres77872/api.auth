@@ -22,6 +22,7 @@ def _make_user(user_type="consumer", user_id="1", user_hash="usr-test-001",
     u.username = username
     u.email = email
     u.user_type = user_type
+    u.auth_generation = 1
     u.is_active = True
     return u
 
@@ -83,7 +84,7 @@ async def test_switch_project_valid(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": current_project.id, "project_hash": current_project.project_hash, "project_name": current_project.project_name},
             groups=[group.group_name],
             permissions=[],
@@ -127,7 +128,7 @@ async def test_switch_project_rejects_refresh_token_as_access_credential(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": current_project.id, "project_hash": current_project.project_hash, "project_name": current_project.project_name},
             groups=[group.group_name],
             permissions=[],
@@ -159,7 +160,7 @@ async def test_switch_project_not_found(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": current_project.id, "project_hash": current_project.project_hash, "project_name": current_project.project_name},
             groups=[group.group_name],
             permissions=[],
@@ -196,7 +197,7 @@ async def test_switch_project_access_denied(
     group = _make_group()
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
+            user={"auth_generation": 1, "id": user.id, "user_hash": user.user_hash, "username": user.username, "user_type": user.user_type},
             project={"id": current_project.id, "project_hash": current_project.project_hash, "project_name": current_project.project_name},
             groups=[group.group_name],
             permissions=[],

@@ -138,8 +138,9 @@ def test_explicit_development_and_test_allow_trusted_http(monkeypatch, environme
     assert public_base_url(_Req("http://localhost:5000/")) == "http://localhost:5000"
 
 
-def test_production_never_uses_the_builtin_development_allowlist(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "production")
+@pytest.mark.parametrize("environment", ["development", "test", "production"])
+def test_email_never_uses_the_builtin_cors_allowlist(monkeypatch, environment):
+    monkeypatch.setenv("APP_ENV", environment)
     monkeypatch.delenv("ALLOWED_ORIGINS")
     with pytest.raises(HTTPException) as error:
         public_base_url(_Req("https://auth-ui.arz.ai/"))

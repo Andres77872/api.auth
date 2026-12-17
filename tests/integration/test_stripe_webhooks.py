@@ -15,6 +15,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from tests.helpers import stripe_subscriptions
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WEBHOOK_ROOT = ROOT / "tests" / "fixtures" / "stripe" / "webhooks"
@@ -57,7 +59,8 @@ def stored_group_credentials(monkeypatch):
     monkeypatch.setattr(module, "resolve_user_billing_group", lambda **_: None)
     monkeypatch.setattr(module, "resolve_event_scope", lambda **_: None)
     monkeypatch.setattr(module, "record_webhook_delivery", lambda **_: {"delivery_status": "accepted"})
-    monkeypatch.setattr(module, "_DELIVERY_MEMORY_LEDGER", set())
+    # What the Stripe API returns when the route reads a subscription.
+    return stripe_subscriptions.install(monkeypatch)
 
 
 @asynccontextmanager
@@ -147,8 +150,19 @@ async def test_valid_unsupported_event_is_accepted_as_noop_without_mutation(monk
 
 @pytest.mark.asyncio
 async def test_duplicate_webhook_replay_is_idempotent_and_does_not_repeat_side_effects(monkeypatch):
+    from tests.integration.test_stripe_webhook_delivery_ledger import FakeDeliveryLedger
+
     monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
+    route_module = _future_route_module()
+    ledger = FakeDeliveryLedger()
+    observed: list[dict[str, Any]] = []
+    monkeypatch.setattr(route_module, "record_webhook_delivery", ledger.record)
+    monkeypatch.setattr(route_module, "mark_webhook_delivery", ledger.mark)
+    monkeypatch.setattr(route_module, "resolve_user_billing_group", lambda **_: {"user_id": "usr-1", "project_id": "prj-1", "billing_group_id": "bg-1"})
+    monkeypatch.setattr(route_module, "upsert_customer", lambda **_: {"customer_id": "bcust-1"})
+    monkeypatch.setattr(route_module, "observe_subscription", lambda **kwargs: observed.append(kwargs) or {"subscription_id": kwargs["subscription_id"]})
+    monkeypatch.setattr(route_module, "_invalidate_user_sessions", lambda *_args, **_kwargs: None)
     raw = _raw_fixture("invoice_paid.json")
     headers = _headers("invoice_paid.json")
     async with _webhook_client() as client:
@@ -160,18 +174,25 @@ async def test_duplicate_webhook_replay_is_idempotent_and_does_not_repeat_side_e
     # The first delivery is processed; the replay is recognised and short-circuited.
     assert first.json()["status"] != "duplicate_replay_accepted"
     assert replay.json() == {"success": True, "status": "duplicate_replay_accepted"}
+    assert len(observed) == 1, "the replay must not write the fact again"
+    assert ledger.only_row()["status"] == "replay"
     _assert_no_session_or_raw_provider_leaks(replay, context="duplicate replay")
 
 
 @pytest.mark.asyncio
-async def test_resync_required_webhook_persists_refs_and_enqueues_typed_subscription_job(monkeypatch):
+async def test_failed_invoice_stores_the_state_stripe_returns_with_encrypted_refs_and_no_job(monkeypatch, stored_group_credentials):
+    """`invoice.payment_failed` used to be stored as `past_due`, incomplete, with a job to learn the real state."""
+
     monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
+    monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")
     route_module = _future_route_module()
     monkeypatch.setenv("BILLING_ID_HMAC_SECRET", "fixture-only-billing-hmac-key")
     monkeypatch.setenv("BILLING_PROVIDER_REF_ENCRYPTION_KEY", "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
     monkeypatch.setenv("BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID", "fixture-v1")
-    captured: dict[str, Any] = {"observe": {}, "job": {}}
+    captured: dict[str, Any] = {"observe": {}, "jobs": []}
+    # Stripe retries the payment for days: the subscription is still `active` when the first failure arrives.
+    stored_group_credentials.set(stripe_subscriptions.fixture_subscription(status="active"))
 
     monkeypatch.setattr(route_module, "resolve_user_billing_group", lambda **_: {"user_id": "usr-1", "project_id": "prj-1", "billing_group_id": "bg-1"})
     monkeypatch.setattr(route_module, "resolve_event_scope", lambda **_: None)
@@ -181,14 +202,10 @@ async def test_resync_required_webhook_persists_refs_and_enqueues_typed_subscrip
 
     def _observe(**kwargs: Any):
         captured["observe"] = kwargs
-        return {"subscription_id": kwargs["subscription_id"]}
-
-    def _enqueue(**kwargs: Any):
-        captured["job"] = kwargs
-        return {"job_id": kwargs["job_id"]}
+        return {"subscription_id": kwargs["subscription_id"], "applied": 1}
 
     monkeypatch.setattr(route_module, "observe_subscription", _observe)
-    monkeypatch.setattr(route_module, "enqueue_sync_job", _enqueue)
+    monkeypatch.setattr(route_module, "enqueue_sync_job", lambda **kwargs: captured["jobs"].append(kwargs))
 
     async with _webhook_client() as client:
         response = await client.post(
@@ -198,14 +215,15 @@ async def test_resync_required_webhook_persists_refs_and_enqueues_typed_subscrip
         )
 
     assert response.status_code == 200
+    assert [read["subscription_id"] for read in stored_group_credentials.reads] == [stripe_subscriptions.FIXTURE_SUBSCRIPTION_ID]
+    assert captured["observe"]["normalized_status"] == "active"
+    assert captured["observe"]["is_complete"] is True and captured["observe"]["requires_resync"] is False
     assert captured["observe"]["customer_id"] == "bcust-1"
     assert captured["observe"]["provider_subscription_id_ciphertext"]
     assert captured["observe"]["provider_subscription_id_hmac"]
     assert captured["observe"]["provider_ref_key_id"]
-    assert captured["job"]["job_type"] == "subscription"
-    assert captured["job"]["billing_group_id"] == "bg-1"
-    assert captured["job"]["subscription_id"] == captured["observe"]["subscription_id"]
-    _assert_no_session_or_raw_provider_leaks(response, context="typed subscription resync")
+    assert captured["jobs"] == [], "the state was read from Stripe; there is nothing left for a job to learn"
+    _assert_no_session_or_raw_provider_leaks(response, context="failed invoice")
 
 
 def _stale_signature(route_module, raw_body: bytes, *, age_seconds: int = 3600) -> str:

@@ -424,7 +424,8 @@ async def test_health_reports_database_outage_as_unhealthy(
 async def test_removing_an_unknown_email_is_404(db):
     db.cursor.return_value.callproc.side_effect = _signal("Email row does not exist for user")
     with patch("src.Util.decorators.validate_session", return_value=_session()), \
-         patch.object(users_routes, "_revoke_other_sessions_for_email_change") as revoke_sessions:
+         patch.object(users_routes, "email_change_authority", return_value={"auth_generation": 1, "session_binding": bytes(32)}), \
+         patch.object(users_routes, "cleanup_committed_auth") as revoke_sessions:
         async with _client(users_routes.router) as client:
             response = await client.delete("/users/me/emails/uem-unknown", headers=BEARER)
 

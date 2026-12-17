@@ -7,6 +7,8 @@ The SDK mapping follows the SDD design and live Context7 docs for
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Any, Mapping
 
 import resend
@@ -52,6 +54,8 @@ class ResendProvider:
         # Direct unit construction is allowed when the runtime is configured for
         # fake/disabled delivery.  If the active runtime config selects Resend in
         # tests without explicit opt-in, constructing the real provider is unsafe.
+        if os.getenv("APP_ENV", "").strip().lower() in {"development", "dev", "local"}:
+            raise EmailConfigError("development delivery requires Mailpit")
         try:
             config = load_email_config(validate_real_send_guard=False)
         except EmailConfigError:
@@ -85,11 +89,13 @@ class ResendProvider:
             response = resend.Emails.send(params=params, options=options)
         except Exception as exc:
             metadata = self._sanitize_exception_metadata(exc)
-            logger.error("Resend email send failed: %s", metadata.get("error", "provider error"))
+            status = str(getattr(exc, "code", ""))
+            logger.error("Resend email send failed")
             raise EmailProviderError(
                 "Resend provider send failed",
                 metadata=metadata,
-                retryable=True,
+                retryable=status == "429",
+                uncertain=not (status.startswith("4") and status not in {"408", "409"}),
             ) from exc
 
         provider_message_id = str(response.get("id") or "") if isinstance(response, dict) else ""
@@ -107,19 +113,15 @@ class ResendProvider:
 
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> list[dict[str, Any]]:
         if not self.webhook_secret:
-            raise WebhookVerificationError("missing Resend webhook secret")
+            raise EmailConfigError("Email webhook verification unavailable")
+        verifier = Webhook(self.webhook_secret)
         try:
-            verified = Webhook(self.webhook_secret).verify(raw_body, headers)
-        except SvixWebhookVerificationError as exc:
-            raise WebhookVerificationError("invalid Resend webhook signature") from exc
-        except Exception as exc:
-            raise WebhookVerificationError("invalid Resend webhook signature") from exc
-
-        if isinstance(verified, list):
-            return [event for event in verified if isinstance(event, dict)]
-        if isinstance(verified, dict):
-            return [verified]
-        return [{"event": verified}]
+            verified = verifier.verify(raw_body, headers)
+        except (SvixWebhookVerificationError, ValueError, UnicodeError):
+            raise WebhookVerificationError("Invalid webhook signature") from None
+        if not isinstance(verified, dict):
+            raise WebhookVerificationError("Expected a single signed event")
+        return [verified]
 
     def health_check(self) -> dict[str, Any]:
         ready = bool(self.api_key)
@@ -141,4 +143,8 @@ def verify_resend_webhook(raw_body: bytes, headers: Mapping[str, str]) -> list[d
         webhook_secret=config.resend_webhook_secret,
         enforce_runtime_guard=False,
     )
-    return provider.verify_webhook(raw_body, headers)
+    events = provider.verify_webhook(raw_body, headers)
+    # The SDK verifies a five-minute window. Configuration may tighten it.
+    if abs(time.time() - int(headers["svix-timestamp"])) > config.resend_webhook_tolerance_seconds:
+        raise WebhookVerificationError("Invalid webhook timestamp")
+    return events

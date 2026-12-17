@@ -14,6 +14,7 @@ import logging
 from src.middleware.error_handler import register_exception_handlers
 from src.middleware.auth_context import AuthContextMiddleware
 from src.middleware.api_audit import APIAuditMiddleware
+from src.middleware.log_privacy import ReferrerPolicy, SafeAccessLog
 from src.middleware.request_validation import RequestValidationMiddleware
 from src.middleware.body_limit import RequestBodyLimitMiddleware
 from src.routes import (
@@ -36,6 +37,7 @@ from starlette.concurrency import run_in_threadpool
 
 # Use INFO for the API unless the host already configured logging.
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("uvicorn.access").addFilter(SafeAccessLog())
 
 # The OpenAPI description is src/README.md, resolved relative to this file so
 # the app does not depend on the working directory it is started from.
@@ -161,6 +163,7 @@ app.add_middleware(APIAuditMiddleware)
 app.add_middleware(AuthContextMiddleware)
 
 # Bound actual bytes before authentication, audit, parsers, and webhook readers.
+app.add_middleware(ReferrerPolicy)
 app.add_middleware(RequestBodyLimitMiddleware, allowed_origins=ALLOWED_ORIGINS)
 
 

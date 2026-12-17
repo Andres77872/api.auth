@@ -64,6 +64,7 @@ def apply_reject_cors_headers(scope: Scope, response: Response, allowed_origins:
 def payload_too_large_response(scope: Scope, allowed_origins: Sequence[str] | None = None) -> JSONResponse:
     response = JSONResponse(
         status_code=413,
+        headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"},
         content=build_error_response(ValidationError("Request payload is too large", ErrorCode.INVALID_LENGTH)),
     )
     apply_reject_cors_headers(scope, response, configured_origins() if allowed_origins is None else allowed_origins)

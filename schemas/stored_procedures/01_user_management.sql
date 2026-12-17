@@ -54,7 +54,7 @@ BEGIN
         LIMIT 1;
     END IF;
 
-    SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, is_active
+    SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, is_active, auth_generation
     FROM v_users
     WHERE id = v_resolved_user_id
       AND is_active = 1;
@@ -73,7 +73,7 @@ END$$
 DROP PROCEDURE IF EXISTS sp_get_user_by_id$$
 CREATE PROCEDURE sp_get_user_by_id(IN p_user_id VARCHAR(64))
 BEGIN
-    SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active
+    SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active, auth_generation, preserved_session
     FROM v_users WHERE id = p_user_id AND is_active = 1;
 END$$
 
@@ -81,10 +81,10 @@ DROP PROCEDURE IF EXISTS sp_get_user_by_hash$$
 CREATE PROCEDURE sp_get_user_by_hash(IN p_user_hash VARCHAR(255), IN p_include_inactive TINYINT)
 BEGIN
     IF p_include_inactive = 1 THEN
-        SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active
+        SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active, auth_generation, preserved_session
         FROM v_users WHERE user_hash = p_user_hash;
     ELSE
-        SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active
+        SELECT id, user_hash, username, email, password_hash, user_type, role_id, created_at, last_login, updated_at, is_active, auth_generation, preserved_session
         FROM v_users WHERE user_hash = p_user_hash AND is_active = 1;
     END IF;
 END$$
@@ -175,9 +175,15 @@ BEGIN
 END$$
 
 DROP PROCEDURE IF EXISTS sp_update_password_hash$$
-CREATE PROCEDURE sp_update_password_hash(IN p_user_id VARCHAR(64), IN p_new_password_hash VARCHAR(255))
+CREATE PROCEDURE sp_update_password_hash(
+    IN p_user_id VARCHAR(64), IN p_expected_hash VARCHAR(255),
+    IN p_generation BIGINT UNSIGNED, IN p_new_password_hash VARCHAR(255)
+)
 BEGIN
-    UPDATE users SET password_hash = p_new_password_hash, updated_at = NOW() WHERE id = p_user_id;
+    -- Updating the cost of a hash cannot overwrite a concurrent credential change.
+    UPDATE users SET password_hash = p_new_password_hash, updated_at = UTC_TIMESTAMP()
+    WHERE id = p_user_id AND is_active AND auth_generation = p_generation
+      AND BINARY password_hash = BINARY p_expected_hash;
     SELECT ROW_COUNT() as rows_affected;
 END$$
 
@@ -185,17 +191,22 @@ DROP PROCEDURE IF EXISTS sp_change_user_password_if_hash_matches$$
 CREATE PROCEDURE sp_change_user_password_if_hash_matches(
     IN p_user_id VARCHAR(64),
     IN p_expected_password_hash VARCHAR(255),
-    IN p_new_password_hash VARCHAR(255)
+    IN p_new_password_hash VARCHAR(255),
+    IN p_generation BIGINT UNSIGNED,
+    IN p_binding BINARY(32)
 )
 BEGIN
+    DECLARE v_changed INT DEFAULT 0;
     UPDATE users
     SET password_hash = p_new_password_hash,
-        updated_at = NOW()
-    WHERE id = p_user_id
-      AND is_active = TRUE
-      AND password_hash = p_expected_password_hash;
-
-    SELECT ROW_COUNT() AS rows_affected;
+        auth_generation = auth_generation + 1, preserved_session = p_binding,
+        auth_cleanup_after = UTC_TIMESTAMP(), auth_cleanup_attempts = 0,
+        updated_at = UTC_TIMESTAMP()
+    WHERE id = p_user_id AND is_active = TRUE
+      AND (auth_generation = p_generation OR (p_binding IS NOT NULL AND preserved_session = p_binding))
+      AND BINARY password_hash = BINARY p_expected_password_hash;
+    SET v_changed = ROW_COUNT();
+    SELECT v_changed AS rows_affected, auth_generation FROM users WHERE id=p_user_id;
 END$$
 
 -- ===================================================================================
@@ -206,7 +217,10 @@ DROP PROCEDURE IF EXISTS sp_delete_user$$
 CREATE PROCEDURE sp_delete_user(IN p_user_id VARCHAR(64))
 BEGIN
     DECLARE v_users_affected INT DEFAULT 0;
-    UPDATE users SET is_active = 0, updated_at = NOW() WHERE id = p_user_id AND is_active = 1;
+    UPDATE users SET is_active = 0, updated_at = UTC_TIMESTAMP(),
+        auth_generation = auth_generation + 1, preserved_session = NULL,
+        auth_cleanup_after = UTC_TIMESTAMP(), auth_cleanup_attempts = 0
+    WHERE id = p_user_id AND is_active = 1;
     -- Report the users row, not the memberships: a user without active group
     -- memberships is still deactivated (1 = deleted, 0 = unknown or already inactive).
     SET v_users_affected = ROW_COUNT();
@@ -440,7 +454,10 @@ END$$
 DROP PROCEDURE IF EXISTS sp_set_user_status$$
 CREATE PROCEDURE sp_set_user_status(IN p_user_id VARCHAR(64), IN p_is_active BOOLEAN)
 BEGIN
-    UPDATE users SET is_active = p_is_active, updated_at = NOW() WHERE id = p_user_id;
+    UPDATE users SET is_active = p_is_active, updated_at = UTC_TIMESTAMP(),
+        auth_generation = auth_generation + 1, preserved_session = NULL,
+        auth_cleanup_after = UTC_TIMESTAMP(), auth_cleanup_attempts = 0
+    WHERE id = p_user_id AND is_active <> p_is_active;
     SELECT ROW_COUNT() as rows_affected;
 END$$
 

@@ -118,7 +118,7 @@ def _create_user_in_test_db(conn, username, password, user_type="consumer"):
             (user_id, user_hash, username, hashed_pw, user_type),
         )
     conn.commit()
-    return {"id": user_id, "user_hash": user_hash, "username": username, "email": None}
+    return {"auth_generation": 1, "id": user_id, "user_hash": user_hash, "username": username, "email": None}
 
 
 def _create_user_group_in_test_db(conn, group_name, description="Test group"):
@@ -204,6 +204,7 @@ def _create_session_in_redis(r, user, project, access_token=None):
     with patch("src.Util.auth_lifecycle.redis_client", r):
         pair = issue_project_token_pair(
             user={
+                "auth_generation": user["auth_generation"],
                 "id": user["id"],
                 "user_hash": user["user_hash"],
                 "username": user["username"],

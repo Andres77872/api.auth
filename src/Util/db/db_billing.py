@@ -445,7 +445,13 @@ def record_webhook_delivery(
     status: str | None,
     sanitized_metadata: JsonParam = None,
 ) -> dict[str, Any] | None:
-    """Call `sp_billing_webhook_delivery_record` for per-group provider idempotency."""
+    """Call `sp_billing_webhook_delivery_record` for per-group provider idempotency.
+
+    The row says what to do with this delivery: `delivery_status` is `accepted` (process
+    it) or `replay`; a replay with `in_progress` set is still being processed by another
+    delivery of the same event. Report the outcome of an accepted delivery with
+    `mark_webhook_delivery`.
+    """
 
     return _callproc_one(
         "sp_billing_webhook_delivery_record",
@@ -462,6 +468,21 @@ def record_webhook_delivery(
             _json_param(sanitized_metadata),
         ],
         context=f"record_webhook_delivery(provider={provider}, billing_group_id={billing_group_id}, event_type={event_type})",
+        commit=True,
+    )
+
+
+def mark_webhook_delivery(*, delivery_id: str, status: str, reason: str | None = None) -> dict[str, Any] | None:
+    """Call `sp_billing_webhook_delivery_mark` with how an accepted delivery ended.
+
+    `status` is `processed`, `ignored`, `resync_required` or `failed`. `reason` is a fixed
+    code chosen by the caller, never provider data.
+    """
+
+    return _callproc_one(
+        "sp_billing_webhook_delivery_mark",
+        [delivery_id, status, reason],
+        context=f"mark_webhook_delivery(delivery_id={delivery_id}, status={status})",
         commit=True,
     )
 
@@ -571,7 +592,12 @@ def record_purchase_event(
     reason: str | None,
     safe_metadata: JsonParam = None,
 ) -> dict[str, Any] | None:
-    """Call `sp_billing_purchase_event_record` without product-owned mutations."""
+    """Call `sp_billing_purchase_event_record` without product-owned mutations.
+
+    The procedure never moves a purchase backwards (a late `paid` does not replace a
+    refund). The row's `applied` is 0 for such a discarded observation and
+    `purchase_status` is the status stored after the call.
+    """
 
     return _callproc_one(
         "sp_billing_purchase_event_record",
@@ -1213,6 +1239,7 @@ __all__ = [
     "list_billing_groups",
     "list_catalog_for_group",
     "list_catalog_for_project",
+    "mark_webhook_delivery",
     "observe_subscription",
     "resolve_event_scope",
     "resolve_user_billing_group",

@@ -563,7 +563,7 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'External account subject hash must be 32 bytes';
     END IF;
 
-    SELECT u.id, u.user_hash, u.username, u.email, u.user_type, u.is_active, u.created_at,
+    SELECT u.id, u.user_hash, u.username, u.email, u.user_type, u.is_active, u.auth_generation, u.created_at,
            ea.id AS external_account_id, ea.provider, ea.identity_namespace,
            ea.provider_sub_fingerprint, ea.provider_email_masked,
            ea.provider_email_verified_at_link, ea.status AS external_account_status,
@@ -755,6 +755,7 @@ CREATE PROCEDURE sp_create_consumer_user_from_external_identity(
     IN p_provider_email_verified_at_link BOOLEAN,
     IN p_user_email_id VARCHAR(64),
     IN p_email_normalized VARCHAR(255),
+    IN p_delivery_hash BINARY(32),
     IN p_group_member_id VARCHAR(64),
     IN p_user_group_id VARCHAR(64),
     IN p_created_by VARCHAR(64),
@@ -822,14 +823,14 @@ BEGIN
 
     IF p_user_email_id IS NOT NULL
        AND p_email_normalized IS NOT NULL
-       AND p_provider_email_hash IS NOT NULL
+       AND p_delivery_hash IS NOT NULL
        AND p_provider_email_masked IS NOT NULL THEN
         INSERT INTO user_emails (
             id, user_id, email_normalized, email_hash, email_masked,
             status, is_primary, added_at, created_by, updated_at
         ) VALUES (
             p_user_email_id, p_user_id, LOWER(TRIM(p_email_normalized)),
-            p_provider_email_hash, p_provider_email_masked,
+            p_delivery_hash, p_provider_email_masked,
             'pending', FALSE, NOW(), p_created_by, NOW()
         );
     END IF;
@@ -858,7 +859,7 @@ BEGIN
 
     COMMIT;
 
-    SELECT u.id, u.user_hash, u.username, u.email, u.user_type, u.is_active, u.created_at,
+    SELECT u.id, u.user_hash, u.username, u.email, u.user_type, u.is_active, u.auth_generation, u.created_at,
            ea.id AS external_account_id, ea.provider, ea.identity_namespace,
            ea.provider_sub_fingerprint, ea.provider_email_masked,
            ea.provider_email_verified_at_link, ea.status AS external_account_status

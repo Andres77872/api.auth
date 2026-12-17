@@ -502,7 +502,6 @@ def mock_redis():
     with patch("src.Util.db_config.redis_client", fake), \
          patch("src.Util.cache_manager.redis_client", fake), \
          patch("src.Util.auth_lifecycle.redis_client", fake), \
-         patch("src.Util.email.route_support.redis_client", fake), \
          patch("src.Util.db.db_users.client", fake), \
          patch("src.Util.db.db_session_analytics.redis_client", fake), \
          patch("src.Util.system_metrics.redis_client", fake), \

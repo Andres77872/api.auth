@@ -3,8 +3,12 @@
 Trace: `.dev/sdd/changes/provider-agnostic-billing-stripe/tasks.md` task 6.9.
 
 The classifier is pure: no network, database, Redis, or environment reads. It
-maps approved Stripe event payloads to normalized subscription/purchase fact
-statuses and never decides product benefits or credit-ledger mutations.
+never decides product benefits or credit-ledger mutations.
+
+Purchase events map to a normalized purchase status. Subscription events do not map to
+a status: Stripe does not deliver events in order, so an event only says that a
+subscription changed (`subscription_changed`) and the caller reads its current state
+from the API. `classify_subscription_object` maps that object to a normalized status.
 """
 
 from __future__ import annotations
@@ -29,8 +33,6 @@ from src.Util.billing.status import (
     SUBSCRIPTION_STATUS_INCOMPLETE,
     SUBSCRIPTION_STATUS_PAST_DUE,
     SUBSCRIPTION_STATUS_PAUSED,
-    SUBSCRIPTION_STATUS_PENDING,
-    SUBSCRIPTION_STATUS_STALE,
     SUBSCRIPTION_STATUS_TRIALING,
     SUBSCRIPTION_STATUS_UNKNOWN,
     SUBSCRIPTION_STATUS_UNPAID,
@@ -39,7 +41,11 @@ from src.Util.billing.status import (
 from src.Util.billing.redaction import redact_billing_sensitive_data
 
 
-CLASSIFICATION_VERSION = 2
+# Version of the rules that turn a Stripe object into a stored status. It is written into the
+# metadata of each stored fact, so a row can be traced to the rules that produced it.
+# 3: `incomplete_expired` is stored as `canceled` (it was `incomplete`).
+# The `classification_version` of the S2S contract is a different number and stays at 2.
+CLASSIFICATION_VERSION = 3
 APPROVED_EVENT_TYPES = frozenset(constants.STRIPE_MVP_ALLOWED_WEBHOOK_EVENTS)
 
 
@@ -159,9 +165,20 @@ def _evidence_mismatch(subscription: Mapping[str, Any]) -> bool:
     return normalized_plan not in normalized_lookup
 
 
+def _subscription_changed(event_type: str, reason: str) -> BillingClassificationResult:
+    """The event announces a subscription change; its state is read from Stripe, not from the event."""
+
+    return BillingClassificationResult(
+        provider="stripe",
+        event_type=event_type,
+        subscription_changed=True,
+        reason=reason,
+        safe_metadata={"classification_version": CLASSIFICATION_VERSION},
+    )
+
+
 def _subscription_result(
     *,
-    event_type: str,
     status: str,
     obj: Mapping[str, Any],
     reason: str | None = None,
@@ -169,7 +186,6 @@ def _subscription_result(
 ) -> BillingClassificationResult:
     return BillingClassificationResult(
         provider="stripe",
-        event_type=event_type,
         subscription_status=status,
         resync_required=resync_required,
         reason=reason,
@@ -212,33 +228,33 @@ def _classify_checkout_completed(event_type: str, obj: Mapping[str, Any]) -> Bil
         purchase_status = PURCHASE_STATUS_PAID if status == "complete" and payment_status == "paid" else PURCHASE_STATUS_UNKNOWN
         return _purchase_result(event_type=event_type, status=purchase_status, obj=obj, reason="checkout_payment_completed")
     if mode == "subscription":
-        return _subscription_result(event_type=event_type, status=SUBSCRIPTION_STATUS_PENDING, obj=obj, reason="checkout_subscription_completed_pending_source_of_truth")
+        return _subscription_changed(event_type, "checkout_subscription_completed")
+    # A session in any other mode (`setup`) carries no purchase and no subscription.
     return BillingClassificationResult(
         provider="stripe",
         event_type=event_type,
-        subscription_status=SUBSCRIPTION_STATUS_UNKNOWN,
-        purchase_status=None,
-        resync_required=True,
+        no_mutation=True,
         reason="checkout_completed_unknown_mode",
         safe_metadata={"classification_version": CLASSIFICATION_VERSION},
     )
 
 
-def _classify_subscription_event(event_type: str, obj: Mapping[str, Any]) -> BillingClassificationResult:
+def _classify_subscription(obj: Mapping[str, Any]) -> BillingClassificationResult:
+    """Normalized status of a Subscription object as Stripe returns it from the API."""
+
     if _evidence_mismatch(obj):
         return _subscription_result(
-            event_type=event_type,
             status=SUBSCRIPTION_STATUS_UNKNOWN,
             obj=obj,
             reason="label_or_price_evidence_mismatch",
             resync_required=True,
         )
-    if event_type == "customer.subscription.deleted":
-        return _subscription_result(event_type=event_type, status=SUBSCRIPTION_STATUS_CANCELED, obj=obj, reason="subscription_deleted")
     raw_status = str(obj.get("status") or "").strip().lower()
     mapping = {
         "incomplete": SUBSCRIPTION_STATUS_INCOMPLETE,
-        "incomplete_expired": SUBSCRIPTION_STATUS_INCOMPLETE,
+        # Stripe ends a subscription whose first payment was not made within 23 hours. It can
+        # never become active, so it is stored as canceled and stops holding the user's slot.
+        "incomplete_expired": SUBSCRIPTION_STATUS_CANCELED,
         "trialing": SUBSCRIPTION_STATUS_TRIALING,
         "active": SUBSCRIPTION_STATUS_ACTIVE,
         "past_due": SUBSCRIPTION_STATUS_PAST_DUE,
@@ -247,19 +263,7 @@ def _classify_subscription_event(event_type: str, obj: Mapping[str, Any]) -> Bil
         "canceled": SUBSCRIPTION_STATUS_CANCELED,
     }
     normalized = mapping.get(raw_status, normalize_subscription_status(raw_status, default=SUBSCRIPTION_STATUS_UNKNOWN))
-    return _subscription_result(event_type=event_type, status=normalized, obj=obj, reason=f"subscription_{normalized}")
-
-
-def _classify_invoice_event(event_type: str, obj: Mapping[str, Any]) -> BillingClassificationResult:
-    if event_type == "invoice.paid":
-        return _subscription_result(event_type=event_type, status=SUBSCRIPTION_STATUS_ACTIVE, obj=obj, reason="invoice_paid_recovery")
-    return _subscription_result(
-        event_type=event_type,
-        status=SUBSCRIPTION_STATUS_PAST_DUE,
-        obj=obj,
-        reason="invoice_payment_failed_resync_required",
-        resync_required=True,
-    )
+    return _subscription_result(status=normalized, obj=obj, reason=f"subscription_{normalized}")
 
 
 def _classify_charge_refunded(event_type: str, obj: Mapping[str, Any]) -> BillingClassificationResult:
@@ -311,9 +315,11 @@ def classify_stripe_event(
     if event_type == "checkout.session.completed":
         return _classify_checkout_completed(event_type, obj)
     if event_type.startswith("customer.subscription."):
-        return _classify_subscription_event(event_type, obj)
+        return _subscription_changed(event_type, "subscription_" + event_type.rsplit(".", 1)[-1])
     if event_type.startswith("invoice."):
-        return _classify_invoice_event(event_type, obj)
+        # A paid or failed invoice changes its subscription; which state that left it in is
+        # Stripe's to say. An invoice without a subscription changes none.
+        return _subscription_changed(event_type, event_type.replace(".", "_"))
     if event_type == "charge.refunded":
         return _classify_charge_refunded(event_type, obj)
     if event_type.startswith("charge.dispute."):
@@ -329,9 +335,9 @@ def classify_stripe_event(
 
 
 def classify_subscription_object(subscription: Mapping[str, Any] | Any) -> BillingClassificationResult:
-    """Classify a Subscription read from the Stripe API (resync) as an update event would be."""
+    """Classify a Subscription read from the Stripe API: the only source of a subscription status."""
 
-    return _classify_subscription_event("customer.subscription.updated", _plain_mapping(subscription))
+    return _classify_subscription(_plain_mapping(subscription))
 
 
 def _int_or_zero(value: Any) -> int:

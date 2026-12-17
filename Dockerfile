@@ -12,7 +12,9 @@ COPY requirements.txt requirements-assistant.txt /nn
 RUN pip install -r requirements.txt
 
 COPY src /nn/src
-COPY docs /nn/docs
+COPY docs/USAGE /nn/docs/USAGE
+COPY docs/RUNBOOKS /nn/docs/RUNBOOKS
+COPY docs/llms.txt /nn/docs/llms.txt
 COPY scripts /nn/scripts
 COPY schemas /nn/schemas
 
@@ -24,7 +26,7 @@ EXPOSE 8000
 # The User-Agent header is required: the request-validation middleware rejects
 # any request without one with 422.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request,sys; req=urllib.request.Request('http://127.0.0.1:8000/system/ping',headers={'User-Agent':'docker-healthcheck'}); sys.exit(0 if urllib.request.urlopen(req,timeout=4).status==200 else 1)"
+  CMD python -c "import os,urllib.request,sys; req=urllib.request.Request('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/system/ping',headers={'User-Agent':'docker-healthcheck'}); sys.exit(0 if urllib.request.urlopen(req,timeout=4).status==200 else 1)"
 
 # Runs both the API server and the email outbox worker (scripts/docker-entrypoint.sh).
 # Overridable for one-off runs, e.g. `docker run <img> python -m pytest`.

@@ -57,7 +57,7 @@ def _make_register_result(user_hash="usr-new-001", username="newuser",
     if project_hash:
         from src.Util.auth_lifecycle import issue_project_token_pair
         pair = issue_project_token_pair(
-            user={"id": user_id, "user_hash": user_hash, "username": username or user_hash, "user_type": user_type},
+            user={"auth_generation": 1, "id": user_id, "user_hash": user_hash, "username": username or user_hash, "user_type": user_type},
             project={"id": "1", "project_hash": project_hash, "project_name": project_name},
             permissions=[], groups=[],
         )

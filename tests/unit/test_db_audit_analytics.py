@@ -129,7 +129,7 @@ class TestCountAuditLogs:
         result = count_audit_logs(days=7)
 
         cur.callproc.assert_called_once_with("sp_count_audit_logs", [
-            None, None, None, None, None, None, None, 7,
+            None, None, None, None, None, None, None, 7, None,
         ])
         assert result == 42
 

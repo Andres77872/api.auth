@@ -105,6 +105,7 @@ class JWTTokenHandler:
         scope: Optional[str] = None,
         jti: Optional[str] = None,
         family_id: Optional[str] = None,
+        auth_generation: int = 1,
         auth_time: Optional[int] = None,
     ) -> str:
         """Create a short-lived signed access JWT.
@@ -126,6 +127,7 @@ class JWTTokenHandler:
         )
         if auth_time is not None:
             payload["auth_time"] = int(auth_time)
+        payload["auth_generation"] = auth_generation
         return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
 
     @staticmethod
@@ -137,6 +139,7 @@ class JWTTokenHandler:
         scope: Optional[str] = None,
         jti: Optional[str] = None,
         family_id: Optional[str] = None,
+        auth_generation: int = 1,
     ) -> str:
         """Create a 72h sliding-window refresh JWT."""
         ttl = expires_delta or timedelta(seconds=REFRESH_FAMILY_TTL_SECONDS)
@@ -150,6 +153,7 @@ class JWTTokenHandler:
             family_id=family_id,
             scope=scope,
         )
+        payload["auth_generation"] = auth_generation
         return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
 
     @staticmethod

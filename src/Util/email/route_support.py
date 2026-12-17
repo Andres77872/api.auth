@@ -13,21 +13,19 @@ import os
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from src.Util.auth_constants import DEFAULT_ALLOWED_ORIGINS
 from src.Util.db import db_email
-from src.Util.db_config import redis_client
 from src.Util.email.config import EmailConfig, load_email_config
 from src.Util.email.idempotency import (
+    IdempotencyKeyError,
     hash_idempotency_key,
     record_from_db_row,
-    replay_body_or_default,
     request_fingerprint,
     validate_idempotency_key,
 )
@@ -44,7 +42,6 @@ from src.Util.error_handler import ErrorCode, ValidationError, public_email_acce
 
 
 GENERIC_ACCEPTED_STATUS = 202
-GENERIC_IDEMPOTENCY_REPLAY_STATUS = 202
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +72,11 @@ _UNUSABLE_LINK_HOSTS = {"0.0.0.0", "::", ""}
 
 @dataclass(frozen=True)
 class EmailIdempotencyPlan:
-    raw_key: str | None
     scope: str
     idempotency_id: str | None = None
     key_hash: bytes | None = None
     request_hash: bytes | None = None
-    expires_at: datetime | None = None
+    ttl_seconds: int | None = None
     replay_response: JSONResponse | None = None
 
 
@@ -139,10 +135,8 @@ def hash_route_value(value: str | None, config: EmailConfig) -> bytes | None:
 
 def allowed_link_origins() -> set[str]:
     """Exact trusted email origins; wildcard CORS entries confer no trust."""
-    raw = os.environ.get("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
-    # Built-in development origins must not become a production trust policy.
-    if not _http_links_allowed() and "ALLOWED_ORIGINS" not in os.environ:
-        return set()
+    # A built-in CORS default must never grant an email-link destination.
+    raw = os.environ.get("ALLOWED_ORIGINS", "")
     origins = {_normalize_origin(value) for value in raw.split(",") if value.strip() != "*"}
     return {origin for origin in origins if origin and _link_scheme_allowed(origin)}
 
@@ -206,6 +200,18 @@ def _normalize_link_base(url: str | None, *, allow_path: bool = False) -> str | 
 
 def _normalize_origin(url: str | None) -> str | None:
     return _normalize_link_base(url)
+
+
+def allowed_delivery_base(base: str) -> bool:
+    """Re-check an encrypted action against the current issuer policy on delivery."""
+    pin = (os.environ.get("AUTH_EMAIL_PUBLIC_BASE_URL") or os.environ.get("PUBLIC_AUTH_BASE_URL")
+           or os.environ.get("BASE_URL"))
+    normalized = _normalize_link_base(base, allow_path=bool(pin))
+    if not normalized or normalized != base or not _link_scheme_allowed(normalized):
+        return False
+    if pin:
+        return normalized == _normalize_link_base(pin, allow_path=True)
+    return normalized in allowed_link_origins()
 
 
 def public_base_url(request: Request | None) -> str:
@@ -296,97 +302,62 @@ def prepare_idempotency(
     body: Mapping[str, Any] | None,
     config: EmailConfig,
 ) -> EmailIdempotencyPlan:
-    """Create or load a durable idempotency row for an email route.
+    """Read-only shortcut. The procedure checks again under the unique lock."""
+    try:
+        key = validate_idempotency_key(raw_key)
+        if raw_key is not None and key is None:
+            raise IdempotencyKeyError("empty key")
+    except IdempotencyKeyError:
+        raise ValidationError(message="Invalid Idempotency-Key", error_code=ErrorCode.INVALID_INPUT) from None
+    if key is None:
+        return EmailIdempotencyPlan(scope=scope)
 
-    If a matching existing row is present, the returned plan contains a replay
-    response and callers MUST return it without performing more side effects.
-    """
-
-    validated_key = validate_idempotency_key(raw_key)
-    if validated_key is None:
-        return EmailIdempotencyPlan(raw_key=None, scope=scope)
-
-    key_hash = hash_idempotency_key(validated_key, pepper=config.idempotency_pepper_bytes)
-    request_hash = request_fingerprint(
-        scope=scope,
-        user_id=user_id,
-        recipient_hash=recipient_hash,
-        body=body,
-        pepper=config.idempotency_pepper_bytes,
-    )
-    idempotency_id = new_email_id("eid")
-    expires_at = utc_now() + timedelta(seconds=max(1, int(config.idempotency_ttl_seconds)))
-
-    row = db_email.begin_email_idempotency(
-        idempotency_id=idempotency_id,
-        scope=scope,
-        key_hash=key_hash,
-        request_hash=request_hash,
-        user_id=user_id,
-        recipient_hash=recipient_hash,
-        expires_at=expires_at,
-        replay_body=public_email_accepted_body(),
-    )
-    record = record_from_db_row(row)
-    if record and record.status not in {"created"}:
-        status_code = GENERIC_IDEMPOTENCY_REPLAY_STATUS
-        body = replay_body_or_default(record.replay_body)
-        return EmailIdempotencyPlan(
-            raw_key=validated_key,
-            scope=scope,
-            idempotency_id=record.idempotency_id,
-            key_hash=key_hash,
-            request_hash=request_hash,
-            expires_at=record.expires_at,
-            replay_response=JSONResponse(status_code=status_code, content=body),
+    pepper = config.idempotency_pepper_bytes
+    key_hash = hash_idempotency_key(key, pepper=pepper)
+    if user_id:
+        key_hash = request_fingerprint(
+            scope=scope, user_id=user_id, recipient_hash=None, body={"key_hash": key_hash}, pepper=pepper,
         )
-
+    request_hash = request_fingerprint(
+        scope=scope, user_id=user_id, recipient_hash=recipient_hash, body=body, pepper=pepper,
+    )
+    try:
+        row = db_email.get_email_idempotency(scope=scope, key_hash=key_hash, request_hash=request_hash)
+    except Exception:
+        # A keyed request must never be retried internally as an unkeyed one.
+        logger.warning("Email receipt unavailable")
+        raise HTTPException(status_code=503, detail="Email service unavailable") from None
+    record = record_from_db_row(row)
+    if record:
+        # Never expose whether a key already belongs to a different request.
+        return EmailIdempotencyPlan(scope=scope, replay_response=generic_accepted_response())
     return EmailIdempotencyPlan(
-        raw_key=validated_key,
-        scope=scope,
-        idempotency_id=idempotency_id,
-        key_hash=key_hash,
-        request_hash=request_hash,
-        expires_at=expires_at,
+        scope=scope, idempotency_id=new_email_id("eid"), key_hash=key_hash,
+        request_hash=request_hash, ttl_seconds=config.idempotency_ttl_seconds,
     )
 
 
 def idempotency_kwargs(plan: EmailIdempotencyPlan) -> dict[str, Any]:
-    if not plan.raw_key:
-        return {
-            "idempotency_id": None,
-            "idempotency_scope": None,
-            "idempotency_key_hash": None,
-            "idempotency_request_hash": None,
-            "idempotency_expires_at": None,
-        }
+    if plan.key_hash is None:
+        return {}
     return {
         "idempotency_id": plan.idempotency_id,
         "idempotency_scope": plan.scope,
         "idempotency_key_hash": plan.key_hash,
         "idempotency_request_hash": plan.request_hash,
-        "idempotency_expires_at": plan.expires_at,
+        "idempotency_ttl_seconds": plan.ttl_seconds,
     }
 
 
-def complete_idempotency(plan: EmailIdempotencyPlan, *, email_message_id: str | None = None) -> None:
-    if not plan.raw_key or not plan.key_hash:
-        return
-    db_email.complete_email_idempotency(
-        scope=plan.scope,
-        key_hash=plan.key_hash,
-        email_message_id=email_message_id,
-        replay_status_code=GENERIC_ACCEPTED_STATUS,
-        replay_body=public_email_accepted_body(),
-    )
-    try:
-        redis_client.set(
-            f"email_idem_complete:{plan.scope}:{plan.key_hash.hex()[:24]}",
-            "1",
-            ex=3600,
-        )
-    except Exception:
-        return
+def email_change_notice(config: EmailConfig) -> dict[str, Any]:
+    """SQL determines the prior eligible primary under the identity lock."""
+    return {
+        "notice_provider": config.provider,
+        "notice_payload": encrypt_render_payload(
+            {"event_title": "Account security", "message": "Your account email settings changed."},
+            key=config.payload_key,
+        ),
+    }
 
 
 _EXPIRY_UNITS = (("day", 86_400), ("hour", 3_600), ("minute", 60))

@@ -6,8 +6,19 @@ Trace: `.dev/sdd/changes/email-activation/tasks.md` task 1.7.
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime
 
-from src.Util.email.security import encrypt_render_payload
+import pytest
+
+from src.Util.email.security import encrypt_render_payload, hash_email
+from src.Util.email.templates import TEMPLATES, _template_from_row, template_digest
+from tests.email_fixtures import catalog_row as _catalog_row
+
+
+@pytest.fixture(autouse=True)
+def capture_transport(monkeypatch):
+    monkeypatch.setenv("EMAIL_PROVIDER", "fake")
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://auth.example.test")
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,14 +30,22 @@ class WorkerDbStub:
         self.attempts = []
         self.finalized = []
 
+    def claim_email_messages(self, *, provider, **kwargs):
+        assert provider == "fake"
+        return []
+
     def is_recipient_suppressed(self, recipient_hash):
         return False
 
-    def record_email_delivery_attempt(self, **kwargs):
-        self.attempts.append(kwargs)
+    def begin_email_dispatch(self, **kwargs):
+        self.envelope = kwargs["envelope"]
+        return {"status": "dispatching"}
 
     def finalize_email_message(self, **kwargs):
+        kind = {"dead": "permanent_failure", "retry": "temporary_failure"}.get(kwargs["status"], kwargs["status"])
+        self.attempts.append({**kwargs, "status": kind})
         self.finalized.append(kwargs)
+        return {"status": kwargs["status"]}
 
 
 def _dynamic_template_row(**overrides):
@@ -50,10 +69,14 @@ def _dynamic_template_row(**overrides):
 
 def _message(worker, *, template_code: str = "ops_notice", variables=None, message_id: str = "emsg-template"):
     return {
-        "id": message_id,
+        "id": message_id, "claim_id": "claim", "claimed_by": worker.worker_id,
         "purpose": "delivery_operation",
         "template_code": template_code,
-        "recipient_hash": b"3" * 32,
+        "provider": "fake",
+        "provider_idempotency_key": message_id,
+        "template_revision": 1, "template_version": 1,
+        "template_digest": template_digest(_template_from_row("ops_notice", _dynamic_template_row())),
+        "recipient_hash": hash_email("recipient@example.test", pepper=worker.config.hash_pepper_bytes),
         "recipient_email": "recipient@example.test",
         "recipient_masked": "r***@example.test",
         "render_payload_ciphertext": encrypt_render_payload(
@@ -80,7 +103,7 @@ def test_drain_with_nothing_to_claim_sends_nothing_and_records_a_heartbeat(fake_
     from src.workers.email_worker import EmailWorker
 
     provider = FakeEmailProvider()
-    worker = EmailWorker(worker_id="worker-a", provider=provider, redis=fake_redis)
+    worker = EmailWorker(worker_id="worker-a", provider=provider, redis=fake_redis, db_module=WorkerDbStub())
 
     assert worker.drain_once(limit=50) == []
     assert provider.sent_messages == []
@@ -154,11 +177,12 @@ def test_suppression_skip_records_sanitized_attempt(fake_redis):
     from src.workers.email_worker import EmailWorker
 
     provider = FakeEmailProvider()
-    worker = EmailWorker(worker_id="worker-suppressed", provider=provider, redis=fake_redis)
+    worker = EmailWorker(worker_id="worker-suppressed", provider=provider, redis=fake_redis, db_module=WorkerDbStub())
 
     result = worker.process_message(
         {
-            "id": "emsg-suppressed",
+            "id": "emsg-suppressed", "claim_id": "claim", "claimed_by": worker.worker_id,
+            "provider": "fake",
             "recipient_hash": b"1" * 32,
             "recipient_email": "suppressed@example.com",
             "template_code": "email_activation",
@@ -179,27 +203,14 @@ def test_worker_sends_patreon_link_proof_without_logging_email_or_token(fake_red
     from src.Util.email.fake_provider import FakeEmailProvider
     from src.workers.email_worker import EmailWorker
 
-    monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: None)
+    monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: _catalog_row(code, revision=1, version=1))
 
-    class DbStub:
-        def __init__(self) -> None:
-            self.attempts = []
-            self.finalized = []
-
-        def is_recipient_suppressed(self, recipient_hash):
-            return False
-
-        def record_email_delivery_attempt(self, **kwargs):
-            self.attempts.append(kwargs)
-
-        def finalize_email_message(self, **kwargs):
-            self.finalized.append(kwargs)
-
+    monkeypatch.setenv("PATREON_PROOF_TOKEN_PEPPER", "test-pepper-XXXXXXXXXXXXXXXXXXXXX")
     raw_patreon_email = "patron-different@example.test"
     proof_token = "lookupABC1234.secretDEF5678"
     proof_url = f"https://auth.example.test/auth/patreon/link/confirm?token={proof_token}"
     provider = FakeEmailProvider()
-    db = DbStub()
+    db = WorkerDbStub()
     worker = EmailWorker(worker_id="worker-patreon-proof", provider=provider, redis=fake_redis, db_module=db)
     ciphertext = encrypt_render_payload(
         {
@@ -216,10 +227,13 @@ def test_worker_sends_patreon_link_proof_without_logging_email_or_token(fake_red
 
     result = worker.process_message(
         {
-            "id": "emsg-patreon-proof",
+            "id": "emsg-patreon-proof", "claim_id": "claim", "claimed_by": worker.worker_id,
+            "proof_expires_at": datetime(2026, 1, 1, 0, 15),
             "purpose": "patreon_link_proof",
             "template_code": "patreon_link_proof",
-            "recipient_hash": b"2" * 32,
+            "provider": "fake", "template_revision": 1, "template_version": 1,
+            "template_digest": template_digest(TEMPLATES["patreon_link_proof"]),
+            "recipient_hash": hash_email(raw_patreon_email, pepper=worker.config.hash_pepper_bytes),
             "recipient_email": raw_patreon_email,
             "recipient_masked": "p***@example.test",
             "provider_idempotency_key": "patreon-link-proof-lookupABC1234",
@@ -243,7 +257,7 @@ def test_worker_sends_patreon_link_proof_without_logging_email_or_token(fake_red
     assert proof_url not in recorded
 
 
-def test_worker_uses_latest_active_template_at_render_time(fake_redis, monkeypatch):
+def test_worker_keeps_accepted_version_and_envelope_after_edits(fake_redis, monkeypatch):
     from src.Util.db import db_email_templates
     from src.Util.email.fake_provider import FakeEmailProvider
     from src.workers.email_worker import EmailWorker
@@ -262,6 +276,9 @@ def test_worker_uses_latest_active_template_at_render_time(fake_redis, monkeypat
     worker = EmailWorker(worker_id="worker-latest-template", provider=provider, redis=fake_redis, db_module=db)
     message = _message(worker, variables={"notice": "delivery state"})
 
+    accepted_row = dict(active_row)
+    message["template_digest"] = template_digest(_template_from_row("ops_notice", accepted_row))
+    monkeypatch.setattr(db_email_templates, "get_template_version", lambda code, version: accepted_row)
     active_row.update(
         version=2,
         revision=2,
@@ -275,9 +292,12 @@ def test_worker_uses_latest_active_template_at_render_time(fake_redis, monkeypat
     assert result.status == "sent"
     assert len(provider.sent_messages) == 1
     outbound = provider.sent_messages[0]
-    assert outbound.subject == "Latest delivery state"
-    assert outbound.headers["X-Template-Version"] == "2"
-    assert outbound.headers["X-Template-Revision"] == "2"
+    assert outbound.subject == "Old delivery state"
+    assert outbound.headers["X-Template-Version"] == "1"
+    assert outbound.headers["X-Template-Revision"] == "1"
+    monkeypatch.setenv("EMAIL_FROM_ADDRESS", "Other <other@example.test>")
+    retry = EmailWorker(worker_id="retry", provider=provider, redis=fake_redis, db_module=db)
+    assert retry._build_send_request(dict(message, delivery_envelope=db.envelope)) == outbound
 
 
 def test_worker_send_request_carries_configured_reply_to(fake_redis, monkeypatch):
@@ -389,8 +409,8 @@ def test_worker_dead_letters_invalid_active_template(fake_redis, monkeypatch):
             "required_variables": ["status_summary"],
             "is_builtin": True,
             "is_enabled": True,
-            "revision": 4,
-            "version": 2,
+            "revision": 1,
+            "version": 1,  # Match the queued revision to exercise the broken body itself.
             "subject_template": "Broken template",
             "html_template": "<p>No status summary placeholder</p>",
             "text_template": "No status summary placeholder",
@@ -415,3 +435,63 @@ def test_worker_dead_letters_invalid_active_template(fake_redis, monkeypatch):
     assert db.attempts[-1]["error_code"] == "EMAIL_RENDER_FAILED"
     assert db.finalized[-1]["status"] == "dead"
     assert db.finalized[-1]["error_code"] == "EMAIL_RENDER_FAILED"
+
+
+@pytest.mark.parametrize("mismatch", ["recipient", "provider", "adapter", "empty_result_id", "result_provider"])
+def test_provider_and_recipient_must_match_the_accepted_row(fake_redis, monkeypatch, mismatch):
+    from src.Util.db import db_email_templates
+    from src.Util.email.fake_provider import FakeEmailProvider
+    from src.Util.email.provider import EmailSendResult
+    from src.workers.email_worker import EmailWorker
+
+    monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: _dynamic_template_row())
+    provider = FakeEmailProvider()
+    db = WorkerDbStub()
+    worker = EmailWorker(provider=provider, db_module=db, redis=fake_redis)
+    message = _message(worker, variables={"notice": "test"})
+    if mismatch == "recipient":
+        message["recipient_email"] = "other@example.test"
+    if mismatch == "provider":
+        message["provider"] = "resend"
+    if mismatch == "adapter":
+        provider.provider_name = "mailpit"
+    if mismatch in {"empty_result_id", "result_provider"}:
+        monkeypatch.setattr(provider, "send", lambda _: EmailSendResult(
+            provider="resend" if mismatch == "result_provider" else "fake",
+            provider_message_id="" if mismatch == "empty_result_id" else "id", status="sent",
+        ))
+    assert worker.process_message(message).status != "sent"
+    assert provider.sent_messages == []
+    assert not any(row.get("status") == "sent" for row in db.finalized)
+
+
+@pytest.mark.parametrize("failure", ["unknown", "read", "preflight", "accepted_timeout", "lost_commit_response"])
+def test_worker_treats_unknown_transport_and_authorization_separately(fake_redis, monkeypatch, failure):
+    from unittest.mock import Mock
+    from src.Util.db import db_email_templates
+    from src.Util.email.fake_provider import FakeEmailProvider
+    from src.workers.email_worker import EmailWorker
+
+    monkeypatch.setattr(db_email_templates, "get_active_template", lambda _: _dynamic_template_row())
+    db = WorkerDbStub()
+    fake = FakeEmailProvider()
+    worker = EmailWorker(provider=fake, redis=fake_redis, db_module=db)
+    if failure == "unknown":
+        db.is_recipient_suppressed = Mock(return_value=None)
+    elif failure == "read":
+        db.is_recipient_suppressed = Mock(side_effect=ConnectionError)
+    elif failure == "preflight":
+        db.begin_email_dispatch = Mock(side_effect=ConnectionError)
+    elif failure == "accepted_timeout":
+        fake.send = Mock(side_effect=TimeoutError)
+    elif failure == "lost_commit_response":
+        db.finalize_email_message = Mock(side_effect=ConnectionError)
+    result = worker.process_message(_message(worker, variables={"notice": "test"}))
+    if failure == "lost_commit_response":
+        assert result.status == "unconfirmed"
+        assert len(fake.sent_messages) == 1 and db.finalize_email_message.call_count == 2
+    elif failure == "accepted_timeout":
+        assert result.status == "uncertain"
+        fake.send.assert_called_once()
+    else:
+        assert result.status == "retry" and not fake.sent_messages

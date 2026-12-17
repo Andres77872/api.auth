@@ -223,7 +223,7 @@ they are returned with. Codes that exist in `ErrorCode` but are never returned a
 | `AUTH_1001` | `INVALID_CREDENTIALS` | 401 | Wrong username/email or password on `POST /auth/login` or `POST /auth/platform/login` (an inactive account gets the same answer); wrong current password on `POST /auth/password/change`. |
 | `AUTH_1003` | `SESSION_INVALID` | 401 | Every bare `401`: no token (`Not authenticated`), invalid, expired or revoked access token on any protected route; explicit "Invalid or expired session" checks; failed API-key validation. |
 | `AUTH_1005` | `ACCOUNT_INACTIVE` | 403 | `/roles/*` routes when the caller's own account is inactive. Category `authorization`. |
-| `AUTH_1008` | `MFA_REQUIRED` | 401 | Step-up gate (not MFA): API-key create, update or revoke (`/users/api-keys*`, `/api-keys*`), `POST /auth/switch-project`, and Patreon link request, confirm or unlink, called more than `OAUTH_RECENT_REAUTH_SECONDS` (default `300`) after the session signed in, with no OAuth reauth of that session. `auth_time` survives `/auth/refresh`, so refreshing does not help. OAuth link and unlink use `EXT_8024` and `EXT_8028` instead. |
+| `AUTH_1008` | `MFA_REQUIRED` | 401 | Step-up gate (not MFA): API-key create, update or revoke (`/users/api-keys*`, `/api-keys*`), `POST /auth/switch-project`, email address mutations, root activation resend and administrative reset, and Patreon link request, confirm or unlink, called more than `OAUTH_RECENT_REAUTH_SECONDS` (default `300`) after the session signed in, with no OAuth reauth of that session. `auth_time` survives `/auth/refresh`, so refreshing does not help. OAuth link and unlink use `EXT_8024` and `EXT_8028` instead. |
 | `AUTH_1012` | `API_KEY_REVOKED` | 400 | `PUT` or `DELETE` on `/users/api-keys/{key_id}` or `/api-keys/{key_id}` for a key that is already revoked or inactive. Category `validation`. |
 | `AUTH_1013` | `REFRESH_TOKEN_INVALID` | 401 | `POST /auth/refresh`: malformed, unknown or non-current refresh token (also the fallback for unrecognized refresh failures). |
 | `AUTH_1014` | `REFRESH_TOKEN_MISSING` | 401 | `POST /auth/refresh` without the `refresh_token` cookie or form field. |
@@ -343,6 +343,12 @@ Only two billing codes reach `error.code`; the full billing contract is in the
 `EXT_8204`, `EXT_8205`, `EXT_8209` and `EXT_8210` are raised inside the Stripe adapters, but the
 webhook and billing S2S routes replace them with a generic `{"success": false}` body, so clients
 never see them.
+
+`EXT_8216` `BILLING_SUBSCRIPTION_ALREADY_ACTIVE` is returned outside this envelope, in a
+top-level `error_code` field. The billing S2S Checkout route answers `409` with it when the
+user already has a subscription in the billing group and
+`BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` is on
+([second subscription](stripe-billing/reference.md#second-subscription)).
 
 ### Codes carried only in the message
 

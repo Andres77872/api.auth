@@ -286,7 +286,7 @@ def test_consumer_permission_failure_cannot_restore_cached_permissions(mock_fake
     from src.Util.auth_lifecycle import issue_project_token_pair
     from src.Util.db.db_enhanced import validate_session
     from types import SimpleNamespace
-    user = SimpleNamespace(id="42", user_hash="usr-42", username="consumer", user_type="consumer", is_active=True)
+    user = SimpleNamespace(id="42", user_hash="usr-42", username="consumer", auth_generation=1, user_type="consumer", is_active=True)
     project = SimpleNamespace(id="prj-42", project_hash="hash-42", project_name="Project", is_active=True, is_archived=False)
     pair = issue_project_token_pair(user=user, project=project, permissions=[], groups=["Consumers"])
     with (

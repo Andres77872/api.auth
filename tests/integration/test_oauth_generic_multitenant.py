@@ -149,7 +149,7 @@ def _wired(monkeypatch, source):
 
 
 def _user(user_id, project_hash=None):
-    return SimpleNamespace(id=user_id, user_hash=f"uh-{user_id}", username=user_id, email=None, user_type="consumer", is_active=True)
+    return SimpleNamespace(id=user_id, user_hash=f"uh-{user_id}", username=user_id, email=None, auth_generation=1, user_type="consumer", is_active=True)
 
 
 def _project(project_hash):

@@ -25,39 +25,70 @@ and `plan.state` `free`; a project without a group sees `plan.state` `none`.
 2. The user picks one; the consumer calls Checkout with `intent_type` `subscription`, the
    item's lookup key, `plan_code`, `tier_code`, and an `Idempotency-Key`.
 3. The consumer redirects the user to `url`.
-4. Stripe sends `checkout.session.completed`. The subscription fact is written as `pending` with
-   the requested labels; the `plan` reads `free` until a later event sets `trialing` or `active`.
-5. `customer.subscription.*` and `invoice.paid` events move the fact to `trialing` or `active`
-   and the `plan` to `trial` or `active`. They carry the same metadata as the Checkout Session,
-   because Checkout copies it onto the subscription ([attribution](reference.md#attribution)).
-   Stripe may deliver `checkout.session.completed` after them; it does not move a live
-   subscription back to `pending`.
+4. Stripe sends `checkout.session.completed`, `customer.subscription.created`, and
+   `invoice.paid`, in any order. For each one `api.auth` reads the subscription from Stripe and
+   stores its state with the requested labels ([subscription events](reference.md#subscription-events)).
+   The first event processed is enough: the fact becomes `trialing` or `active` and the `plan`
+   `trial` or `active`.
+5. The events carry the same metadata as the Checkout Session, because Checkout copies it onto
+   the subscription ([attribution](reference.md#attribution)). An event delivered late stores
+   the state Stripe holds at that moment, so it cannot move the subscription back.
 
 Each subscription write drops the user's cached `/auth/validate` results so the next validate
 recomputes the plan; the user stays signed in. No session, token, or cookie is issued or changed.
 
 ## Change plan
 
-The Customer Portal cannot change plans (its configuration must have subscription updates off).
-To upgrade or downgrade, the consumer decides eligibility and starts a new Checkout for the new
-item with a new idempotency key. `api.auth` does not cancel the previous subscription; handle
-that through the Portal or in Stripe.
+There is no plan-change call. The Customer Portal cannot change plans (its configuration must
+have subscription updates off), and a user can have one subscription per billing group. To
+move to another plan the user ends the current subscription and then buys the new one:
+
+1. The consumer calls the Portal route and redirects the user to `url`.
+2. The user cancels there. Stripe normally keeps the subscription `active` with
+   `cancel_at_period_end` `true` until the paid period ends.
+3. The consumer waits until the status read returns `canceled` (after
+   `customer.subscription.deleted`).
+4. The consumer starts a Checkout for the new item with a new idempotency key, as in
+   [subscribe a user](#subscribe-a-user).
+
+Do not start the new Checkout while the status is `trialing`, `active`, `past_due`, `unpaid`,
+or `paused`. With `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on it is refused with `409` and
+`error_code` `EXT_8216` ([reference](reference.md#second-subscription)): show the user that
+they already have a plan and offer the Portal. With the flag off the Checkout is created,
+Stripe charges the second subscription, and its facts cannot be stored, so the user pays for
+both and keeps the old plan until the old subscription ends. The new one is stored then
+([reference](reference.md#after-a-subscription-ends)).
+
+The user has no paid plan between the end of the old subscription and the payment of the new
+one, and nothing is prorated. `api.auth` never cancels a subscription itself.
 
 ## Cancel or update the payment method
 
 1. The consumer calls the Portal route and redirects the user to `url`.
 2. The user cancels or changes the card in Stripe.
-3. `customer.subscription.updated` carries `cancel_at_period_end` `true` while the status stays
-   `active`; `customer.subscription.deleted` sets `canceled` and the `plan` to `canceled`.
+3. After `customer.subscription.updated`, the fact has `cancel_at_period_end` `true` while the
+   status stays `active`, and later renewal invoices keep it. After
+   `customer.subscription.deleted`, the fact is `canceled` and the `plan` is `canceled`.
    Payment-method changes produce no fact of their own.
 
 The consumer decides what access a cancelled user keeps until `current_period_end`.
 
+## First payment fails in Checkout
+
+Stripe creates the subscription as `incomplete` and gives the user 23 hours to pay. If they
+do not, it ends as `incomplete_expired`, which is stored as `canceled`: the `plan` is
+`canceled` although the user never had it. The user can start a new subscription Checkout at
+any moment. A new subscription paid during those 23 hours cannot be stored while the unpaid
+one is `incomplete`, so the status read keeps returning `incomplete`. When the unpaid one
+ends, a sync job stores the paid one and the status becomes `active`
+([reference](reference.md#after-a-subscription-ends)).
+
 ## Payment failure and recovery
 
-`invoice.payment_failed` sets `past_due` and queues a resync; the `plan` becomes `past_due` with
-`active` `false`. A later `invoice.paid` sets `active`. The consumer owns grace periods and
-lockout; local authentication is unaffected.
+After `invoice.payment_failed`, the fact holds the status Stripe gives the subscription,
+normally `past_due`; the `plan` becomes `past_due` with `active` `false`. After a later
+`invoice.paid` it holds `active` again. The consumer owns grace periods and lockout; local
+authentication is unaffected.
 
 ## Sell a credit pack
 

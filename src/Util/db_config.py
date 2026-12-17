@@ -48,6 +48,7 @@ CONNECTION_CONFIG = {
     "database": _require_env("DB_NAME"),
     "charset": "utf8mb4",
     "autocommit": False,
+    "init_command": "SET SESSION time_zone='+00:00'",
 }
 
 DB_POOL_MAXUSAGE = _get_int_env("DB_POOL_MAXUSAGE", 1000)  # SQL operations, 0 disables recycling

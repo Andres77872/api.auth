@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS patreon_link_proofs (
     member_id_hash BINARY(32) NULL,
     member_id_fingerprint CHAR(12) NULL,
     proof_email_hash BINARY(32) NOT NULL,
+    delivery_hash BINARY(32) NOT NULL,
     proof_email_masked VARCHAR(255) NOT NULL,
     lookup_id VARCHAR(32) NOT NULL,
     token_hash BINARY(32) NOT NULL,
@@ -51,9 +52,11 @@ CREATE TABLE IF NOT EXISTS patreon_link_proofs (
     metadata JSON NULL,
 
     PRIMARY KEY (id),
+    UNIQUE KEY uk_patreon_proofs_message (email_message_id),
     UNIQUE KEY uk_patreon_proofs_lookup (lookup_id),
     INDEX idx_patreon_proofs_user_status (user_id, status, expires_at),
     INDEX idx_patreon_proofs_token_hash (token_hash),
+    INDEX idx_patreon_delivery_hash (delivery_hash,status),
     INDEX idx_patreon_proofs_email_hash (proof_email_hash, created_at),
     INDEX idx_patreon_proofs_purge (purge_after_at),
     CONSTRAINT fk_patreon_proofs_user FOREIGN KEY (user_id)

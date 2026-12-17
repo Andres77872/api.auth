@@ -27,17 +27,18 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Annotated, Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, HTTPException, Path
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.activity_logger import ActivityLogger, ActivityType
 from src.Util.db import is_root_user
-from src.Util.db import db_email_templates
+from src.Util.db import db_email, db_email_templates
 from src.Util.db.db_email import list_user_emails
 from src.Util.decorators import log_and_handle_errors
 from src.Util.email.config import load_email_config, validate_email_readiness
@@ -47,7 +48,7 @@ from src.Util.email.provider import EmailProvider, EmailProviderError, EmailSend
 from src.Util.email.rate_limit import EmailRateLimiter, RateLimitExceeded
 from src.Util.email.resend_provider import ResendProvider
 from src.Util.email.route_support import client_ip, hash_route_value, user_agent
-from src.Util.email.security import sanitize_email_log_value
+from src.Util.email.security import delivery_blocked, sanitize_email_log_value, single_recipient
 from src.Util.email.templates import (
     DYNAMIC_TEMPLATE_PURPOSES,
     EmailTemplateDisabled,
@@ -154,7 +155,6 @@ def _load_template(code: str, *, allow_disabled: bool = True) -> TransactionalEm
     try:
         return resolve_template(
             code,
-            fail_closed_on_db_error=True,
             allow_disabled=allow_disabled,
         )
     except EmailTemplateDisabled as exc:
@@ -204,7 +204,9 @@ def _provider_from_config(config) -> EmailProvider:
         return ResendProvider.from_config(config)
     if config.provider == "mailpit":
         return MailpitProvider.from_config(config)
-    return FakeEmailProvider()
+    if config.provider == "fake" and config.explicit_test_runtime:
+        return FakeEmailProvider()
+    raise ValidationError(message="Invalid email provider", error_code=ErrorCode.INVALID_INPUT)
 
 
 def _summary(code: str) -> Dict[str, Any]:
@@ -581,7 +583,7 @@ async def preview_email_template(
     code = _require_known_code(template_code)
     try:
         template = _resolve_draft(code, body)
-        rendered = render_template_parts(template, sample_variables(code, template.allowed_variables))
+        rendered = render_template_parts(replace(template, is_enabled=True), sample_variables(code, template.allowed_variables))
     except (EmailTemplateError, TemplateValidationError) as exc:
         raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
 
@@ -691,7 +693,7 @@ async def send_test_email_template(
     recipient = activated[0]
     recipient_email = str(recipient.get("email_normalized") or "").strip()
     recipient_masked = str(recipient.get("email_masked") or "your address")
-    if not recipient_email:
+    if not single_recipient(recipient_email):
         raise ValidationError(
             message="Your verified email address is unavailable",
             error_code=ErrorCode.INVALID_INPUT,
@@ -733,7 +735,22 @@ async def send_test_email_template(
     except (EmailTemplateError, TemplateValidationError) as exc:
         raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
 
+    if config.provider == "resend":
+        raise HTTPException(status_code=503, detail="Direct test delivery requires a capture transport")
+    try:
+        permitted = not delivery_blocked(recipient_hash, db_email.is_recipient_suppressed) and (
+            db_email.authorize_email_test(
+                user_id=log_context.user_id, recipient_hash=recipient_hash,
+                template_code=code, revision=template.revision,
+            ) is True
+        )
+    except Exception:
+        raise HTTPException(status_code=503, detail="Test delivery authorization unavailable") from None
+    if not permitted:
+        raise ValidationError(message="Test delivery is not permitted", error_code=ErrorCode.INVALID_INPUT)
     provider = _provider_from_config(config)
+    if provider.provider_name != config.provider:
+        raise HTTPException(status_code=503, detail="Test delivery provider unavailable")
     send_request = EmailSendRequest(
         message_id=message_id,
         from_address=config.from_address or "no-reply@example.invalid",
@@ -747,13 +764,16 @@ async def send_test_email_template(
         reply_to=config.reply_to_address,
     )
     try:
-        provider.send(send_request)
-    except EmailProviderError as exc:
-        logger.warning("email template test send failed", exc_info=True)
+        result = provider.send(send_request)
+        if (result.provider != config.provider or result.status != "sent"
+                or not str(result.provider_message_id or "").strip()):
+            raise EmailProviderError("Unconfirmed delivery result", retryable=False)
+    except EmailProviderError:
+        logger.warning("email template test send failed")
         raise ValidationError(
             message="Test email could not be sent by the provider",
             error_code=ErrorCode.INVALID_INPUT,
-        ) from exc
+        ) from None
 
     _audit(
         log_context,

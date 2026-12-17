@@ -243,10 +243,21 @@ class SystemMetrics:
             dead = int(health.get("dead_count") or 0)
             sent = int(health.get("sent_count") or 0)
             terminal = int(health.get("terminal_count") or 0)
+            uncertain = int(health.get("uncertain_count") or 0)
+            expired = int(health.get("expired_dispatches") or 0)
+            overdue = int(health.get("events_overdue") or 0)
+            review = int(health.get("events_review") or 0)
             denominator = sent + dead
             success_ratio = round(sent / denominator, 4) if denominator else None
             return {
-                "status": "healthy",
+                "status": "degraded" if uncertain or expired or overdue or review else "healthy",
+                "events_pending": int(health.get("events_pending") or 0),
+                "events_overdue": overdue,
+                "events_review": review,
+                "pending_by_provider": {p: int(health.get(f"{p}_pending") or 0)
+                                        for p in ("mailpit", "resend", "fake")},
+                "uncertain_count": uncertain,
+                "expired_dispatches": expired,
                 "queue_depth": pending + retry,
                 "pending_count": pending,
                 "processing_count": processing,
@@ -258,13 +269,13 @@ class SystemMetrics:
                 "oldest_pending_age_seconds": health.get("oldest_pending_age_seconds"),
                 "last_check": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
-        except Exception as e:
+        except Exception:
             return {
                 "status": "unknown",
-                "queue_depth": 0,
-                "dlq_depth": 0,
+                "queue_depth": None,
+                "dlq_depth": None,
                 "success_ratio": None,
-                "error": str(e),
+                "error": "Email outbox unavailable",
                 "last_check": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
 
@@ -1173,6 +1184,8 @@ class SystemMetrics:
                     "signature_failure_rate_per_minute": 0,
                     "max_delivery_lag_seconds": 0,
                     "retrying_deliveries": 0,
+                    "failed_deliveries_24h": 0,
+                    "abandoned_deliveries_24h": 0,
                     "duplicate_events_24h": 0,
                     "idempotency_conflicts_24h": 0,
                     "last_check": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -1185,38 +1198,59 @@ class SystemMetrics:
             duplicate_events_24h = 0
             idempotency_conflicts_24h = 0
             retrying_deliveries = 0
+            failed_deliveries_24h = 0
+            abandoned_deliveries_24h = 0
 
+            # The ledger procedures stamp these rows with NOW(), so the queries compare
+            # against NOW() too.
             try:
                 row = SystemMetrics._fetch_one_metric_row(
                     """
-                    SELECT
-                        SUM(CASE WHEN signature_valid = 0 THEN 1 ELSE 0 END) AS signature_failures,
-                        SUM(CASE WHEN status IN ('failed','processing','resync_required') OR retry_after_at IS NOT NULL THEN 1 ELSE 0 END) AS retrying_deliveries,
-                        MAX(TIMESTAMPDIFF(SECOND, received_at, COALESCE(processed_at, UTC_TIMESTAMP()))) AS max_delivery_lag_seconds
+                    SELECT SUM(CASE WHEN signature_valid = 0 THEN 1 ELSE 0 END) AS signature_failures
                     FROM billing_webhook_deliveries
-                    WHERE received_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND)
+                    WHERE received_at >= DATE_SUB(NOW(), INTERVAL %s SECOND)
                     """,
                     (max(1, int(failure_window_seconds)),),
                 ) or {}
                 signature_failures = SystemMetrics._safe_int(row.get("signature_failures"), 0)
-                retrying_deliveries = SystemMetrics._safe_int(row.get("retrying_deliveries"), 0)
-                max_lag_seconds = SystemMetrics._safe_int(row.get("max_delivery_lag_seconds"), 0)
             except Exception:
                 signature_failures = 0
-                retrying_deliveries = 0
-                max_lag_seconds = 0
 
+            # Outcome counters. `failed` and `resync_required` deliveries wait for a retry,
+            # a resend or a sync job; `processing` is a retry in flight. A delivery still
+            # `received` or `processing` past its lease was abandoned: the process died or
+            # its outcome was not recorded. The lag of a finished delivery runs from its
+            # first receipt to its recorded outcome, retries included.
             try:
-                duplicate_row = SystemMetrics._fetch_one_metric_row(
+                outcome_row = SystemMetrics._fetch_one_metric_row(
                     """
-                    SELECT SUM(CASE WHEN status = 'replay' THEN 1 ELSE 0 END) AS duplicate_events
+                    SELECT
+                        SUM(CASE WHEN status IN ('failed','processing','resync_required') THEN 1 ELSE 0 END) AS retrying_deliveries,
+                        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_deliveries,
+                        SUM(CASE WHEN status IN ('received','processing')
+                                  AND COALESCE(retry_after_at, DATE_ADD(received_at, INTERVAL %s SECOND)) < NOW()
+                            THEN 1 ELSE 0 END) AS abandoned_deliveries,
+                        SUM(CASE WHEN status = 'replay' THEN 1 ELSE 0 END) AS duplicate_events,
+                        MAX(TIMESTAMPDIFF(SECOND, received_at, COALESCE(processed_at, NOW()))) AS max_delivery_lag_seconds
                     FROM billing_webhook_deliveries
-                    WHERE received_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+                    WHERE received_at >= DATE_SUB(NOW(), INTERVAL %s SECOND)
                     """,
+                    (
+                        constants.BILLING_WEBHOOK_DELIVERY_LEASE_SECONDS,
+                        constants.BILLING_WEBHOOK_DELIVERY_METRICS_WINDOW_SECONDS,
+                    ),
                 ) or {}
-                duplicate_events_24h = SystemMetrics._safe_int(duplicate_row.get("duplicate_events"), 0)
+                retrying_deliveries = SystemMetrics._safe_int(outcome_row.get("retrying_deliveries"), 0)
+                failed_deliveries_24h = SystemMetrics._safe_int(outcome_row.get("failed_deliveries"), 0)
+                abandoned_deliveries_24h = SystemMetrics._safe_int(outcome_row.get("abandoned_deliveries"), 0)
+                duplicate_events_24h = SystemMetrics._safe_int(outcome_row.get("duplicate_events"), 0)
+                max_lag_seconds = SystemMetrics._safe_int(outcome_row.get("max_delivery_lag_seconds"), 0)
             except Exception:
+                retrying_deliveries = 0
+                failed_deliveries_24h = 0
+                abandoned_deliveries_24h = 0
                 duplicate_events_24h = 0
+                max_lag_seconds = 0
 
             try:
                 idem_row = SystemMetrics._fetch_one_metric_row(
@@ -1250,6 +1284,8 @@ class SystemMetrics:
                 ),
                 "max_delivery_lag_seconds": max_lag_seconds,
                 "retrying_deliveries": retrying_deliveries,
+                "failed_deliveries_24h": failed_deliveries_24h,
+                "abandoned_deliveries_24h": abandoned_deliveries_24h,
                 "duplicate_events_24h": duplicate_events_24h,
                 "idempotency_conflicts_24h": idempotency_conflicts_24h,
                 "retry_after_seconds": redis_counts.get("max_ttl_seconds"),
@@ -1262,6 +1298,9 @@ class SystemMetrics:
                 "signature_failure_count": 0,
                 "signature_failure_rate_per_minute": 0,
                 "max_delivery_lag_seconds": 0,
+                "retrying_deliveries": 0,
+                "failed_deliveries_24h": 0,
+                "abandoned_deliveries_24h": 0,
                 "duplicate_events_24h": 0,
                 "idempotency_conflicts_24h": 0,
                 "error": sanitize_billing_sensitive_text(str(e)),

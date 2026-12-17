@@ -114,11 +114,15 @@ class StripeBillingClient:
         api_version: str = SUPPORTED_STRIPE_API_VERSION,
         stripe_client: Any | None = None,
         max_network_retries: int = 2,
+        timeout_seconds: float | None = None,
     ) -> None:
         self._secret_key = _required_text(secret_key, name="Stripe secret key")
         self.api_version = _required_text(api_version, name="Stripe API version")
         self._stripe_client = stripe_client
         self.max_network_retries = max(0, int(max_network_retries))
+        # Limit for connecting and for each read of one HTTP request; None keeps the SDK's
+        # default of 80 seconds. A caller that answers a request while it waits sets it.
+        self.timeout_seconds = float(timeout_seconds) if timeout_seconds else None
 
     @classmethod
     def from_config(cls, config: Any, *, stripe_client: Any | None = None) -> "StripeBillingClient":
@@ -135,10 +139,14 @@ class StripeBillingClient:
     def sdk_client(self) -> Any:
         if self._stripe_client is None:
             stripe = _stripe_module()
+            options: dict[str, Any] = {}
+            if self.timeout_seconds is not None:
+                options["http_client"] = stripe.new_default_http_client(timeout=self.timeout_seconds)
             self._stripe_client = stripe.StripeClient(
                 self._secret_key,
                 stripe_version=self.api_version,
                 max_network_retries=self.max_network_retries,
+                **options,
             )
         return self._stripe_client
 

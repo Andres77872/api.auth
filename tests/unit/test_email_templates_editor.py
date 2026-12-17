@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.email_fixtures import catalog_row as _catalog_row
+
 from src.Util.email import mailpit
 from src.Util.email.templates import (
     EmailTemplateDisabled,
@@ -19,7 +21,6 @@ from src.Util.email.templates import (
     allowed_variables,
     render_transactional_template,
     render_template_parts,
-    render_transactional_template,
     resolve_template,
     sample_variables,
 )
@@ -34,29 +35,15 @@ from src.Util.email.template_validation import (
 ACTIVATION_LINK = "https://app.example.com/auth/email/verify?token=lookupabcdef0123.secretabcdef0123456"
 
 
-def _catalog_row(code: str, **overrides):
-    tpl = TEMPLATES[code]
-    row = {
-        "template_code": code,
-        "purpose": tpl.purpose,
-        "allowed_variables": sorted(allowed_variables(code)),
-        "required_variables": list(tpl.required_variables),
-        "is_builtin": True,
-        "is_enabled": True,
-        "revision": 3,
-        "version": 7,
-        "subject_template": tpl.subject_template,
-        "html_template": tpl.html_template,
-        "text_template": tpl.text_template,
-        "is_active": 1,
-    }
-    row.update(overrides)
-    return row
-
-
 # --------------------------------------------------------------------------- #
 # Engine: rendering, best-practice markup, token extractability
 # --------------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def enabled_catalog(monkeypatch):
+    from src.Util.db import db_email_templates
+    monkeypatch.setattr(db_email_templates, "get_active_template", _catalog_row)
+
+
 def test_activation_renders_with_best_practice_markup():
     rendered = render_transactional_template("email_activation", {"activation_link": ACTIVATION_LINK})
     assert "Activate" in rendered.subject
@@ -94,7 +81,7 @@ def test_activation_link_is_extractable_like_e2e():
         "<p>$app_name {0.__class__.__mro__}</p>",          # str.format payload -> literal
         "<p>$app_name {activation_link.__globals__}</p>",  # format attr access -> literal
         "<p>$app_name {{7*7}}</p>",                        # jinja-ish -> literal
-        "<p>$app_name $activation_link.__class__</p>",     # dotted $ -> attr stays literal
+        "<p>$app_name $app_name.__class__</p>",     # dotted $ -> attr stays literal
     ],
 )
 def test_format_style_payloads_are_inert(monkeypatch, evil_html):
@@ -103,7 +90,7 @@ def test_format_style_payloads_are_inert(monkeypatch, evil_html):
         code="email_activation",
         purpose="email_activation",
         subject_template="Activate your $app_name email",
-        html_template=evil_html,
+        html_template=evil_html + '<a href="$activation_link">Activate</a>',
         text_template="$activation_link",
         required_variables=("activation_link",),
     )
@@ -157,27 +144,26 @@ def test_resolver_uses_db_active_version(monkeypatch):
     assert rendered.headers.get("X-Template-Revision") == "9"
 
 
-def test_resolver_falls_back_when_db_empty(monkeypatch):
+def test_missing_catalog_never_authorizes_delivery(monkeypatch):
     from src.Util.db import db_email_templates
 
     monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: None)
-    resolved = resolve_template("email_activation")
-    assert resolved.source == "code"
-    assert resolved.version is None
+    with pytest.raises(EmailTemplateError):
+        resolve_template("email_activation")
 
 
-def test_resolver_falls_back_on_db_error(monkeypatch):
+def test_valid_builtin_control_with_no_version_uses_matching_code(monkeypatch):
     from src.Util.db import db_email_templates
+    from src.Util.email.templates import template_digest
 
-    def boom(code):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(db_email_templates, "get_active_template", boom)
-    # Must NOT raise into the render path — delivery cannot depend on the table.
-    resolved = resolve_template("email_activation")
-    assert resolved.source == "code"
-    rendered = render_transactional_template("email_activation", {"activation_link": ACTIVATION_LINK})
-    assert "Activate" in rendered.subject
+    code = "email_activation"
+    row = _catalog_row(code, revision=1, version=None, subject_template=None, html_template=None,
+                       text_template=None, builtin_digest=template_digest(TEMPLATES[code]))
+    monkeypatch.setattr(db_email_templates, "get_active_template", lambda _: row)
+    assert resolve_template(code).source == "code"
+    row["has_versions"] = True
+    with pytest.raises(EmailTemplateError):
+        resolve_template(code)
 
 
 def test_resolver_raises_retryable_lookup_error_in_worker_mode(monkeypatch):
@@ -188,19 +174,19 @@ def test_resolver_raises_retryable_lookup_error_in_worker_mode(monkeypatch):
 
     monkeypatch.setattr(db_email_templates, "get_active_template", boom)
     with pytest.raises(EmailTemplateLookupError):
-        resolve_template("email_activation", fail_closed_on_db_error=True)
+        resolve_template("email_activation")
 
 
-def test_invalid_db_row_falls_back(monkeypatch):
+def test_incomplete_version_is_rejected(monkeypatch):
     from src.Util.db import db_email_templates
 
     monkeypatch.setattr(
         db_email_templates,
         "get_active_template",
-        lambda code: {"version": 3, "subject_template": "", "html_template": "", "text_template": ""},
+        lambda code: _catalog_row(code, version=3, subject_template="", html_template="", text_template=""),
     )
-    resolved = resolve_template("email_activation")
-    assert resolved.source == "code"
+    with pytest.raises(EmailTemplateError):
+        resolve_template("email_activation")
 
 
 def test_dynamic_enabled_template_resolves_and_renders(monkeypatch):
@@ -225,7 +211,6 @@ def test_dynamic_enabled_template_resolves_and_renders(monkeypatch):
     rendered = render_transactional_template(
         "ops_notice",
         {"notice": "Template update"},
-        fail_closed_on_db_error=True,
     )
 
     assert rendered.subject == "Notice Template update"
@@ -246,9 +231,9 @@ def test_disabled_template_raises_disabled_even_if_body_is_invalid(monkeypatch):
     monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: row)
 
     with pytest.raises(EmailTemplateDisabled):
-        resolve_template("email_activation", fail_closed_on_db_error=True)
+        resolve_template("email_activation")
 
-    disabled = resolve_template("email_activation", fail_closed_on_db_error=True, allow_disabled=True)
+    disabled = resolve_template("email_activation", allow_disabled=True)
     assert disabled.is_enabled is False
     assert disabled.source == "code"
 
@@ -269,7 +254,7 @@ def test_invalid_db_row_dead_letters_in_worker_mode(monkeypatch):
     )
 
     with pytest.raises(EmailTemplateError):
-        resolve_template("email_activation", fail_closed_on_db_error=True)
+        resolve_template("email_activation")
 
 
 # --------------------------------------------------------------------------- #
@@ -278,7 +263,7 @@ def test_invalid_db_row_dead_letters_in_worker_mode(monkeypatch):
 def test_preview_matches_worker_render(monkeypatch):
     from src.Util.db import db_email_templates
 
-    monkeypatch.setattr(db_email_templates, "get_active_template", lambda code: None)
+    monkeypatch.setattr(db_email_templates, "get_active_template", _catalog_row)
     variables = sample_variables("password_reset")
     worker = render_transactional_template("password_reset", variables)
     template = resolve_template("password_reset")
@@ -336,7 +321,7 @@ def test_validator_rejects(label, overrides):
 
 
 def _padded_html(filler: str, target_bytes: int) -> str:
-    base = "<p>$activation_link</p><p></p>"
+    base = '<a href="$activation_link">Activate</a><p></p>'
     pad = (target_bytes - len(base.encode("utf-8"))) // len(filler.encode("utf-8"))
     return base[:-4] + filler * pad + "</p>"
 
@@ -680,6 +665,8 @@ async def test_route_send_test_carries_configured_reply_to(monkeypatch, configur
     from src.Util.email.fake_provider import FakeEmailProvider
 
     provider = FakeEmailProvider()
+    monkeypatch.setattr(route.db_email, "is_recipient_suppressed", lambda digest: False)
+    monkeypatch.setattr(route.db_email, "authorize_email_test", lambda **kwargs: True)
     monkeypatch.setenv("EMAIL_DELIVERY_ENABLED", "true")
     monkeypatch.setenv("EMAIL_PROVIDER", "fake")
     monkeypatch.setenv("EMAIL_REPLY_TO_ADDRESS", configured)
@@ -715,3 +702,103 @@ async def test_route_send_test_carries_configured_reply_to(monkeypatch, configur
     assert len(provider.sent_messages) == 1
     assert provider.sent_messages[0].to == ["root@example.test"]
     assert provider.sent_messages[0].reply_to == expected
+
+
+@pytest.mark.parametrize("change", [
+    {"subject_template": "$activation_link"},
+    {"html_template": "<p>$activation_link</p>"},
+    {"html_template": '<!--<a href="$activation_link">Confirm</a>-->'},
+    {"html_template": '<a hidden href="$activation_link">Confirm</a>'},
+    {"html_template": '<a href="$activation_link"><span style="display:none">Confirm</span></a>'},
+    {"html_template": '<style>a {opacity:0}</style><a href="$activation_link">Confirm</a>'},
+    {"html_template": '<div style="opacity:0.0!important"><a href="$activation_link">Confirm</a></div>'},
+    {"html_template": '<a inert href="$activation_link">Confirm</a>'},
+    {"html_template": '<a style="content-visibility: hidden" href="$activation_link">Confirm</a>'},
+    {"html_template": '<a href="https://example.test/?next=$activation_link">Confirm</a>'},
+    {"html_template": '<a href="$activation_link">Go</a><img src="$activation_link">'},
+    {"html_template": '<a href="$activation_link" href="https://example.test">Go</a>'},
+    {"text_template": 'https://example.test/?next=$activation_link'},
+    {"text_template": "Open the button above"},
+])
+def test_action_placement_is_mandatory_at_save_and_render(change):
+    from dataclasses import replace
+    with pytest.raises(TemplateValidationError):
+        validate_template_draft(**_activation_draft(**change))
+    with pytest.raises(EmailTemplateError):
+        render_template_parts(replace(TEMPLATES["email_activation"], **change), sample_variables("email_activation"))
+
+
+def test_render_checks_origin_path_proof_and_headers(monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://app.example.com")
+    for name in ("AUTH_EMAIL_PUBLIC_BASE_URL", "PUBLIC_AUTH_BASE_URL", "BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    tpl = TEMPLATES["email_activation"]
+    render_template_parts(tpl, {"activation_link": ACTIVATION_LINK}, delivery=True)
+    for value in (ACTIVATION_LINK.replace("app.", "other."), ACTIVATION_LINK.replace("verify", "reset"),
+                  ACTIVATION_LINK + "&next=x", ACTIVATION_LINK.replace("https:", "http:")):
+        with pytest.raises(EmailTemplateError):
+            render_template_parts(tpl, {"activation_link": value}, delivery=True)
+    with pytest.raises(EmailTemplateError):
+        render_template_parts(tpl, {"activation_link": ACTIVATION_LINK, "app_name": "test\r\nother"})
+    with pytest.raises(EmailTemplateError):
+        render_template_parts(TEMPLATES["patreon_link_proof"], {**sample_variables("patreon_link_proof"),
+                                                               "proof_token": "other.code"})
+
+
+@pytest.mark.parametrize("reserved", ["reset_link", "access_token", "api_key", "user_password", "proof_token"])
+def test_dynamic_templates_cannot_declare_identity_secrets(reserved):
+    with pytest.raises(TemplateValidationError):
+        validate_template_draft(template_code="dynamic_mail", purpose="security_notification",
+                                allowed_variable_names=(reserved,), required_variable_names=(),
+                                subject_template="Notice", html_template="<p>Notice</p>", text_template="Notice")
+
+
+def test_generated_seed_content_is_current():
+    from scripts.generate_email_seeds import SCHEMA, content
+    assert content() in SCHEMA.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", ["blocked", "lookup_error", "ownership_changed", "revision_error"])
+async def test_direct_test_does_not_bypass_recipient_guards(monkeypatch, condition):
+    from unittest.mock import Mock
+    from fastapi import HTTPException
+    from src.routes import email_templates as route
+
+    monkeypatch.setenv("EMAIL_DELIVERY_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_PROVIDER", "fake")
+    monkeypatch.setattr(route, "is_root_user", lambda _: True)
+    monkeypatch.setattr(route, "list_user_emails", lambda _: [
+        {"status": "activated", "email_normalized": "test@example.test"},
+    ])
+    monkeypatch.setattr(route, "EmailRateLimiter", Mock())
+    factory = Mock()
+    monkeypatch.setattr(route, "_provider_from_config", factory)
+    lookup = Mock(return_value=condition == "blocked", side_effect=ConnectionError if condition == "lookup_error" else None)
+    auth = Mock(return_value=condition != "ownership_changed", side_effect=ConnectionError if condition == "revision_error" else None)
+    monkeypatch.setattr(route.db_email, "is_recipient_suppressed", lookup)
+    monkeypatch.setattr(route.db_email, "authorize_email_test", auth)
+    error = HTTPException if condition.endswith("error") else ValidationError
+    with pytest.raises(error) as result:
+        await route.send_test_email_template.__wrapped__(
+            template_code="delivery_operation", body=None, credentials=None,
+            log_context=type("Ctx", (), {"user_id": "test", "ip_address": "127.0.0.1"})(),
+        )
+    if error == HTTPException:
+        assert result.value.status_code == 503
+    lookup.assert_called_once()
+    factory.assert_not_called()
+
+
+def test_admin_recovery_always_identifies_the_initiator_in_both_bodies():
+    from dataclasses import replace
+
+    template = TEMPLATES["admin_password_reset"]
+    values = sample_variables(template.code)
+    rendered = render_template_parts(template, {**values, "admin_notice": "user-initiated"})
+    for body in (rendered.html, rendered.text):
+        assert "An authorized administrator requested" in body and "user-initiated" not in body
+    for key in ("html_template", "text_template"):
+        change = {key: getattr(template, key).replace("$admin_notice", "")}
+        with pytest.raises(EmailTemplateError):
+            render_template_parts(replace(template, **change), values)

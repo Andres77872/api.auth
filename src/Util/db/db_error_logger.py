@@ -100,7 +100,15 @@ def log_error_to_database(
         Error ID if successful, None if logging failed
     """
     try:
-        # Generate error hash
+        # Validation exceptions and SDK traces may embed the entire request.
+        # Keep only the classification on bearer-link and mail routes.
+        if request_path and request_path.startswith((
+            "/auth/password", "/auth/email", "/auth/patreon/link", "/users/me/emails",
+            "/admin/email", "/internal/email", "/webhooks/email",
+        )):
+            function_params = error_details = database_error = error_context = None
+            original_error_message = stack_trace = None
+            error_message = error_code
         error_hash = generate_error_hash(
             error_code,
             error_message,
@@ -115,7 +123,7 @@ def log_error_to_database(
         session_id = audit_session_id(session_id)
         
         # Convert dicts to JSON strings for database storage
-        query_params_json = json.dumps(request_query_params) if request_query_params else None
+        query_params_json = None  # Do not persist arbitrary URL data in the error ledger.
         function_params_json = json.dumps(function_params) if function_params else None
         error_details_json = json.dumps(error_details) if error_details else None
         database_error_json = json.dumps(database_error) if database_error else None

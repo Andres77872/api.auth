@@ -4,7 +4,7 @@
 # in a single container.
 #
 # Unlike scripts/run_email_worker.sh / scripts/run_patreon_worker.sh (systemd
-# --user host: source .env, use .venv), this reads all configuration from the
+# --user host: use .venv), this reads all configuration from the
 # container environment (passed via `docker run --env-file` / compose
 # `environment:`). src/Util/db_config.py raises at import if DB_HOST is missing,
 # so those vars must be present in the env.
@@ -59,7 +59,7 @@ fi
 
 # API server. --timeout-keep-alive 130: the magic-worlds BFF pools its connection
 # for 120 s, so a validation after a pause reuses it instead of reconnecting.
-uvicorn src.main:app --host 0.0.0.0 --port "${PORT:-8000}" --proxy-headers --forwarded-allow-ips "${FORWARDED_ALLOW_IPS}" --timeout-keep-alive 130 &
+uvicorn src.main:app --no-access-log --host 0.0.0.0 --port "${PORT:-8000}" --proxy-headers --forwarded-allow-ips "${FORWARDED_ALLOW_IPS}" --timeout-keep-alive 130 &
 API_PID=$!
 
 wait -n            # return when any child exits

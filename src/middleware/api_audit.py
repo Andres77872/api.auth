@@ -20,6 +20,7 @@ from src.Util.api_audit_logger import (
     generate_audit_id,
     generate_request_id
 )
+from src.Util.audit_paths import audit_path_digest
 from src.Util.audit_session_id import audit_session_id
 from src.Util.auth_constants import PATREON_WEBHOOK_ROUTE
 from src.mcp_auth import is_protocol_request
@@ -84,7 +85,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
             # The generic audit captures bodies and redirects, including one-time OAuth credentials.
             return await call_next(request)
         should_log = APIAuditLogger.should_log_request(request.url.path, request.method)
-        logger.debug(f"API Audit Middleware: {request.method} {request.url.path} - should_log={should_log}")
+        logger.debug("API audit: %s enabled=%s", request.method, should_log)
         
         if not should_log:
             return await call_next(request)
@@ -135,15 +136,9 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
         # Get client IP address
         client_ip = self._get_client_ip(request)
         
-        # Get user agent and referer
+        # Drop the raw Referer and query before constructing any audit record.
         user_agent = request.headers.get("user-agent")
-        referer = request.headers.get("referer")
-        
-        # Get request headers (convert to dict)
-        request_headers = dict(request.headers)
-        
-        # Get query parameters
-        request_query = dict(request.query_params) if request.query_params else None
+        request_headers = APIAuditLogger.filter_headers(dict(request.headers))
         
         # Capture only bytes read normally by parsers/handlers. Never force a
         # complete-body read or replace BaseHTTPMiddleware's cached receive.
@@ -156,26 +151,27 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
         route_pattern = self._route_pattern(request)
         
         # Log request start immediately (more reliable than background tasks)
-        logger.info(f"API Audit Middleware: Capturing request [{request.method}] {str(request.url.path)}")
+        logger.info("API audit: %s %s", request.method, route_pattern or "/<unmatched>")
         APIAuditLogger.log_request(
             audit_id=audit_id,
             request_id=request_id,
             http_method=request.method,
-            endpoint_path=str(request.url.path),
+            endpoint_path=route_pattern or "/<unmatched>",
             route_pattern=route_pattern,
             user_id=user_id,
             user_type=user_type,
             session_id=session_id,
             request_headers=request_headers,
             request_body=request_body,
-            request_query=request_query,
+            request_query=None,
             request_size_bytes=body_state.received_bytes,
             client_ip=client_ip,
             user_agent=user_agent,
-            referer=referer,
+            referer=None,
             project_id=project_id,
             metadata=None,
-            auth_method=auth_method
+            auth_method=auth_method,
+            endpoint_digest=audit_path_digest(path) if route_pattern and "{" in route_pattern else None,
         )
         
         # Process request
@@ -238,7 +234,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
             tags = self._add_route_specific_tags(path, tags, status_code=status_code)
             
             # Get response headers
-            response_headers = dict(response.headers) if hasattr(response, 'headers') else {}
+            response_headers = APIAuditLogger.filter_headers(dict(response.headers))
             
             # Get response size (estimate)
             response_size_bytes = 0

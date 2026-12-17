@@ -207,6 +207,7 @@ class ErrorCode(str, Enum):
     BILLING_SYNC_DEGRADED = "EXT_8213"
     BILLING_RATE_LIMITED = "EXT_8214"
     BILLING_SECURITY_EVENT = "EXT_8215"
+    BILLING_SUBSCRIPTION_ALREADY_ACTIVE = "EXT_8216"
 
     # Transactional auth email errors (9xxx)
     EMAIL_DELIVERY_DISABLED = "EMAIL_9001"
@@ -612,6 +613,8 @@ BILLING_NEUTRAL_PUBLIC_MESSAGE = "Billing request could not be completed."
 BILLING_PROVIDER_UNAVAILABLE_MESSAGE = "Billing service is not available."
 BILLING_RATE_LIMITED_MESSAGE = "Too many billing requests. Please try again later."
 BILLING_SECURITY_PUBLIC_MESSAGE = "Request could not be completed."
+# Sent to a trusted backend that can already read the same fact from the billing status route.
+BILLING_SUBSCRIPTION_ALREADY_ACTIVE_MESSAGE = "The user already has a subscription in this billing group."
 
 OAUTH_ERROR_PUBLIC_MESSAGES: Dict[ErrorCode, str] = {
     ErrorCode.OAUTH_PROVIDER_NOT_CONFIGURED: OAUTH_PROVIDER_UNAVAILABLE_MESSAGE,
@@ -683,6 +686,7 @@ STRIPE_BILLING_ERROR_PUBLIC_MESSAGES: Dict[ErrorCode, str] = {
     ErrorCode.BILLING_SYNC_DEGRADED: BILLING_PROVIDER_UNAVAILABLE_MESSAGE,
     ErrorCode.BILLING_RATE_LIMITED: BILLING_RATE_LIMITED_MESSAGE,
     ErrorCode.BILLING_SECURITY_EVENT: BILLING_SECURITY_PUBLIC_MESSAGE,
+    ErrorCode.BILLING_SUBSCRIPTION_ALREADY_ACTIVE: BILLING_SUBSCRIPTION_ALREADY_ACTIVE_MESSAGE,
 }
 
 STRIPE_BILLING_ERROR_HTTP_STATUS: Dict[ErrorCode, int] = {
@@ -702,6 +706,7 @@ STRIPE_BILLING_ERROR_HTTP_STATUS: Dict[ErrorCode, int] = {
     ErrorCode.BILLING_SYNC_DEGRADED: 503,
     ErrorCode.BILLING_RATE_LIMITED: 429,
     ErrorCode.BILLING_SECURITY_EVENT: 401,
+    ErrorCode.BILLING_SUBSCRIPTION_ALREADY_ACTIVE: 409,
 }
 
 

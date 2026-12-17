@@ -45,7 +45,7 @@ def _connection_with_rows(*rows):
 
 def _call_change_user_password(db_users):
     return db_users.change_user_password(
-        user_id=USER_ID,
+        user_id=USER_ID, auth_generation=1, session_binding=bytes(32),
         current_password=CURRENT_PASSWORD,
         new_password=NEW_PASSWORD,
         username="contract-user",
@@ -53,7 +53,7 @@ def _call_change_user_password(db_users):
     )
 
 
-def test_change_user_password_locks_current_hash_verifies_hashes_and_commits_after_success():
+def test_change_user_password_verifies_outside_lock_then_conditionally_commits():
     from src.Util.db import db_users
 
     conn, cursor = _connection_with_rows(
@@ -71,13 +71,13 @@ def test_change_user_password_locks_current_hash_verifies_hashes_and_commits_aft
     executed_sql = "\n".join(
         str(call.args[0]) for call in cursor.execute.call_args_list if call.args
     ).upper()
-    assert "FOR UPDATE" in executed_sql
+    assert "FOR UPDATE" not in executed_sql
     assert "PASSWORD_HASH" in executed_sql
     verify_password.assert_called_once_with(CURRENT_PASSWORD, STORED_HASH)
     hash_password.assert_called_once_with(NEW_PASSWORD)
     cursor.callproc.assert_called_once_with(
         "sp_change_user_password_if_hash_matches",
-        [USER_ID, STORED_HASH, NEW_HASH],
+        [USER_ID, STORED_HASH, NEW_HASH, 1, bytes(32)],
     )
     conn.commit.assert_called_once()
     conn.rollback.assert_not_called()

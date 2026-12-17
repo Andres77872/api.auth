@@ -62,7 +62,9 @@ def root_operation(context, identity):
         session_length=0,
     )
     # Carry the original sign-in time. Opening a tool never refreshes a reauth proof.
-    claims = {"auth_time": identity.get("auth_time"), "session_id": identity["session_id"]}
+    claims = {field: identity.get(field) for field in (
+        "auth_time", "session_id", "family_id", "auth_generation",
+    )}
     binding = OperationSession(login, claims, min(identity["exp"], int(time.time()) + 60))
     marker = _current.set(binding)
     try:

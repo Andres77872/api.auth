@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -140,7 +141,7 @@ def _mailpit_message(api_base_url: str, message_id: str) -> dict[str, Any]:
 def _wait_for_proof_email(api_base_url: str, *, recipient: str) -> dict[str, Any]:
     for _ in range(30):
         for summary in _mailpit_messages(api_base_url):
-            recipients = " ".join(summary.get("To") or [])
+            recipients = [item["Address"] if isinstance(item, dict) else item for item in summary.get("To") or []]
             if recipient in recipients:
                 return _mailpit_message(api_base_url, summary["ID"])
         import time
@@ -158,10 +159,26 @@ def _extract_proof_token(message: dict[str, Any]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(client, e2e_env, monkeypatch, request):
+@pytest.mark.real_db
+async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(client, real_db_conn, monkeypatch, request):
     _require_local_e2e_enabled()
 
-    fake_patreon = _FakePatreonAPIServer(_member_payload()).start()
+    from src.Util.auth_lifecycle import issue_project_token_pair
+    from src.Util.db_config import CONNECTION_CONFIG, REDIS_CONFIG
+    from src.workers.email_worker import EmailWorker
+    from tests.integration.conftest import RealDBFactory
+
+    assert (CONNECTION_CONFIG["host"], REDIS_CONFIG["host"], real_db_conn.host) == (
+        "mysql-test", "redis-test", "mysql-test",
+    )
+    factory = RealDBFactory(real_db_conn)
+    request.addfinalizer(factory.cleanup)
+    chain = factory.create_full_chain()
+    pair = issue_project_token_pair(user=chain["user"], project=chain["project"])
+    recipient = "patron-" + secrets.token_hex(8) + "@example.test"
+    payload = _member_payload()
+    payload["data"][0]["attributes"]["email"] = recipient
+    fake_patreon = _FakePatreonAPIServer(payload).start()
     local_mailpit = _mailpit_server().start()
     request.addfinalizer(fake_patreon.stop)
     request.addfinalizer(local_mailpit.stop)
@@ -170,6 +187,14 @@ async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(cl
     monkeypatch.setenv("PATREON_API_BASE_URL", fake_patreon.base_url)
     monkeypatch.setenv("PATREON_CREATOR_ACCESS_TOKEN", "fake-local-patreon-creator-token-not-real")
     monkeypatch.setenv("PATREON_CAMPAIGN_IDS", "campaign-mw-alpha")
+    for key in ("PATREON_PROVIDER_SUB_PEPPER", "PATREON_EMAIL_HASH_PEPPER", "PATREON_PROOF_TOKEN_PEPPER",
+                "PATREON_ID_HMAC_SECRET"):
+        monkeypatch.setenv(key, secrets.token_hex(32))
+    monkeypatch.setenv("PATREON_CAMPAIGN_TIER_MAP", json.dumps({"campaigns": [{
+        "campaign_id": "campaign-mw-alpha", "tiers": [{"tier_id": "tier-mw-alpha-artisan",
+        "plan_code": "plus", "tier_code": "artisan", "tier_name": "Artisan", "priority": 10}],
+    }]}))
+    monkeypatch.setenv("AUTH_EMAIL_PUBLIC_BASE_URL", "https://app.example.test")
     monkeypatch.setenv("EMAIL_DELIVERY_ENABLED", "true")
     monkeypatch.setenv("EMAIL_PROVIDER", "mailpit")
     monkeypatch.setenv("MAILPIT_SMTP_HOST", local_mailpit.smtp_host)
@@ -177,21 +202,25 @@ async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(cl
     monkeypatch.setenv("MAILPIT_API_BASE_URL", local_mailpit.api_base_url)
 
     auth_headers = {
-        "Authorization": "Bearer fake-local-session-token-for-patreon-link",
+        "Authorization": "Bearer " + pair.access_token,
         "User-Agent": "patreon-local-mailpit-e2e-red-test",
     }
     link_request = await client.post(
         LINK_REQUEST_PATH,
-        json={"patreon_email_hint": "local-owner@example.test"},
+        json={"patreon_email_hint": recipient, "explicit_user_intent": True},
         headers=auth_headers,
     )
     _assert_future_route_exists(link_request, LINK_REQUEST_PATH)
     assert link_request.status_code == 202
     _assert_no_session_or_raw_provider_leak(link_request, context="link request")
 
-    proof_message = _wait_for_proof_email(local_mailpit.api_base_url, recipient="patron-different@example.test")
+    assert fake_patreon.calls
+    results = EmailWorker().drain_once()
+    assert "sent" in [r.status for r in results]
+    proof_message = _wait_for_proof_email(local_mailpit.api_base_url, recipient=recipient)
     proof_token = _extract_proof_token(proof_message)
 
+    assert proof_token in proof_message["HTML"] and proof_token in proof_message["Text"]
     confirm = await client.post(LINK_CONFIRM_PATH, json={"token": proof_token}, headers=auth_headers)
     _assert_future_route_exists(confirm, LINK_CONFIRM_PATH)
     assert confirm.status_code in {200, 202}
@@ -201,4 +230,6 @@ async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(cl
     _assert_future_route_exists(status, LINK_STATUS_PATH)
     assert status.status_code == 200
     _assert_no_session_or_raw_provider_leak(status, context="link status")
-    assert fake_patreon.calls, "link request must discover Patreon membership through the fake creator-owned API"
+    with real_db_conn.cursor() as cursor:
+        cursor.execute("SELECT status FROM patreon_link_proofs WHERE user_id=%s", (chain["user"]["id"],))
+        assert cursor.fetchone()["status"] == "consumed"

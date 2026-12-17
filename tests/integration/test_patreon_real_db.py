@@ -136,6 +136,8 @@ def _count(real_db_conn, sql: str, params: tuple) -> int:
 
 
 def _create_proof(user_id: str, campaign_db_id: str, token_hash: bytes) -> str:
+    from src.Util.email.config import load_email_config
+    from src.Util.email.security import hash_email
     lookup_id = secrets.token_hex(8)
     db_patreon.create_patreon_proof(
         proof_id=f"plp-{secrets.token_hex(8)}",
@@ -150,9 +152,10 @@ def _create_proof(user_id: str, campaign_db_id: str, token_hash: bytes) -> str:
         lookup_id=lookup_id,
         token_hash=token_hash,
         token_fingerprint="c" * 12,
-        expires_at=_utc(minutes=15),
+        proof_ttl_seconds=900,
         email_message_id=f"em-{secrets.token_hex(8)}",
         recipient_email="patron@example.test",
+        delivery_hash=hash_email("patron@example.test", pepper=load_email_config().hash_pepper_bytes),
         provider="fake",
         provider_idempotency_key=f"patreon-link-proof-{lookup_id}",
         render_payload_ciphertext=b"ciphertext",
@@ -160,6 +163,12 @@ def _create_proof(user_id: str, campaign_db_id: str, token_hash: bytes) -> str:
         created_user_agent_hash=None,
         metadata={"source": "real_db_test"},
     )
+    with _tuple_connection() as con, con.cursor() as cursor:
+        cursor.execute("SELECT p.proof_email_hash,m.recipient_hash FROM patreon_link_proofs p "
+                       "JOIN email_messages m ON m.id=p.email_message_id WHERE p.lookup_id=%s", (lookup_id,))
+        proof_hash, delivery = cursor.fetchone()
+        assert delivery != proof_hash
+        assert delivery == hash_email("patron@example.test", pepper=load_email_config().hash_pepper_bytes)
     return lookup_id
 
 
@@ -511,3 +520,32 @@ def test_catalog_mirror_upserts_and_retires_tiers(real_db_conn):
         (campaign_ref,),
     )
     assert active == 1
+
+
+@pytest.mark.parametrize("proof_state", ["pending", "consumed", "expired", "replaced"])
+def test_patreon_dispatch_requires_its_current_independent_proof(consumer, campaign, proof_state, monkeypatch):
+    from src.Util.db import db_email
+    from tests.integration.test_email_delivery_real_db import claim, begin, execute
+
+    monkeypatch.setattr(db_email, "get_connection", _tuple_connection)
+    digest = _digest()
+    with _real_db():
+        lookup = _create_proof(consumer["id"], campaign, digest)
+        proof, = execute("SELECT email_message_id,expires_at FROM patreon_link_proofs WHERE lookup_id=%s", (lookup,))
+        mid = proof["email_message_id"]
+        execute("UPDATE email_messages SET priority=0 WHERE id=%s", (mid,))
+        row = claim()
+        assert row["id"] == mid and row["proof_expires_at"] == proof["expires_at"]
+        if proof_state == "consumed":
+            db_patreon.consume_patreon_proof(
+                lookup_id=lookup, token_hash=digest, consumed_ip_hash=None, consumed_user_agent_hash=None,
+                user_id=consumer["id"],
+            )
+        if proof_state == "expired":
+            execute("UPDATE patreon_link_proofs SET expires_at=UTC_TIMESTAMP(),purge_after_at=UTC_TIMESTAMP()+INTERVAL 1 HOUR "
+                    "WHERE lookup_id=%s", (lookup,))
+        if proof_state == "replaced":
+            _create_proof(consumer["id"], campaign, _digest())
+        outcome = begin(row, lookup, digest)
+        assert outcome == "dispatching" if proof_state == "pending" else outcome in ("lost_lease", "cancelled")
+        execute("DELETE FROM email_messages WHERE id=%s", (mid,))

@@ -32,10 +32,12 @@ class EmailSendResult:
 class EmailProviderError(RuntimeError):
     """Provider send failure with sanitized metadata only."""
 
-    def __init__(self, message: str, *, metadata: Mapping[str, Any] | None = None, retryable: bool = True):
+    def __init__(self, message: str, *, metadata: Mapping[str, Any] | None = None,
+                 retryable: bool = True, uncertain: bool = False):
         super().__init__(message)
         self.metadata = dict(metadata or {})
         self.retryable = retryable
+        self.uncertain = uncertain
 
 
 class WebhookVerificationError(RuntimeError):

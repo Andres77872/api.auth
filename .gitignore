@@ -11,6 +11,7 @@
 test-results/
 .migration-backups/
 .env.prod2
+.dev/email-local/
 
 # Private assistant conversations, checkpoints and encrypted profiles
 .assistant-data/

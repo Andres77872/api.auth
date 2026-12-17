@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
 from src.Util.admin_scope import call_audit_reader
+from src.Util.audit_paths import audit_path_digest
 from src.Util.audit_session_id import audit_session_id
 from src.Util.db_config import get_connection
 from src.Util.db_error_wrapper import handle_db_operation
@@ -41,7 +42,7 @@ def get_audit_logs(
         offset: Number of results to skip (default 0)
         user_id: Filter by user ID
         project_id: Filter by project ID
-        endpoint_path: Filter by endpoint path (partial match)
+        endpoint_path: Filter by route pattern (partial match) or concrete path (exact)
         http_method: Filter by HTTP method
         status_code: Filter by response status code
         is_success: Filter by success/failure
@@ -65,6 +66,7 @@ def get_audit_logs(
                 is_success,
                 security_event,
                 days,
+                audit_path_digest(endpoint_path),
             ], allowed_projects)
 
             columns = [
@@ -129,6 +131,7 @@ def count_audit_logs(
                 is_success,
                 security_event,
                 days,
+                audit_path_digest(endpoint_path),
             ], allowed_projects)
 
             row = cur.fetchone()

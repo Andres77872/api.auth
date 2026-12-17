@@ -111,7 +111,6 @@ def fake_redis():
     with patch("src.Util.db_config.redis_client", fake), \
          patch("src.Util.cache_manager.redis_client", fake), \
          patch("src.Util.auth_lifecycle.redis_client", fake), \
-         patch("src.Util.email.route_support.redis_client", fake), \
          patch("src.Util.db.db_users.client", fake), \
          patch("src.Util.db.db_session_analytics.redis_client", fake), \
          patch("src.Util.system_metrics.redis_client", fake), \
@@ -331,6 +330,7 @@ def _make_mock_user(
     user.username = username
     user.email = email
     user.user_type = user_type
+    user.auth_generation = 1
     user.is_active = is_active
     user.assigned_project_id = assigned_project_id
     user.password_hash = password_hash
@@ -753,7 +753,7 @@ class RealDBFactory:
         self._created_users.append(user_id)
         return {
             "id": user_id, "user_hash": user_hash, "username": username,
-            "email": None, "user_type": user_type,
+            "email": None, "user_type": user_type, "auth_generation": 1,
         }
 
     def create_user_group(self, group_name: str = None,

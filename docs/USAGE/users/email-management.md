@@ -15,6 +15,19 @@ The endpoint inventory is in the [reference](reference.md#users-routes). The del
 worker, provider webhooks) is covered by the [email suite](../email/README.md) and
 `docs/RUNBOOKS/email-activation.md`.
 
+## Recent authentication
+
+Adding an address, resending activation, choosing a primary or removing an address requires a
+recent sign-in. Root operators need the same proof to resend activation or request a reset for
+another user. The default window is 300 seconds. On `401 AUTH_1008` sign in again or complete
+OAuth reauthentication in the same session, then retry the original intent once. Refreshing tokens
+preserves the original sign-in time. Listing addresses and presenting a public link need no step-up.
+
+Activation and password recovery end all earlier sessions. A password change with the current
+password, a change of primary address or a removal preserves only the authorizing sign-in.
+The previous eligible primary receives a security notice after an address change. When the last
+recovery address is removed, the response warns the caller. Sign in with the username to add one.
+
 ## Address lifecycle
 
 | Status | How a row gets there | Sign-in and reset links |
@@ -84,17 +97,18 @@ second check and then sends nothing.
 
 The limiter fails closed: if Redis is unavailable the send routes return `429`.
 
-Rate limits and the cooldown are checked **before** the `Idempotency-Key` replay. A retry therefore
-still consumes bucket capacity, and retrying a resend inside the cooldown returns `429` even with the
-same key.
+Rate limits and authorization precede a receipt lookup. A completed resend can replay before
+the cooldown check. Adding a pending address again during the database cooldown sends nothing.
 
 ## Idempotency-Key
 
 `POST /users/me/emails` and `POST /users/me/emails/{email_id}/resend` accept an optional
-`Idempotency-Key` header (1 to 128 characters from `A-Z a-z 0-9 . _ : -`; malformed keys are
-ignored). Repeating a completed request with the same key returns the stored `202` without sending
-again, for `EMAIL_IDEMPOTENCY_TTL_SECONDS` (default `86400`). The admin resend route does not read the
-header.
+`Idempotency-Key` header of 1 to 128 characters from `A-Z a-z 0-9 . _ : -`. Malformed keys
+return `400`. An unavailable receipt lookup returns `503`. The receipt and effect commit together.
+Within `EMAIL_IDEMPOTENCY_TTL_SECONDS` (default `86400`), repeating the same intent returns a
+neutral `202`. Reusing the same key for a different intent also returns `202` and leaves the
+original effect unchanged. Use a fresh key when changing input or link origin. Root resend
+ignores this header.
 
 ## Owner routes
 

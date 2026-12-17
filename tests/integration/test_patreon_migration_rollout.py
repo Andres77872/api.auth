@@ -251,7 +251,10 @@ def test_patreon_link_proof_email_outbox_purpose_is_supported_without_reusing_lo
 
     assert "patreon_link_proof" in email_messages, "email outbox must support patreon_link_proof purpose"
     assert "patreon_link_proof" not in local_email_tokens, "Patreon proof tokens must not overload local email activation tokens"
-    assert "patreon_link_proof" in email_sp, "email outbox procedures must permit the Patreon proof purpose"
+    assert "create procedure sp_email_enqueue_patreon_link_proof" not in email_sp
+    issuance = _procedure_block(patreon_sp, "sp_patreon_proof_create")
+    assert "insert into patreon_link_proofs" in issuance
+    assert "insert into email_messages" in issuance and "p_delivery_hash" in issuance
     assert "patreon_link_proof" in patreon_sp, "Patreon proof procedure must enqueue the Patreon proof email"
     assert "email_messages" in patreon_sp, "Patreon proof creation must use durable email outbox"
 

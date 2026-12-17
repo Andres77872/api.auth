@@ -33,7 +33,8 @@ def _email_seams():
     db_email.resend_user_email_activation.return_value = {"email_message_id": "m-2"}
     seams = {
         "db_email": db_email,
-        "load_route_email_config": MagicMock(return_value=SimpleNamespace(provider="mailpit")),
+        "load_route_email_config": MagicMock(return_value=SimpleNamespace(provider="mailpit", password_reset_token_ttl_seconds=3600)),
+        "email_change_authority": MagicMock(return_value={"auth_generation": 1, "session_binding": bytes(32)}),
         "hash_route_value": MagicMock(return_value=b"\x01" * 32),
         "_check_email_send_rate_limit": MagicMock(return_value=None),
         "_check_resend_cooldown": MagicMock(return_value=None),

@@ -25,6 +25,7 @@ def _project_refresh_hooks(user_hash="usr-hash-1", project_hash="prj-hash-1"):
         id="usr-db-1",
         user_hash=user_hash,
         username="consumer",
+        auth_generation=1,
         user_type="consumer",
         is_active=True,
     )
@@ -69,6 +70,7 @@ def test_issue_project_token_pair_writes_jti_and_family_keys(monkeypatch):
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -116,6 +118,7 @@ def test_issue_project_token_pair_writes_jti_and_family_keys(monkeypatch):
     anchor = _decode(anchor_raw)
     assert set(anchor) == {
         "anchor_version",
+        "auth_generation",
         "family_id",
         "session_id",
         "status",
@@ -137,7 +140,8 @@ def test_issue_project_token_pair_writes_jti_and_family_keys(monkeypatch):
         "refresh_ttl_seconds",
         "absolute_expires_at",
     }
-    assert anchor["anchor_version"] == 1
+    assert anchor["anchor_version"] == 2
+    assert anchor["auth_generation"] == family["auth_generation"] == pair.access_claims["auth_generation"] == 1
     assert anchor["family_id"] == family_id
     assert anchor["session_id"] == pair.refresh_claims["session_id"]
     assert anchor["status"] == "active"
@@ -162,6 +166,7 @@ def test_issue_project_token_pair_writes_jti_and_family_keys(monkeypatch):
 
     remembered = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-2",
             "user_hash": "usr-hash-2",
             "username": "remembered",
@@ -267,6 +272,7 @@ def test_rotate_refresh_succeeds_from_anchor_when_old_access_session_missing(mon
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -321,6 +327,7 @@ def test_remembered_refresh_rotation_keeps_original_absolute_expiry_in_final_wee
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -380,6 +387,7 @@ def test_missing_refresh_context_revokes_family_and_fails_closed(monkeypatch):
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -423,6 +431,7 @@ def test_revoked_family_fails_even_with_stale_anchor(monkeypatch):
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -460,6 +469,7 @@ def test_concurrent_refresh_presentations_allow_at_most_one_success(monkeypatch)
 
     pair = lifecycle.issue_project_token_pair(
         user={
+            "auth_generation": 1,
             "id": "usr-db-1",
             "user_hash": "usr-hash-1",
             "username": "consumer",
@@ -523,6 +533,7 @@ def test_reconstruct_project_context_uses_existing_db_hooks(monkeypatch):
         id="usr-db-1",
         user_hash="usr-hash-1",
         username="consumer",
+        auth_generation=1,
         user_type="consumer",
         is_active=True,
     )
@@ -536,6 +547,7 @@ def test_reconstruct_project_context_uses_existing_db_hooks(monkeypatch):
 
     context = lifecycle.reconstruct_auth_context(
         {
+            "auth_generation": 1,
             "scope": "project",
             "user_hash": "usr-hash-1",
             "project_hash": "prj-hash-1",
@@ -582,12 +594,14 @@ def test_reconstruct_platform_context_rejects_non_platform_user(monkeypatch):
         id="usr-db-2",
         user_hash="usr-hash-2",
         username="consumer",
+        auth_generation=1,
         user_type="consumer",
         is_active=True,
     )
 
     context = lifecycle.reconstruct_auth_context(
         {
+            "auth_generation": 1,
             "scope": "platform",
             "user_hash": "usr-hash-2",
             "family_id": "fam-platform-denied",
@@ -622,6 +636,7 @@ def test_reconstruct_context_missing_user_fails_closed_and_revokes_family(monkey
 
     context = lifecycle.reconstruct_auth_context(
         {
+            "auth_generation": 1,
             "scope": "project",
             "user_hash": "usr-hash-missing",
             "project_hash": "prj-hash-1",
@@ -662,12 +677,14 @@ def test_reconstruct_context_inactive_user_fails_closed_and_revokes_family(monke
         id="usr-db-inactive",
         user_hash="usr-hash-inactive",
         username="inactive",
+        auth_generation=1,
         user_type="consumer",
         is_active=False,
     )
 
     context = lifecycle.reconstruct_auth_context(
         {
+            "auth_generation": 1,
             "scope": "project",
             "user_hash": "usr-hash-inactive",
             "project_hash": "prj-hash-1",
@@ -699,7 +716,7 @@ def test_duplicate_refresh_inside_grace_window_keeps_family_alive(monkeypatch):
     monkeypatch.setattr(lifecycle, "redis_client", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -734,7 +751,7 @@ def test_reuse_after_grace_window_still_revokes_family(monkeypatch):
     monkeypatch.setattr(lifecycle, "redis_client", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -771,7 +788,7 @@ def test_older_ancestor_replay_is_never_treated_as_a_duplicate(monkeypatch):
     monkeypatch.setattr(lifecycle, "redis_client", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -804,6 +821,7 @@ def test_switch_project_rescopes_a_platform_family_to_the_target_project(monkeyp
         id="usr-db-admin",
         user_hash="usr-hash-admin",
         username="admin",
+        auth_generation=1,
         user_type="admin",
         is_active=True,
     )
@@ -846,7 +864,7 @@ def test_rotation_drops_the_retired_access_jti_from_the_user_session_index(monke
     monkeypatch.setattr(lifecycle, "redis_client", fake)
 
     pair = lifecycle.issue_project_token_pair(
-        user={"id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
+        user={"auth_generation": 1, "id": "usr-db-1", "user_hash": "usr-hash-1", "username": "consumer", "user_type": "consumer"},
         project={"id": "prj-db-1", "project_hash": "prj-hash-1", "project_name": "Project One"},
         permissions=["read"],
         groups=["Consumers"],
@@ -859,3 +877,18 @@ def test_rotation_drops_the_retired_access_jti_from_the_user_session_index(monke
 
     members = lifecycle._decode_set_members(fake.smembers("user_sessions:usr-db-1"))
     assert members == [rotation.token_pair.access_claims["jti"]]
+
+
+@pytest.mark.parametrize("missing_or_invalid", [None, False, 0, -1, "1"])
+def test_missing_generation_never_bootstraps_authority(missing_or_invalid):
+    from fastapi import HTTPException
+    from src.Util import auth_lifecycle
+
+    user = {"id": "u", "user_hash": "hash", "user_type": "root"}
+    if missing_or_invalid is not None:
+        user["auth_generation"] = missing_or_invalid
+    assert not auth_lifecycle._valid_generation(user, {"auth_generation": 1})
+    assert not auth_lifecycle._valid_generation({"auth_generation": 1}, user)
+    with pytest.raises(HTTPException) as raised:
+        auth_lifecycle.issue_platform_token_pair(user=user)
+    assert raised.value.status_code == 401

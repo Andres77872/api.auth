@@ -69,9 +69,17 @@ Read `GET /admin/billing/{group_hash}` first; most causes show in `readiness.mis
 
 ### Checkout returns 409
 
-The idempotency key was already used with a different body. Any change counts, including the
-return URLs and `client_intent_ref`. Send a new key for a new intent; resend the identical body
-to get the stored response.
+Read `error_code` in the body.
+
+- No `error_code`: the idempotency key was already used with a different body. Any change
+  counts, including the return URLs and `client_intent_ref`. Send a new key for a new intent;
+  resend the identical body to get the stored response.
+- `error_code` `EXT_8216`: the user already has a subscription in the billing group (status
+  `trialing`, `active`, `past_due`, `unpaid`, or `paused`) and
+  `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` is on. A new key does not help. Send the user
+  to the Portal; a new subscription can start once the status read returns `canceled`
+  ([change plan](scenarios.md#change-plan)). If the user has no subscription in Stripe, the
+  stored status is wrong: [request a resync](usage.md#queue-a-resync).
 
 ### Status read returns free for a paying user
 
@@ -79,8 +87,18 @@ Compare with the `plan` from `/auth/validate` for the same user and project; bot
 stored fact.
 
 - Both show `free` (or `pending`): no fact for the paid subscription was written. See
-  [subscription stays pending](#subscription-stays-pending-after-checkout), then
-  [request a resync](usage.md#queue-a-resync).
+  [subscription does not reach its Stripe status](#subscription-does-not-reach-its-stripe-status),
+  then [request a resync](usage.md#queue-a-resync).
+- Both show `incomplete` for a user who pays: a subscription whose first payment failed
+  still holds the user's only subscription slot, so the one they pay for cannot be stored.
+  If the unpaid one is less than a day old, Stripe has not ended it yet: the paid one is
+  stored when it ends ([reference](reference.md#after-a-subscription-ends)). If it is
+  older, it was stored before `incomplete_expired` was read as `canceled`: run the
+  [repair](../../RUNBOOKS/stripe-billing.md#subscriptions-stuck-in-incomplete).
+- Both show `canceled` for a user who pays: the subscription that held the slot has ended
+  and the job that stores the paid one has not run. Look for it in `billing_sync_jobs`
+  (`job_type` `webhook_resync`, reason `subscription_ended`); if there is none, or it ended
+  `failed`, [request a resync](usage.md#queue-a-resync).
 - Only the S2S read shows `free`: the server runs a build from before customer refs `bcust-...`
   and `bcustref-...` were accepted by the response model; deploy the current code.
 - Both show `none` or `free` and the user never paid: expected.
@@ -123,6 +141,9 @@ verbatim). Catalog labels, lookup keys, or `features` values starting with `sub_
   already recorded for a different user. Investigate before changing anything.
 - The job is in `retry` with `fact_write_failed`: the database write failed; the worker retries
   with backoff.
+- The job completed with `last_error_redacted` `stale_observation_discarded`: a read of the
+  same subscription that started later was already stored, so this one changed nothing. The
+  stored state is the newer one.
 
 ### An S2S call returns 429
 
@@ -134,13 +155,35 @@ limit is applied.
 
 ### Stripe shows 503 from the endpoint
 
-Nothing is recorded; Stripe retries.
+Nothing is processed; Stripe retries.
 
 - `BILLING_ENABLED` or `STRIPE_WEBHOOKS_ENABLED` is off, or `BILLING_ID_HMAC_SECRET` is empty.
 - Path-scoped route: the group hash in the URL is wrong, the group is not `active`,
   `webhooks_enabled` is off, its credentials are not `active`, or it has no webhook secret (or
   the secret cannot be decrypted). These look identical from outside; check the group with
   `GET /admin/billing/{group_hash}`.
+- The database could not be read to check who the event belongs to.
+- An earlier delivery of the same event is still being processed. This clears by itself: the
+  earlier delivery finishes, or its 10-minute lease ends and the next retry is processed. A
+  `503` that repeats for the same event for more than 10 minutes means its deliveries die
+  before recording an outcome; check the API logs for that event type.
+
+### Stripe shows 500 from the endpoint
+
+The event was verified but not applied; Stripe retries, and the retry is processed.
+
+- The delivery could not be recorded in `billing_webhook_deliveries`.
+- A purchase fact could not be written. No sync job can create a purchase, so the event has
+  to be delivered again.
+- A subscription could not be read from Stripe or written, and the sync job that would repair
+  it could not be queued either. No job is queued while both `BILLING_SYNC_ENABLED` and
+  `STRIPE_SYNC_ENABLED` are off, so with sync off every such event answers `500`.
+- The classifier raised on a purchase event, or processing failed unexpectedly.
+
+These usually mean the database was unavailable. If the `500` repeats while the database is
+healthy, [read the delivery's outcome](#webhooks-return-200-but-facts-do-not-change):
+`subscription_read_failed` points at Stripe or at the group's key
+([the webhook cannot read from Stripe](#the-webhook-cannot-read-subscriptions-from-stripe)).
 
 ### Stripe shows 401 from the endpoint
 
@@ -159,23 +202,81 @@ Repeated failures from one IP turn into `429` for the rest of the window.
 Read the `status` in the response body that Stripe shows for the delivery:
 
 - `ignored_noop`: the event type is not one of the 9 handled types, or not listed in
-  `STRIPE_ALLOWED_WEBHOOK_EVENTS`.
-- `duplicate_replay_accepted`: the same event id was already received for this group.
-- `accepted`: processed; or the event could not be tied to a user (no usable `user_hash` and
-  `project_hash` metadata and no stored row matching its Checkout ref or Stripe ids), in which
-  case nothing is written or queued. For `customer.subscription.*`, a bare `plan_code` metadata
-  value (set outside api.auth) that does not appear in the price's lookup key writes `unknown`
-  instead of the Stripe status.
+  `STRIPE_ALLOWED_WEBHOOK_EVENTS`; or it is an invoice or a Checkout Session that names no
+  subscription.
+- `duplicate_replay_accepted`: the same event id was already processed for this group.
+- `accepted`: processed; or a subscription could not be read from Stripe or written and a sync
+  job was queued; or the event was acknowledged without writing. A subscription whose
+  metadata has a bare `plan_code` (set outside api.auth) that does not appear in the price's
+  lookup key is stored as `unknown` instead of its Stripe status.
 
-### Subscription stays pending after checkout
+A subscription event that was processed stores the state Stripe holds for the subscription at
+that moment, not the state in the event. An event that says `active` leaves a canceled
+subscription `canceled`; that is the intended result, not a missed write.
 
-`checkout.session.completed` writes the subscription as `pending`; the following
-`customer.subscription.created`/`updated` or `invoice.paid` moves it to its Stripe status.
-If it stays `pending`:
+To tell the `accepted` cases apart, read the delivery ledger. It stores no Stripe ids, so
+filter by group, event type, and time:
+
+```sql
+SELECT status,
+       JSON_UNQUOTE(JSON_EXTRACT(sanitized_metadata, '$.outcome')) AS outcome,
+       event_type, received_at, processed_at
+FROM billing_webhook_deliveries
+WHERE billing_group_id = '<billing group id>'
+  AND received_at >= NOW() - INTERVAL 1 DAY
+  AND status NOT IN ('processed', 'replay')
+ORDER BY received_at DESC;
+```
+
+| `status` | `outcome` | What happened | What to do |
+| --- | --- | --- | --- |
+| `failed` | `event_scope_unresolved` | No usable `user_hash` and `project_hash` metadata and no stored row matching its Checkout ref or Stripe ids | Nothing if the event belongs to another product on the same Stripe account. Otherwise repair the missing row first (often an earlier event that failed), then resend this one |
+| `failed` | `purchase_project_unresolved` | The user was found but no project | Same as above |
+| `failed` | `fact_write_rejected`, `customer_write_rejected` | A billing procedure refused the write, usually an ownership conflict such as a second live subscription | A second live subscription is stored by itself when the first one ends ([reference](reference.md#after-a-subscription-ends)); until then the user pays for both, so cancel one of them in Stripe. For any other conflict, fix the conflicting row, then resend the event |
+| `failed` | `subscription_not_found_at_provider` | Stripe answered `404` for the event's subscription | Nothing for a test event whose subscription was deleted. If the subscription exists, the group's key belongs to another Stripe account or mode: fix the credentials, then resend the event |
+| `failed` | `fact_write_failed`, `classifier_failed`, `processing_error`, `subscription_read_failed`, `subscription_read_disabled`, `customer_unavailable` | Answered `500`; Stripe retries | Nothing while Stripe is still retrying (up to 3 days); afterwards resend the event. For the last three, see [the webhook cannot read from Stripe](#the-webhook-cannot-read-subscriptions-from-stripe) |
+| `resync_required` | `subscription_read_failed` | Stripe could not be read in time; a sync job was queued instead | Check the job in `billing_sync_jobs`; if it ended `failed`, resend the event or [request a resync](usage.md#queue-a-resync) |
+| `resync_required` | `subscription_read_disabled` | `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED` is `false`; a sync job was queued instead | Expected while the switch is off; the plan changes when the worker runs the job |
+| `resync_required` | `fact_write_failed`, `customer_unavailable`, `classifier_failed` | The database write failed or the classifier raised; a sync job was queued instead | Check the job in `billing_sync_jobs`; if it ended `failed`, resend the event or [request a resync](usage.md#queue-a-resync) |
+| `ignored` | `event_type_disabled`, `unsupported_event`, `no_mutation` | Event type not handled or not enabled | To process it, enable the type and resend the event |
+| `ignored` | `no_subscription_in_event` | An invoice or Checkout Session that names no subscription | Nothing; there is no subscription to store |
+| `received`, `processing` | empty | In flight, or abandoned once older than 10 minutes | An abandoned delivery is processed on the next retry or resend |
+
+Stripe resends an event only during the 15 days after it was created. Every status except
+`processed` and `replay` is processed again when the event is delivered again.
+
+### The webhook cannot read subscriptions from Stripe
+
+Deliveries of subscription, invoice, or subscription Checkout events end `resync_required` or
+`failed` with outcome `subscription_read_failed`, and the API log has
+`Stripe webhook subscription read failed` or `Stripe webhook subscription read exceeded`.
+
+- The server cannot reach `api.stripe.com` (egress rules, DNS, proxy), or Stripe is slow: the
+  read is abandoned after 4 seconds.
+- The group's secret key was revoked or restricted. A restricted key needs read access to
+  Subscriptions. `GET /admin/billing/{group_hash}` shows the credential state; saving the
+  credentials again checks the key against Stripe.
+- The group's credentials cannot be decrypted (`BILLING_PROVIDER_REF_KEYRING`); see the
+  runbook's [decrypt failure](../../RUNBOOKS/stripe-billing.md#decrypt-failure) steps.
+- Stripe is rate limiting the account (`429`).
+
+While the cause lasts, each event queues a sync job and the plan changes when the worker runs
+it, as long as `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on; with both off the events
+answer `500`. If the server will not be able to reach Stripe for a while, set
+`STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false` so the webhook stops trying and hands every
+subscription event to the worker.
+
+### Subscription does not reach its Stripe status
+
+Each subscription, invoice, and subscription Checkout event stores the state Stripe holds for
+the subscription, so one processed event is enough. If the fact is missing, or still shows an
+old status (including `pending`, which only rows stored by earlier versions have):
 
 - The Stripe endpoint is not subscribed to `customer.subscription.*` and `invoice.*`, or
   `STRIPE_ALLOWED_WEBHOOK_EVENTS` leaves them out (their deliveries answer `ignored_noop`).
-- Those deliveries failed in Stripe; resend them from the Stripe Dashboard.
+- The deliveries did not end `processed`; [read their outcome](#webhooks-return-200-but-facts-do-not-change).
+  Resend them from the Stripe Dashboard (possible for 15 days after the event was created). A
+  delivery that did not end `processed` is processed again.
 - The subscription was created before Checkout copied its metadata onto subscriptions. Its
   events are then attributed through the user's stored Stripe customer; if that customer row is
   missing too, [request a resync](usage.md#queue-a-resync) or resend the events.

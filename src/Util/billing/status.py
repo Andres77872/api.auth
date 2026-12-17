@@ -83,6 +83,37 @@ NORMALIZED_LINK_STATUSES = (
 )
 LINK_STATUS_SET = frozenset(NORMALIZED_LINK_STATUSES)
 
+# A subscription Stripe still bills or can bill again. A user who has one in a billing group
+# cannot start another subscription there: a second one could not be stored. Same set as
+# `sp_billing_group_delete` counts as the active subscriptions of a group.
+SUBSCRIPTION_STATUSES_HOLDING_A_PLAN = frozenset(
+    {
+        SUBSCRIPTION_STATUS_TRIALING,
+        SUBSCRIPTION_STATUS_ACTIVE,
+        SUBSCRIPTION_STATUS_PAST_DUE,
+        SUBSCRIPTION_STATUS_UNPAID,
+        SUBSCRIPTION_STATUS_PAUSED,
+    }
+)
+
+# The statuses in which a stored subscription takes the one place a user has per billing
+# group and provider. Same list as the `active_user_group_provider` column of
+# `billing_subscriptions`: while a row holds that place, the database refuses to store
+# another subscription for the same user and group.
+SUBSCRIPTION_STATUSES_HOLDING_THE_SLOT = frozenset(
+    {
+        SUBSCRIPTION_STATUS_PENDING,
+        SUBSCRIPTION_STATUS_INCOMPLETE,
+        SUBSCRIPTION_STATUS_TRIALING,
+        SUBSCRIPTION_STATUS_ACTIVE,
+        SUBSCRIPTION_STATUS_PAST_DUE,
+        SUBSCRIPTION_STATUS_UNPAID,
+        SUBSCRIPTION_STATUS_PAUSED,
+        SUBSCRIPTION_STATUS_STALE,
+        SUBSCRIPTION_STATUS_UNKNOWN,
+    }
+)
+
 NON_CURRENT_SUBSCRIPTION_STATUSES = frozenset(
     {
         SUBSCRIPTION_STATUS_FREE,
@@ -418,6 +449,8 @@ __all__ = [
     "PURCHASE_STATUS_SET",
     "PURCHASE_STATUS_STALE",
     "PURCHASE_STATUS_UNKNOWN",
+    "SUBSCRIPTION_STATUSES_HOLDING_A_PLAN",
+    "SUBSCRIPTION_STATUSES_HOLDING_THE_SLOT",
     "SUBSCRIPTION_STATUS_ACTIVE",
     "SUBSCRIPTION_STATUS_CANCELED",
     "SUBSCRIPTION_STATUS_FORMER",

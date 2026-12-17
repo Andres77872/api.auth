@@ -26,7 +26,7 @@ from src.Util.oauth_state import OAuthStateStore
 
 pytestmark = pytest.mark.usefixtures("integration_env")
 
-ROOT_USER = SimpleNamespace(id="usr-root-1", user_hash="uh-root-1", username="root", user_type="root", is_active=True)
+ROOT_USER = SimpleNamespace(id="usr-root-1", user_hash="uh-root-1", username="root", auth_generation=1, user_type="root", is_active=True)
 PROJECT = SimpleNamespace(id="prj-1", project_hash="ph-1", project_name="One", is_active=True, archived=False)
 
 
@@ -124,3 +124,34 @@ def test_oauth_and_patreon_record_the_same_session_id_the_checks_look_up():
 
     assert session_id_of(login_data) == "sess-1"
     assert _session_id_from_login_data(login_data) == "sess-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "path"), [
+    ("post", "/users/me/emails"),
+    ("post", "/users/me/emails/pending/resend"),
+    ("post", "/users/me/emails/activated/primary"),
+    ("delete", "/users/me/emails/activated"),
+    ("post", "/users/target/emails/pending/resend"),
+    ("post", "/users/target/reset-password"),
+])
+async def test_stale_auth_fails_before_email_receipt_and_mutation(client, fake_redis, method, path):
+    token = _token(auth_time=int(time.time()) - 3600)
+    _mark_reauth(fake_redis, user_id="1", session_id="unrelated")
+    with patch("src.routes.users.get_user_by_hash", return_value=ROOT_USER), \
+         patch("src.routes.users.require_root_authority"), \
+         patch("src.routes.users.prepare_idempotency") as receipt, \
+         patch("src.routes.users.db_email") as db:
+        response = await client.request(method, path, json={"email": "channel@example.test"},
+                                        headers={"Authorization": "Bearer "+token, "Idempotency-Key": "test"})
+    assert response.status_code == 401 and response.json()["error"]["code"] == "AUTH_1008"
+    receipt.assert_not_called()
+    assert db.mock_calls == []
+
+
+def test_same_session_oauth_proof_returns_binding_for_email_mutations(fake_redis):
+    from src.Util.auth_flow import email_change_authority
+    token = _token(auth_time=int(time.time()) - 3600)
+    _mark_reauth(fake_redis, user_id="1", session_id="sess-1")
+    authority = email_change_authority("1", token, "email_primary_changed")
+    assert len(authority["session_binding"]) == 32 and authority["auth_generation"] == 1

@@ -18,6 +18,9 @@ import json
 from datetime import datetime
 from typing import Any, Mapping
 
+from pymysql import OperationalError
+from pymysql.constants import ER
+
 from src.Util.db_config import get_connection
 from src.Util.db_error_wrapper import handle_db_operation
 
@@ -104,7 +107,16 @@ def _callproc_one(proc_name: str, args: list[Any], *, context: str, commit: bool
                 con.commit()
             return result
 
-    return handle_db_operation(_operation, error_context=context)
+    def _transaction():
+        # SQL-only retry. A provider request can never run inside this function.
+        for attempt in range(3):
+            try:
+                return _operation()
+            except OperationalError as exc:
+                if attempt == 2 or not exc.args or exc.args[0] != ER.LOCK_DEADLOCK:
+                    raise
+
+    return handle_db_operation(_transaction, error_context=context)
 
 
 def _callproc_all(proc_name: str, args: list[Any], *, context: str, commit: bool = False) -> list[dict[str, Any]]:
@@ -136,7 +148,7 @@ def add_user_email_and_enqueue(
     lookup_id: str,
     token_hash: bytes,
     token_fingerprint: str,
-    token_expires_at: datetime,
+    token_ttl_seconds: int,
     email_message_id: str,
     provider: str,
     provider_idempotency_key: str,
@@ -147,7 +159,10 @@ def add_user_email_and_enqueue(
     idempotency_scope: str | None = None,
     idempotency_key_hash: bytes | None = None,
     idempotency_request_hash: bytes | None = None,
-    idempotency_expires_at: datetime | None = None,
+    idempotency_ttl_seconds: int | None = None,
+    cooldown_seconds: int,
+    auth_generation: int,
+    session_binding: bytes,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_user_email_add_and_enqueue",
@@ -161,7 +176,7 @@ def add_user_email_and_enqueue(
             lookup_id,
             token_hash,
             token_fingerprint,
-            token_expires_at,
+            token_ttl_seconds,
             email_message_id,
             provider,
             provider_idempotency_key,
@@ -172,7 +187,10 @@ def add_user_email_and_enqueue(
             idempotency_scope,
             idempotency_key_hash,
             idempotency_request_hash,
-            idempotency_expires_at,
+            idempotency_ttl_seconds,
+            cooldown_seconds,
+            auth_generation,
+            session_binding,
         ],
         context=f"add_user_email_and_enqueue(user_id={user_id}, user_email_id={user_email_id})",
         commit=True,
@@ -187,7 +205,7 @@ def resend_user_email_activation(
     lookup_id: str,
     token_hash: bytes,
     token_fingerprint: str,
-    token_expires_at: datetime,
+    token_ttl_seconds: int,
     email_message_id: str,
     provider: str,
     provider_idempotency_key: str,
@@ -197,8 +215,12 @@ def resend_user_email_activation(
     idempotency_scope: str | None = None,
     idempotency_key_hash: bytes | None = None,
     idempotency_request_hash: bytes | None = None,
-    idempotency_expires_at: datetime | None = None,
+    idempotency_ttl_seconds: int | None = None,
     cooldown_seconds: int | None = None,
+    actor_id: str,
+    root_operation: bool = False,
+    auth_generation: int,
+    session_binding: bytes,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_user_email_resend_and_enqueue",
@@ -209,7 +231,7 @@ def resend_user_email_activation(
             lookup_id,
             token_hash,
             token_fingerprint,
-            token_expires_at,
+            token_ttl_seconds,
             email_message_id,
             provider,
             provider_idempotency_key,
@@ -219,8 +241,12 @@ def resend_user_email_activation(
             idempotency_scope,
             idempotency_key_hash,
             idempotency_request_hash,
-            idempotency_expires_at,
+            idempotency_ttl_seconds,
             cooldown_seconds,
+            actor_id,
+            root_operation,
+            auth_generation,
+            session_binding,
         ],
         context=f"resend_user_email_activation(user_id={user_id}, user_email_id={user_email_id})",
         commit=True,
@@ -233,28 +259,76 @@ def consume_email_activation_token(
     token_hash: bytes,
     consumed_ip_hash: bytes | None,
     consumed_user_agent_hash: bytes | None,
+    notice_provider: str,
+    notice_payload: bytes,
+    idempotency_id: str | None = None,
+    idempotency_scope: str | None = None,
+    idempotency_key_hash: bytes | None = None,
+    idempotency_request_hash: bytes | None = None,
+    idempotency_ttl_seconds: int | None = None,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_consume_email_activation_token",
-        [lookup_id, token_hash, consumed_ip_hash, consumed_user_agent_hash],
+        [
+            lookup_id,
+            token_hash,
+            consumed_ip_hash,
+            consumed_user_agent_hash,
+            notice_provider,
+            notice_payload,
+            idempotency_id,
+            idempotency_scope,
+            idempotency_key_hash,
+            idempotency_request_hash,
+            idempotency_ttl_seconds,
+        ],
         context="consume_email_activation_token(lookup_id=[REDACTED])",
         commit=True,
     )
 
 
-def remove_user_email(*, user_id: str, user_email_id: str, removed_by: str | None) -> dict[str, Any] | None:
+def remove_user_email(
+    *,
+    user_id: str, user_email_id: str, removed_by: str | None,
+    notice_provider: str,
+    notice_payload: bytes,
+    auth_generation: int,
+    session_binding: bytes,
+) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_user_email_remove",
-        [user_id, user_email_id, removed_by],
+        [
+            user_id,
+            user_email_id,
+            removed_by,
+            notice_provider,
+            notice_payload,
+            auth_generation,
+            session_binding,
+        ],
         context=f"remove_user_email(user_id={user_id}, user_email_id={user_email_id})",
         commit=True,
     )
 
 
-def set_primary_user_email(*, user_id: str, user_email_id: str) -> dict[str, Any] | None:
+def set_primary_user_email(
+    *,
+    user_id: str, user_email_id: str,
+    notice_provider: str,
+    notice_payload: bytes,
+    auth_generation: int,
+    session_binding: bytes,
+) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_user_email_set_primary",
-        [user_id, user_email_id],
+        [
+            user_id,
+            user_email_id,
+            notice_provider,
+            notice_payload,
+            auth_generation,
+            session_binding,
+        ],
         context=f"set_primary_user_email(user_id={user_id}, user_email_id={user_email_id})",
         commit=True,
     )
@@ -321,6 +395,7 @@ def enqueue_template_delivery_email(
     email_message_id: str,
     purpose: str,
     template_code: str,
+    expected_revision: int,
     recipient_email: str,
     recipient_hash: bytes,
     recipient_masked: str,
@@ -342,21 +417,22 @@ def enqueue_template_delivery_email(
             cur.execute(
                 """
                 INSERT INTO email_messages (
-                    id, user_id, user_email_id, token_id, purpose, template_code,
+                    id, user_id, user_email_id, token_id, purpose, template_code, template_revision,
                     recipient_email, recipient_hash, recipient_masked, provider,
                     provider_idempotency_key, status, priority, attempt_count, max_attempts,
                     next_attempt_at, render_payload_ciphertext, payload_purge_at, created_at, updated_at
                 ) VALUES (
-                    %s, NULL, NULL, NULL, %s, %s,
-                    %s, %s, %s, COALESCE(%s, 'resend'),
+                    %s, NULL, NULL, NULL, %s, %s, %s,
+                    %s, %s, %s, %s,
                     %s, 'pending', %s, 0, 8,
-                    NOW(), %s, %s, NOW(), NOW()
+                    UTC_TIMESTAMP(), %s, %s, UTC_TIMESTAMP(), UTC_TIMESTAMP()
                 )
                 """,
                 [
                     email_message_id,
                     purpose,
                     template_code,
+                    expected_revision,
                     recipient_email,
                     recipient_hash,
                     recipient_masked,
@@ -391,7 +467,7 @@ def enqueue_password_reset_link(
     lookup_id: str,
     token_hash: bytes,
     token_fingerprint: str,
-    token_expires_at: datetime,
+    token_ttl_seconds: int,
     email_message_id: str,
     provider: str,
     provider_idempotency_key: str,
@@ -401,7 +477,7 @@ def enqueue_password_reset_link(
     idempotency_scope: str | None = None,
     idempotency_key_hash: bytes | None = None,
     idempotency_request_hash: bytes | None = None,
-    idempotency_expires_at: datetime | None = None,
+    idempotency_ttl_seconds: int | None = None,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_password_reset_link_enqueue",
@@ -411,7 +487,7 @@ def enqueue_password_reset_link(
             lookup_id,
             token_hash,
             token_fingerprint,
-            token_expires_at,
+            token_ttl_seconds,
             email_message_id,
             provider,
             provider_idempotency_key,
@@ -421,7 +497,7 @@ def enqueue_password_reset_link(
             idempotency_scope,
             idempotency_key_hash,
             idempotency_request_hash,
-            idempotency_expires_at,
+            idempotency_ttl_seconds,
         ],
         context="enqueue_password_reset_link(identifier=[REDACTED])",
         commit=True,
@@ -436,12 +512,14 @@ def enqueue_admin_password_reset_link(
     lookup_id: str,
     token_hash: bytes,
     token_fingerprint: str,
-    token_expires_at: datetime,
+    token_ttl_seconds: int,
     email_message_id: str,
     provider: str,
     provider_idempotency_key: str,
     render_payload_ciphertext: bytes,
     created_ip_hash: bytes | None,
+    auth_generation: int,
+    session_binding: bytes,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_admin_password_reset_link_enqueue",
@@ -452,12 +530,14 @@ def enqueue_admin_password_reset_link(
             lookup_id,
             token_hash,
             token_fingerprint,
-            token_expires_at,
+            token_ttl_seconds,
             email_message_id,
             provider,
             provider_idempotency_key,
             render_payload_ciphertext,
             created_ip_hash,
+            auth_generation,
+            session_binding,
         ],
         context=f"enqueue_admin_password_reset_link(target_user_id={target_user_id})",
         commit=True,
@@ -482,10 +562,26 @@ def consume_password_reset_token(
     new_password_hash: str,
     consumed_ip_hash: bytes | None,
     consumed_user_agent_hash: bytes | None,
+    idempotency_id: str | None = None,
+    idempotency_scope: str | None = None,
+    idempotency_key_hash: bytes | None = None,
+    idempotency_request_hash: bytes | None = None,
+    idempotency_ttl_seconds: int | None = None,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_consume_password_reset_token",
-        [lookup_id, token_hash, new_password_hash, consumed_ip_hash, consumed_user_agent_hash],
+        [
+            lookup_id,
+            token_hash,
+            new_password_hash,
+            consumed_ip_hash,
+            consumed_user_agent_hash,
+            idempotency_id,
+            idempotency_scope,
+            idempotency_key_hash,
+            idempotency_request_hash,
+            idempotency_ttl_seconds,
+        ],
         context="consume_password_reset_token(lookup_id=[REDACTED])",
         commit=True,
     )
@@ -496,92 +592,129 @@ def consume_password_reset_token(
 # =============================================================================
 
 
-def claim_email_messages(*, worker_id: str, limit: int, lease_seconds: int) -> list[dict[str, Any]]:
+def claim_email_messages(*, worker_id: str, provider: str, limit: int, lease_seconds: int) -> list[dict[str, Any]]:
     return _callproc_all(
         "sp_claim_email_messages",
-        [worker_id, limit, lease_seconds],
+        [worker_id, provider, limit, lease_seconds],
         context=f"claim_email_messages(worker_id={worker_id}, limit={limit})",
         commit=True,
     )
 
 
+def recover_email_dispatches(provider: str) -> dict[str, Any] | None:
+    return _callproc_one("sp_recover_email_dispatches", [provider], context="recover_email_dispatches", commit=True)
+
+
+def begin_email_dispatch(
+    *, email_message_id: str, worker_id: str, claim_id: str, provider: str,
+    recipient_hash: bytes, envelope: bytes, lookup_id: str | None, verifier: bytes | None, payload_digest: bytes,
+) -> dict[str, Any] | None:
+    return _callproc_one(
+        "sp_begin_email_dispatch",
+        [email_message_id, worker_id, claim_id, provider, recipient_hash, envelope, lookup_id, verifier, payload_digest],
+        context="begin_email_dispatch", commit=True,
+    )
+
+
 def finalize_email_message(
-    *,
-    email_message_id: str,
-    status: str,
-    provider_message_id: str | None = None,
-    error_code: str | None = None,
-    error_message: str | None = None,
-    retry_after_seconds: int | None = None,
+    *, email_message_id: str, worker_id: str, claim_id: str, provider: str, status: str,
+    provider_message_id: str | None = None, error_code: str | None = None,
+    retry_after_seconds: int | None = None, response_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_finalize_email_message",
-        [email_message_id, status, provider_message_id, error_code, error_message, retry_after_seconds],
-        context=f"finalize_email_message(email_message_id={email_message_id}, status={status})",
-        commit=True,
+        [email_message_id, worker_id, claim_id, provider, status, provider_message_id, error_code,
+         retry_after_seconds, _json_param(response_metadata or {})],
+        context="finalize_email_message", commit=True,
     )
 
 
-def record_email_delivery_attempt(
-    *,
-    attempt_id: str,
-    email_message_id: str,
-    attempt_no: int,
-    provider: str,
-    status: str,
-    provider_message_id: str | None = None,
-    provider_event_id: str | None = None,
-    error_code: str | None = None,
-    error_message: str | None = None,
-    response_metadata: Mapping[str, Any] | None = None,
+def authorize_email_test(*, user_id: str, recipient_hash: bytes, template_code: str, revision: int) -> bool:
+    """Authorize the root operator's own mailbox at the final test-send boundary."""
+    with get_connection() as con, con.cursor() as cur:
+        con.begin()
+        cur.execute("CALL sp_email_lock_recipient(%s, @blocked)", (recipient_hash,))
+        _drain_remaining_result_sets(cur)
+        cur.execute(
+            "SELECT 1 FROM users u JOIN user_emails ue ON ue.user_id=u.id "
+            "JOIN email_template_catalog t ON t.template_code=%s AND t.revision=%s AND t.is_enabled "
+            "WHERE u.id=%s AND u.is_active AND u.user_type='root' AND ue.email_hash=%s "
+            "AND ue.status='activated' AND ue.removed_at IS NULL AND @blocked=FALSE LIMIT 1 FOR SHARE",
+            (template_code, revision, user_id, recipient_hash),
+        )
+        result = cur.fetchone()
+        con.commit()
+        return result is not None
+
+
+def receive_email_provider_event(
+    *, provider: str, provider_event_id: str, event_digest: bytes, event_type: str, occurred_at: datetime,
+    provider_message_id: str | None, claimed_message_id: str | None, delivery_ref: str | None,
+    recipient_hash: bytes | None, status: str, reason: str | None,
 ) -> dict[str, Any] | None:
     return _callproc_one(
-        "sp_record_email_delivery_attempt",
-        [
-            attempt_id,
-            email_message_id,
-            attempt_no,
-            provider,
-            status,
-            provider_message_id,
-            provider_event_id,
-            error_code,
-            error_message,
-            _json_param(response_metadata or {}),
-        ],
-        context=f"record_email_delivery_attempt(email_message_id={email_message_id}, attempt_no={attempt_no})",
-        commit=True,
+        "sp_receive_email_provider_event",
+        [provider, provider_event_id, event_digest, event_type, occurred_at, provider_message_id,
+         claimed_message_id, delivery_ref, recipient_hash, status, reason],
+        context="receive_email_provider_event", commit=True,
     )
 
 
-def apply_email_provider_event(
-    *,
-    delivery_attempt_id: str | None,
-    email_message_id: str | None,
-    provider: str,
-    provider_message_id: str | None,
-    provider_event_id: str | None,
-    event_type: str,
-    recipient_hash: bytes | None,
-    suppression_id: str | None,
-    response_metadata: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
+def apply_email_provider_event(*, provider: str, provider_event_id: str) -> dict[str, Any] | None:
     return _callproc_one(
-        "sp_apply_email_provider_event",
-        [
-            delivery_attempt_id,
-            email_message_id,
-            provider,
-            provider_message_id,
-            provider_event_id,
-            event_type,
-            recipient_hash,
-            suppression_id,
-            _json_param(response_metadata or {}),
-        ],
-        context=f"apply_email_provider_event(provider={provider}, event_type={event_type})",
-        commit=True,
+        "sp_apply_email_provider_event", [provider, provider_event_id],
+        context="apply_email_provider_event", commit=True,
     )
+
+
+# Limit indexed receipt lookups per worker tick. The SQL procedure rechecks under a row lock.
+EMAIL_EVENT_BATCH_SIZE = 50
+
+
+def _postpone_failed_projection(provider: str, provider_event_id: str) -> None:
+    # Leave room for later receipts even when a full batch repeatedly rolls back.
+    # Never regress a receipt another worker already applied or rescheduled.
+    with get_connection() as con, con.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE email_provider_events
+            SET processing_attempts=processing_attempts+1,
+                next_attempt_at=UTC_TIMESTAMP()+INTERVAL 60 SECOND,
+                reason='projection_error',
+                processed_at=IF(received_at<=UTC_TIMESTAMP()-INTERVAL 48 HOUR, UTC_TIMESTAMP(), NULL),
+                status=IF(received_at<=UTC_TIMESTAMP()-INTERVAL 48 HOUR, 'review', 'pending')
+            WHERE provider=%s AND provider_event_id=%s AND status='pending'
+              AND next_attempt_at<=UTC_TIMESTAMP()
+            """,
+            (provider, provider_event_id),
+        )
+        con.commit()
+
+
+def reconcile_email_events(provider: str | None = None, provider_message_id: str | None = None) -> int:
+    import logging
+
+    query = "SELECT provider,provider_event_id FROM email_provider_events WHERE status='pending' "
+    if provider and provider_message_id:
+        query += "AND provider=%s AND provider_message_id=%s "
+        args = [provider, provider_message_id]
+    else:
+        query += "AND next_attempt_at<=UTC_TIMESTAMP() "
+        args = []
+    with get_connection() as con, con.cursor() as cur:
+        cur.execute(query + "ORDER BY next_attempt_at, received_at LIMIT %s", [*args, EMAIL_EVENT_BATCH_SIZE])
+        pending = list(cur.fetchall())
+    applied = 0
+    for emitter, delivery in pending:
+        try:
+            result = apply_email_provider_event(provider=emitter, provider_event_id=delivery)
+        except Exception:
+            logging.warning("Email event projection postponed")
+            _postpone_failed_projection(emitter, delivery)
+            continue
+        if result and result["event_status"] == "applied":
+            applied += 1
+    return applied
 
 
 # =============================================================================
@@ -589,38 +722,10 @@ def apply_email_provider_event(
 # =============================================================================
 
 
-def begin_email_idempotency(
-    *,
-    idempotency_id: str,
-    scope: str,
-    key_hash: bytes,
-    request_hash: bytes,
-    user_id: str | None,
-    recipient_hash: bytes | None,
-    expires_at: datetime,
-    replay_body: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
+def get_email_idempotency(*, scope: str, key_hash: bytes, request_hash: bytes) -> dict[str, Any] | None:
+    """Read an unexpired receipt. Reservation happens only inside the business procedure."""
     return _callproc_one(
-        "sp_email_idempotency_begin",
-        [idempotency_id, scope, key_hash, request_hash, user_id, recipient_hash, expires_at, _json_param(replay_body)],
-        context=f"begin_email_idempotency(scope={scope}, idempotency_id={idempotency_id})",
-        commit=True,
-    )
-
-
-def complete_email_idempotency(
-    *,
-    scope: str,
-    key_hash: bytes,
-    email_message_id: str | None,
-    replay_status_code: int = 202,
-    replay_body: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    return _callproc_one(
-        "sp_email_idempotency_complete",
-        [scope, key_hash, email_message_id, replay_status_code, _json_param(replay_body)],
-        context=f"complete_email_idempotency(scope={scope}, email_message_id={email_message_id})",
-        commit=True,
+        "sp_email_idempotency_get", [scope, key_hash, request_hash], context="get_email_idempotency",
     )
 
 
@@ -765,7 +870,6 @@ def is_recipient_suppressed(recipient_hash: bytes) -> bool:
     return handle_db_operation(
         _operation,
         error_context="is_recipient_suppressed(recipient_hash=[REDACTED])",
-        default_return=False,
     )
 
 
@@ -777,42 +881,38 @@ def get_email_outbox_health() -> dict[str, Any]:
             cur = con.cursor()
             cur.execute(
                 """
-                SELECT COALESCE(SUM(status = 'pending'), 0) AS pending_count,
+                SELECT (SELECT COUNT(*) FROM email_provider_events WHERE status='pending') AS events_pending,
+                       (SELECT COUNT(*) FROM email_provider_events WHERE status='pending'
+                           AND received_at<=UTC_TIMESTAMP()-INTERVAL 5 MINUTE) AS events_overdue,
+                       (SELECT COUNT(*) FROM email_provider_events WHERE status='review' OR has_conflict) AS events_review,
+                       COALESCE(SUM(status = 'pending'), 0) AS pending_count,
+                       COALESCE(SUM(provider='mailpit' AND status IN ('pending','retry')),0) AS mailpit_pending,
+                       COALESCE(SUM(provider='resend' AND status IN ('pending','retry')),0) AS resend_pending,
+                       COALESCE(SUM(provider='fake' AND status IN ('pending','retry')),0) AS fake_pending,
                        COALESCE(SUM(status = 'processing'), 0) AS processing_count,
                        COALESCE(SUM(status = 'retry'), 0) AS retry_count,
+                       COALESCE(SUM(delivery_phase='uncertain'),0) AS uncertain_count,
+                       COALESCE(SUM(delivery_phase='dispatching' AND lease_until<=UTC_TIMESTAMP()),0) AS expired_dispatches,
                        COALESCE(SUM(status = 'dead'), 0) AS dead_count,
                        COALESCE(SUM(status = 'sent'), 0) AS sent_count,
                        COALESCE(SUM(status IN ('delivered','bounced','complained','suppressed','cancelled')), 0) AS terminal_count,
                        TIMESTAMPDIFF(
                            SECOND,
                            MIN(CASE WHEN status IN ('pending','retry') THEN created_at ELSE NULL END),
-                           NOW()
+                           UTC_TIMESTAMP()
                        ) AS oldest_pending_age_seconds
                 FROM email_messages
                 """
             )
-            return _fetch_one_dict(cur) or {
-                "pending_count": 0,
-                "processing_count": 0,
-                "retry_count": 0,
-                "dead_count": 0,
-                "sent_count": 0,
-                "terminal_count": 0,
-                "oldest_pending_age_seconds": None,
-            }
+            # An aggregate without GROUP BY must return one row even for an empty outbox.
+            counters = _fetch_one_dict(cur)
+            if counters is None:
+                raise RuntimeError("Email outbox counts unavailable")
+            return counters
 
     return handle_db_operation(
         _operation,
         error_context="get_email_outbox_health()",
-        default_return={
-            "pending_count": 0,
-            "processing_count": 0,
-            "retry_count": 0,
-            "dead_count": 0,
-            "sent_count": 0,
-            "terminal_count": 0,
-            "oldest_pending_age_seconds": None,
-        },
     )
 
 
@@ -820,9 +920,10 @@ __all__ = [
     "GENERIC_PUBLIC_REPLAY_BODY",
     "add_user_email_and_enqueue",
     "apply_email_provider_event",
-    "begin_email_idempotency",
+    "receive_email_provider_event",
+    "reconcile_email_events",
+    "get_email_idempotency",
     "claim_email_messages",
-    "complete_email_idempotency",
     "consume_email_activation_token",
     "consume_password_reset_token",
     "enqueue_admin_password_reset_link",
@@ -835,7 +936,9 @@ __all__ = [
     "list_admin_user_emails",
     "list_email_delivery_logs",
     "list_user_emails",
-    "record_email_delivery_attempt",
+    "recover_email_dispatches",
+    "begin_email_dispatch",
+    "authorize_email_test",
     "remove_user_email",
     "resend_user_email_activation",
     "run_email_retention_purge",

@@ -518,7 +518,10 @@ CREATE TABLE IF NOT EXISTS billing_purchase_events (
     UNIQUE KEY uk_billing_purchase_ref (purchase_ref),
     INDEX idx_billing_purchase_scope (user_id, project_id, billing_group_id, provider, status, created_at),
     INDEX idx_billing_purchase_payment_fp (provider, provider_payment_intent_id_fingerprint),
-    INDEX idx_billing_purchase_charge_fp (provider, provider_charge_id_fingerprint),
+    -- The purchase ownership check looks a purchase up by each provider id. Without these
+    -- two indexes that lookup reads, and locks, every row of the table.
+    INDEX idx_billing_purchase_payment_hmac (provider, provider_payment_intent_id_hmac),
+    INDEX idx_billing_purchase_charge_hmac (provider, provider_charge_id_hmac),
     CONSTRAINT fk_billing_purchase_user FOREIGN KEY (user_id)
         REFERENCES users(id) ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT fk_billing_purchase_project FOREIGN KEY (project_id)

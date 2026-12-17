@@ -27,6 +27,7 @@ def _make_user(user_type="consumer", user_id="1", user_hash="usr-e2e-001",
     u.username = username
     u.email = email
     u.user_type = user_type
+    u.auth_generation = 1
     u.is_active = True
     return u
 

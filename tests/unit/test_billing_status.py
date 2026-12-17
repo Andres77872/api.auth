@@ -467,3 +467,29 @@ def test_safe_purchase_row_handles_missing_and_malformed_values() -> None:
     assert purchase.last_synced_at is None
     assert purchase.stale_after is None
     assert purchase.classification_version == billing_status.BILLING_CONTRACT_VERSION
+
+
+def test_statuses_holding_the_slot_are_the_ones_the_subscriptions_table_counts() -> None:
+    """The table decides which subscriptions take the user's one place per group; the code must agree.
+
+    A status listed here and not there would queue a resync for a subscription that never
+    blocked another one; a status missing here would leave a blocked subscription unstored.
+    """
+
+    import re
+    from pathlib import Path
+
+    tables = (Path(__file__).resolve().parents[2] / "schemas" / "tables" / "12_billing_provider_facts.sql").read_text(
+        encoding="utf-8"
+    )
+    subscriptions = tables.split("CREATE TABLE IF NOT EXISTS billing_subscriptions", 1)[1].split("CREATE TABLE", 1)[0]
+    column = re.search(
+        r"active_user_group_provider\s+VARCHAR\(\d+\)\s+GENERATED ALWAYS AS \(\s*CASE WHEN status IN \(([^)]*)\)",
+        subscriptions,
+    )
+
+    assert column is not None
+    in_the_table = {status.strip().strip("'") for status in column.group(1).split(",")}
+    assert in_the_table == billing_status.SUBSCRIPTION_STATUSES_HOLDING_THE_SLOT
+    assert billing_status.SUBSCRIPTION_STATUSES_HOLDING_A_PLAN < billing_status.SUBSCRIPTION_STATUSES_HOLDING_THE_SLOT
+    assert not {"canceled", "former", "free"} & billing_status.SUBSCRIPTION_STATUSES_HOLDING_THE_SLOT

@@ -1,4 +1,8 @@
-"""RED unit contracts for Stripe event classification/status normalization.
+"""Unit contracts for Stripe event classification and status normalization.
+
+A purchase event maps to a purchase status. A subscription event maps to none: Stripe does
+not deliver events in order, so the event only announces a change and the status comes
+from the Subscription object read from the API (`classify_subscription_object`).
 
 Trace: `.dev/sdd/changes/provider-agnostic-billing-stripe/tasks.md` task 2.5.
 """
@@ -70,23 +74,85 @@ def _status(result: Any, *names: str) -> str | None:
     return None
 
 
+def _subscription_object(**changes: Any) -> dict[str, Any]:
+    """The fixture Subscription as the Stripe API returns it, with top-level fields replaced."""
+
+    subscription = copy.deepcopy(_event("customer_subscription_updated.json")["data"]["object"])
+    subscription.update(changes)
+    return subscription
+
+
 @pytest.mark.parametrize(
-    ("filename", "expected_status"),
+    ("filename", "expected_reason"),
     [
-        ("checkout_session_completed_subscription.json", "pending"),
-        ("customer_subscription_created.json", "trialing"),
-        ("customer_subscription_updated.json", "active"),
-        ("customer_subscription_deleted.json", "canceled"),
-        ("invoice_paid.json", "active"),
-        ("invoice_payment_failed.json", "past_due"),
+        ("checkout_session_completed_subscription.json", "checkout_subscription_completed"),
+        ("customer_subscription_created.json", "subscription_created"),
+        ("customer_subscription_updated.json", "subscription_updated"),
+        ("customer_subscription_deleted.json", "subscription_deleted"),
+        ("invoice_paid.json", "invoice_paid"),
+        ("invoice_payment_failed.json", "invoice_payment_failed"),
     ],
 )
-def test_approved_subscription_events_normalize_to_subscription_vocabulary(filename: str, expected_status: str):
+def test_subscription_events_announce_a_change_and_carry_no_status(filename: str, expected_reason: str):
+    """`invoice.paid` used to mean `active`; it arrives for canceled and trialing subscriptions too."""
+
     module = _future_classifier_module()
     result = _classify(module, _event(filename))
-    status = _status(result, "subscription_status", "billing_status", "status")
-    assert status == expected_status
-    assert status in SUBSCRIPTION_STATUSES
+
+    assert result.subscription_changed is True
+    assert result.subscription_status is None and result.purchase_status is None and result.status is None
+    assert result.resync_required is False
+    assert not result.ignored and not result.no_mutation
+    assert result.reason == expected_reason
+    # Nothing of the event's own view of the subscription is carried along.
+    assert set(result.safe_metadata) == {"classification_version"}
+
+
+@pytest.mark.parametrize(
+    ("stripe_status", "expected_status"),
+    [
+        ("incomplete", "incomplete"),
+        ("incomplete_expired", "canceled"),
+        ("trialing", "trialing"),
+        ("active", "active"),
+        ("past_due", "past_due"),
+        ("unpaid", "unpaid"),
+        ("paused", "paused"),
+        ("canceled", "canceled"),
+        ("a_status_stripe_adds_later", "unknown"),
+    ],
+)
+def test_subscription_read_from_the_api_normalizes_to_subscription_vocabulary(stripe_status: str, expected_status: str):
+    module = _future_classifier_module()
+    result = module.classify_subscription_object(_subscription_object(status=stripe_status))
+
+    assert result.subscription_status == expected_status
+    assert result.subscription_status in SUBSCRIPTION_STATUSES
+    assert result.subscription_changed is False
+
+
+def test_subscription_read_keeps_cancel_at_period_end_and_trial_end():
+    module = _future_classifier_module()
+    result = module.classify_subscription_object(
+        _subscription_object(status="trialing", cancel_at_period_end=True, trial_end=1893542400)
+    )
+
+    assert result.safe_metadata["cancel_at_period_end"] is True
+    assert result.safe_metadata["trial_end"] == "2030-01-02T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("mode", ["setup", "", "something_new"])
+def test_checkout_completed_in_a_mode_without_purchase_or_subscription_writes_nothing(mode: str):
+    """It used to be stored as an `unknown` subscription for the user."""
+
+    module = _future_classifier_module()
+    event = copy.deepcopy(_event("checkout_session_completed_subscription.json"))
+    event["data"]["object"]["mode"] = mode
+
+    result = _classify(module, event)
+
+    assert result.no_mutation is True
+    assert result.subscription_changed is False and result.status is None
 
 
 @pytest.mark.parametrize(
@@ -128,26 +194,26 @@ def test_valid_unsupported_event_is_ignored_noop_without_mutation():
     assert result.no_mutation is True
 
 
-def test_label_or_price_evidence_mismatch_fails_closed_to_unknown_or_stale():
+def test_label_or_price_evidence_mismatch_fails_closed_to_unknown():
     module = _future_classifier_module()
-    event = _event("customer_subscription_updated.json")
-    event = copy.deepcopy(event)
-    event["data"]["object"]["metadata"]["plan_code"] = "magic_worlds_plus"
-    event["data"]["object"]["items"]["data"][0]["price"]["lookup_key"] = "different_product_evidence"
+    subscription = _subscription_object()
+    subscription["metadata"]["plan_code"] = "magic_worlds_plus"
+    subscription["items"]["data"][0]["price"]["lookup_key"] = "different_product_evidence"
 
-    result = _classify(module, event)
-    status = _status(result, "subscription_status", "billing_status", "status")
-    assert status in {"unknown", "stale"}
+    result = module.classify_subscription_object(subscription)
+
+    assert result.subscription_status == "unknown"
+    assert result.resync_required is True
 
 
 def test_subscription_period_end_is_read_from_items_on_the_pinned_api_version():
     """Since Stripe API 2025-03-31 `current_period_end` lives on subscription items, not the subscription."""
 
     module = _future_classifier_module()
-    event = _event("customer_subscription_updated.json")
-    assert "current_period_end" not in event["data"]["object"]
+    subscription = _subscription_object()
+    assert "current_period_end" not in subscription
 
-    result = _classify(module, event)
+    result = module.classify_subscription_object(subscription)
 
     assert result.safe_metadata["current_period_end"] == "2030-02-01T00:00:00+00:00"
 
@@ -156,13 +222,13 @@ def test_checkout_consumer_label_is_not_compared_with_an_unrelated_lookup_key():
     """Checkout copies `consumer_plan_code` onto the subscription; an admin lookup key need not contain it."""
 
     module = _future_classifier_module()
-    event = copy.deepcopy(_event("customer_subscription_updated.json"))
-    assert event["data"]["object"]["metadata"]["consumer_plan_code"] == "magic_worlds_plus"
-    event["data"]["object"]["items"]["data"][0]["price"]["lookup_key"] = "mwp_monthly_2026"
+    subscription = _subscription_object()
+    assert subscription["metadata"]["consumer_plan_code"] == "magic_worlds_plus"
+    subscription["items"]["data"][0]["price"]["lookup_key"] = "mwp_monthly_2026"
 
-    result = _classify(module, event)
+    result = module.classify_subscription_object(subscription)
 
-    assert _status(result, "subscription_status") == "active"
+    assert result.subscription_status == "active"
     assert result.resync_required is False
 
 

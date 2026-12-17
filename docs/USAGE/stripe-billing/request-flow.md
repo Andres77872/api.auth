@@ -58,6 +58,10 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 4. Scope: `sp_billing_resolve_user_billing_group`, falling back to
    `sp_billing_resolve_user_project`. An unresolved user or project gets a placeholder scope that
    fails the group check in step 8.
+   With `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on and `intent_type` `subscription`,
+   `sp_billing_get_current_by_user_project` is read next: a stored status of `trialing`,
+   `active`, `past_due`, `unpaid`, or `paused` ends the request with `409` and `error_code`
+   `EXT_8216`; a failed read ends it with `503`. Nothing below runs for a refused request.
 5. New refs are generated: `bco-...`, plus `bsub-...` or `bpur-...`.
 6. Idempotency key from `Idempotency-Key` or `client_intent_ref`: malformed gives `422`. The
    in-process cache returns `409` for a different body or the stored response with `200`.
@@ -137,21 +141,46 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
    payment intent, charge, customer, and price ids against stored rows through
    `sp_billing_resolve_event_scope` ([attribution](reference.md#attribution)).
 6. Record the delivery through `sp_billing_webhook_delivery_record`, keyed by group and an HMAC of
-   the event id. A repeat returns `200` `duplicate_replay_accepted`.
+   the event id. If the row cannot be written: `500`. A repeat of a processed event returns
+   `200` `duplicate_replay_accepted`. A repeat while an earlier delivery is still running
+   returns `503`. A repeat of an event that was not applied, or whose delivery was abandoned
+   for more than 10 minutes, continues with the next step. From here on, every path records
+   its outcome through `sp_billing_webhook_delivery_mark` before answering.
 7. A type not listed in `STRIPE_ALLOWED_WEBHOOK_EVENTS` returns `200` `ignored_noop`. Classify
    the event ([event handling](reference.md#event-handling)). An unhandled type returns `200`
-   `ignored_noop`; a classifier error queues a resync and returns `200` `accepted`.
+   `ignored_noop`. A classifier error on a subscription event queues a resync and returns `200`
+   `accepted`; on a purchase event, or when the job cannot be queued, it returns `500`.
 8. Write the fact when a user was resolved, under the refs and labels from the metadata or the
    matched rows:
-   - subscription: upsert the customer (encrypted id), then `sp_billing_subscription_observe`
-     writes the subscription row, a snapshot, the current fact, and a history row in one
-     transaction (period dates the event does not carry keep their stored values); the user's
-     `session_full:*` validation cache is dropped (access sessions are kept);
+   - subscription (a `customer.subscription.*`, `invoice.*`, or subscription-mode Checkout
+     event): take the subscription id from the event; an event that names none is answered
+     `200` `ignored_noop`. Upsert the customer (encrypted id). Read the subscription from
+     Stripe with the group's key, on a reader thread, with one attempt, a 3-second HTTP timeout
+     and 4 seconds for the whole step. `sp_billing_subscription_observe` then writes what
+     Stripe returned (subscription row, a snapshot, the current fact, and a history row in one
+     transaction) with the time the read started. A write whose read started before the
+     stored `last_synced_at` is discarded. After a write that was applied, the user's
+     `session_full:*` validation cache is dropped (access sessions are kept). When the
+     write changed a stored subscription that was holding the user's slot to `canceled`,
+     a user-level `webhook_resync` job is queued (priority `3`, reason `subscription_ended`)
+     to store another subscription of the user that was refused meanwhile
+     ([reference](reference.md#after-a-subscription-ends)). Failing to queue it does not
+     change the answer;
    - purchase (needs the project too): upsert the customer, then
-     `sp_billing_purchase_event_record` writes the current purchase and a history row.
-9. When the classification asks for a resync, or a resolved user's fact was not written, queue
-   a sync job (priority `3`). An event resolved to no user queues nothing.
-10. `200` `accepted`.
+     `sp_billing_purchase_event_record` writes the current purchase and a history row. An
+     observation older than the stored status is discarded and kept in history only.
+9. Record the outcome and answer:
+   - fact written, or discarded as older than the stored one: delivery `processed`, `200`
+     `accepted`;
+   - no local user or project, the database refused the write, or Stripe has no such
+     subscription: delivery `failed` with the reason, `200` `accepted`, nothing queued;
+   - subscription not read (Stripe error, no answer in time, or
+     `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false`) or not written: queue a sync job
+     (priority `3`), typed with the subscription row when it already exists; delivery
+     `resync_required` and `200` `accepted`. Delivery `failed` and `500` when the job cannot
+     be queued or billing sync is off;
+   - purchase write failed: delivery `failed` and `500`. A purchase that already has a row also
+     gets its own purchase job.
 
 ## Admin routes
 
@@ -219,9 +248,15 @@ Run with `python -m src.workers.billing_sync_worker`, optionally `--once`,
 6. Write the fetched object back with `sync_source` `api_pull`: a subscription through
    `sp_billing_subscription_observe` (row, ref, and labels matched by the subscription HMAC
    through `sp_billing_resolve_event_scope`, else the job's row, else the subscription's
-   metadata or its catalog price), after which the user's `session_full:*` validation cache
-   is dropped (access sessions are kept); a purchase through `sp_billing_purchase_event_record`
-   (`dispute_won` and `dispute_lost` are kept when the charge only says `disputed`).
+   metadata or its catalog price), with the time the fetch in step 5 started. After a write
+   that was applied, the user's `session_full:*` validation cache is dropped (access sessions
+   are kept). A fetch older than the stored `last_synced_at` is discarded and the job
+   completes with `stale_observation_discarded`. A subscription job whose write changed a
+   stored subscription that was holding the user's slot to `canceled` queues the same
+   user-level job as the webhook ([reference](reference.md#after-a-subscription-ends)); a
+   job that listed the customer's subscriptions queues nothing. A purchase is written through
+   `sp_billing_purchase_event_record` (`dispute_won` and `dispute_lost` are kept when the
+   charge only says `disputed`).
 7. `sp_billing_sync_job_complete` marks it `completed`, `retry` (backoff 60, 300, 900, 3600,
    10800, 21600 seconds, or Stripe's `Retry-After`, up to 8 attempts; a failed write-back
    retries too), or `failed` (for example a subscription already recorded for another

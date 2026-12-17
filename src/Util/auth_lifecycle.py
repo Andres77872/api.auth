@@ -239,7 +239,8 @@ def _build_refresh_anchor_payload(
     updated_at = family_payload.get("updated_at") or created_at
 
     return {
-        "anchor_version": 1,
+        "anchor_version": 2,
+        "auth_generation": family_payload["auth_generation"],
         "family_id": family_payload.get("family_id") or session_payload.get("family_id"),
         "session_id": session_payload.get("session_id"),
         "status": "active",
@@ -268,7 +269,7 @@ def _anchor_matches_claims_and_family(
     claims: Dict[str, Any],
     family: Dict[str, Any],
 ) -> bool:
-    if not anchor or anchor.get("status") != "active":
+    if not anchor or anchor.get("anchor_version") != 2 or anchor.get("status") != "active":
         return False
 
     family_id = str(family.get("family_id") or "")
@@ -281,6 +282,7 @@ def _anchor_matches_claims_and_family(
     )
 
     required_comparisons = {
+        "auth_generation": family.get("auth_generation"),
         "family_id": family_id,
         "session_id": claims.get("session_id"),
         "user_hash": family.get("user_hash") or claims.get("user_hash"),
@@ -312,6 +314,7 @@ def _anchor_to_session_seed(
         collection = project_hash
 
     return {
+        "auth_generation": anchor.get("auth_generation"),
         "access_jti": anchor.get("current_access_jti") or family.get("current_access_jti"),
         "session_id": anchor.get("session_id") or claims.get("session_id"),
         "family_id": anchor.get("family_id") or family.get("family_id"),
@@ -338,6 +341,8 @@ def _as_mapping(value: Any) -> Dict[str, Any]:
         return {}
     if isinstance(value, dict):
         return value
+    if hasattr(type(value), "model_dump"):
+        return value.model_dump()
     return {
         key: getattr(value, key)
         for key in dir(value)
@@ -462,6 +467,33 @@ def load_active_user(
     return user
 
 
+def session_binding(user_id: str, claims: dict[str, Any]) -> bytes:
+    """Only the same verified sign-in can survive a user-initiated change."""
+    generation = claims.get("auth_generation")
+    if (type(generation) is not int or generation < 1
+            or not claims.get("session_id") or not claims.get("family_id")):
+        raise _auth_unauthorized("Sign-in required")
+    fields = (str(user_id), str(claims["session_id"]), str(claims["family_id"]), generation)
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).digest()
+
+
+def _valid_generation(user: Any, session: dict[str, Any]) -> bool:
+    issued = session.get("auth_generation")
+    current = _field(user, "auth_generation")
+    if type(issued) is not int or type(current) is not int or not 0 < issued <= current:
+        return False
+    # Never rehydrate privileges carried by a stale session after a role change.
+    issued_role = session.get("user_type")
+    current_role = _field(user, "user_type")
+    if issued_role is not None and current_role is not None and issued_role != current_role:
+        return False
+    if issued == current:
+        return True
+    preserved = _field(user, "preserved_session")
+    return bool(preserved and session.get("session_id") and session.get("family_id")
+                and session_binding(_field(user, "id"), session) == preserved)
+
+
 def reconstruct_auth_context(
     session_payload: Dict[str, Any],
     *,
@@ -488,11 +520,13 @@ def reconstruct_auth_context(
         session_payload=session_payload,
         get_user_by_hash_fn=get_user_by_hash_fn,
     )
-    if user is None:
+    if user is None or not _valid_generation(user, session_payload):
         return None
 
     scope = session_payload.get("scope") or AUTH_SCOPE_PROJECT
     user_id = str(_field(user, "id", session_payload.get("user_id")))
+    if session_payload.get("user_id") is not None and str(session_payload["user_id"]) != user_id:
+        return None
     user_type = str(_field(user, "user_type", session_payload.get("user_type", "consumer")))
 
     if scope == AUTH_SCOPE_PLATFORM:
@@ -612,6 +646,9 @@ def _issue_token_pair(
     refresh_ttl_seconds: Optional[int] = None,
 ) -> TokenPair:
     user_data = _as_mapping(user)
+    generation = _field(user, "auth_generation")
+    if type(generation) is not int or generation < 1:
+        raise _auth_unauthorized("Sign-in generation unavailable")
     project_data = _as_mapping(project)
     now = _utc_now()
     access_ttl = int(JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60)
@@ -638,6 +675,7 @@ def _issue_token_pair(
         scope=scope,
         jti=access_jti,
         family_id=family_id,
+        auth_generation=generation,
         auth_time=auth_time,
     )
     refresh_token = JWTTokenHandler.create_refresh_token(
@@ -647,12 +685,14 @@ def _issue_token_pair(
         scope=scope,
         jti=refresh_jti,
         family_id=family_id,
+        auth_generation=generation,
         expires_delta=timedelta(seconds=effective_refresh_ttl),
     )
     access_claims = JWTTokenHandler.decode_access_token(access_token)
     refresh_claims = JWTTokenHandler.decode_refresh_token(refresh_token)
 
     session_payload = {
+        "auth_generation": generation,
         "access_jti": access_jti,
         "session_id": session_id,
         "family_id": family_id,
@@ -678,6 +718,8 @@ def _issue_token_pair(
         "absolute_expires_at": absolute_expires_at,
     }
     family_payload = {
+        "session_id": session_id,
+        "auth_generation": generation,
         "family_id": family_id,
         "status": "active",
         "user_id": user_data.get("id"),
@@ -787,6 +829,18 @@ def _auth_unauthorized(detail: str) -> HTTPException:
     return HTTPException(status_code=401, detail=detail)
 
 
+def _require_matching_generation(claims, session, family):
+    generation = claims.get("auth_generation")
+    if (type(generation) is not int or generation < 1
+            or generation != session.get("auth_generation")
+            or generation != family.get("auth_generation")
+            or claims.get("session_id") != family.get("session_id")
+            or family.get("family_id") != session.get("family_id")
+            or family.get("user_id") != session.get("user_id")
+            or family.get("user_hash") != session.get("user_hash")):
+        raise _auth_unauthorized("Sign-in generation unavailable")
+
+
 def _require_claim_session_match(claims: Dict[str, Any], session: Dict[str, Any]) -> None:
     comparisons = {
         "jti": session.get("access_jti"),
@@ -819,6 +873,7 @@ def _require_active_family(claims: Dict[str, Any], session: Dict[str, Any]) -> D
         raise _auth_unauthorized("Refresh family missing")
     if family.get("status") != "active" or is_refresh_family_revoked(family_id):
         raise _auth_unauthorized("Refresh family revoked")
+    _require_matching_generation(claims, session, family)
     if family.get("current_access_jti") and str(family.get("current_access_jti")) != access_jti:
         raise _auth_unauthorized("Access session revoked")
     if family.get("user_hash") and str(family.get("user_hash")) != str(session.get("user_hash")):
@@ -859,7 +914,7 @@ def _login_from_context(access_token: str, session: Dict[str, Any], context: Aut
             permissions=list(_field(available_project, "permissions", []) or []),
         ))
 
-    user_type_value = str(session.get("user_type") or _field(context.user, "user_type", "consumer"))
+    user_type_value = str(_field(context.user, "user_type") or session.get("user_type") or "consumer")
 
     session_plan = None
     if context.scope == AUTH_SCOPE_PROJECT and user_type_value == "consumer" and project_id:
@@ -929,7 +984,7 @@ def validate_access_session(
     from src.Util.cache_manager import cache_manager
 
     cached = cache_manager.get_session_full(access_jti)
-    if cached is not None:
+    if cached is not None and cached.user_type == _field(context.user, "user_type"):
         return cached
 
     login_data = _login_from_context(access_token, session, context)
@@ -983,6 +1038,8 @@ def authorize_oauth_session(
                     continue
                 if not session:
                     raise OAuthSessionAuthorizationDenied("session_missing")
+                if not family.get("auth_generation") or session.get("auth_generation") != family.get("auth_generation"):
+                    raise OAuthSessionAuthorizationDenied("session_binding_changed")
                 now = _utc_now()
                 for payload in (family, session):
                     expires_at = _parse_datetime(payload.get("expires_at"))
@@ -991,7 +1048,8 @@ def authorize_oauth_session(
                     for name in ("user_id", "user_hash", "family_id", "scope", "project_hash"):
                         if payload.get(name) != getattr(authorization, name):
                             raise OAuthSessionAuthorizationDenied("session_binding_changed")
-                if (session.get("session_id") != authorization.session_id or session.get("access_jti") != access_jti
+                if (session.get("session_id") != authorization.session_id
+                        or family.get("session_id") != authorization.session_id or session.get("access_jti") != access_jti
                         or session.get("refresh_jti") != family.get("current_refresh_jti")):
                     raise OAuthSessionAuthorizationDenied("session_binding_changed")
                 proof = authorization.proof
@@ -1005,7 +1063,8 @@ def authorize_oauth_session(
                             raise OAuthSessionAuthorizationDenied("recent_auth_marker_changed")
 
                 user = load_active_user(authorization.user_hash, session_payload=session, get_user_by_hash_fn=get_user_by_hash_fn)
-                if user is None or str(_field(user, "id")) != authorization.user_id:
+                if (user is None or str(_field(user, "id")) != authorization.user_id
+                        or not _valid_generation(user, session)):
                     raise OAuthSessionAuthorizationDenied("user_inactive_or_changed")
                 context = reconstruct_auth_context(
                     session,
@@ -1121,6 +1180,7 @@ def _build_rotated_pair(
         scope=scope,
         jti=access_jti,
         family_id=family_id,
+        auth_generation=family["auth_generation"],
         auth_time=auth_time,
     )
     refresh_token = JWTTokenHandler.create_refresh_token(
@@ -1130,6 +1190,7 @@ def _build_rotated_pair(
         scope=scope,
         jti=refresh_jti,
         family_id=family_id,
+        auth_generation=family["auth_generation"],
         expires_delta=timedelta(seconds=refresh_ttl),
     )
     access_claims = JWTTokenHandler.decode_access_token(access_token)
@@ -1284,6 +1345,7 @@ def rotate_refresh_family(
         revoke_refresh_family(family_id, reason="missing_refresh_context")
         raise _auth_unauthorized("Refresh context unavailable; re-login required")
 
+    _require_matching_generation(claims, context_session, family)
     _require_refresh_claim_session_match(claims, family, context_session)
     if target_project is not None:
         context_session.update({
@@ -1372,6 +1434,13 @@ def rotate_refresh_family(
             pipe.execute()
     except WatchError:
         raise _refresh_rotation_denial(family_id, refresh_jti)
+
+    # The SQL authority may have changed between the first read and Redis EXEC.
+    latest = load_active_user(str(new_session["user_hash"]), session_payload=new_session,
+                              get_user_by_hash_fn=get_user_by_hash_fn)
+    if latest is None or not _valid_generation(latest, new_session):
+        revoke_refresh_family(family_id, reason="authority_changed")
+        raise _auth_unauthorized("User or auth context inactive")
 
     logger.info(
         "refresh_family_rotated",

@@ -554,14 +554,11 @@ class BulkOperations:
         try:
             with get_connection() as con:
                 cur = con.cursor()
-                cur.execute("""
-                            UPDATE users
-                            SET is_active  = %s,
-                                updated_at = NOW()
-                            WHERE id = %s
-                            """, [is_active, user_id])
-
-                success = cur.rowcount > 0
+                cur.callproc("sp_set_user_status", [user_id, is_active])
+                result = cur.fetchone()
+                while cur.nextset():
+                    pass
+                success = bool(result and result[0])
                 if success:
                     con.commit()
                 return success

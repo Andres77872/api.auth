@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import templates
 from .markdown import Heading, LinkContext, RenderedDoc, render_markdown, slugify
-from .site import DocsSite, get_site, humanize, render_file
+from .site import DocsSite, get_site, humanize, is_public_path, render_file
 
 DEFAULT_DOCS_ROOT = Path(__file__).resolve().parents[3] / "docs"
 
@@ -60,10 +60,10 @@ def _resolve(root: Path, relative: str) -> Path | None:
         return None
     root = root.resolve()
     try:
-        target = (root / relative.lstrip("/")).resolve()
+        target = root / relative.lstrip("/")
     except (OSError, RuntimeError, ValueError):
         return None
-    if target != root and not target.is_relative_to(root):
+    if target != root and not is_public_path(root, target):
         return None
     return target
 
@@ -109,6 +109,8 @@ def markdown_index(root: Path, *, base_url: str) -> str:
 def _directory_entries(root: Path, target: Path) -> list[tuple[str, str]]:
     entries = []
     for file in sorted(target.glob("*.md"), key=lambda p: (p.stem.lower() != "readme", p.name)):
+        if not is_public_path(root.resolve(), file):
+            continue
         relative = file.relative_to(root.resolve()).as_posix()
         label = "Overview" if file.stem.lower() == "readme" else humanize(file.stem)
         entries.append((relative, label))
@@ -141,15 +143,12 @@ def serve(root: Path, path: str, *, base_url: str, version: str, raw: bool = Fal
             return DocsResponse("markdown", "\n".join(listing) + "\n")
         if not relative:
             return DocsResponse("redirect", base_url, 307)
-        if (target / "README.md").is_file():
+        if is_public_path(root.resolve(), target / "README.md"):
             return DocsResponse("redirect", f"{base_url}/{relative}/README.md", 307)
         return DocsResponse(
             "html",
             templates.render_directory(site, relative, entries, base_url=base_url, version=version),
         )
-
-    if target.suffix.lower() != ".md":
-        return DocsResponse("text", target.read_text(encoding="utf-8", errors="replace"))
 
     if raw:
         return DocsResponse("markdown", target.read_text(encoding="utf-8"))

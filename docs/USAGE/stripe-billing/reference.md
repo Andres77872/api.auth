@@ -29,7 +29,7 @@ No user credentials. The `Stripe-Signature` header over the exact raw body is th
 
 | Method | Path | Signature checked with | Statuses |
 | --- | --- | --- | --- |
-| POST | `/webhooks/stripe/{billing_group_hash}` | The group's stored webhook secret, and only that one | `200`, `401`, `429`, `503` |
+| POST | `/webhooks/stripe/{billing_group_hash}` | The group's stored webhook secret, and only that one | `200`, `401`, `403`, `429`, `500`, `503` |
 
 Details: [webhook contract](#webhook-contract).
 
@@ -90,12 +90,17 @@ The Checkout and Portal gates (flags and billing group state) are listed in
 | `401` | `Unauthorized.` | Bearer missing or wrong, or S2S billing is off or not fully configured |
 | `404` | `Resource not found.` | Purchase read only |
 | `409` | `Request could not be processed.` | Idempotency key reused with a different body |
+| `409` | `The user already has a subscription in this billing group.` | Checkout only: a subscription Checkout for a user who already has a subscription. The body also has `"error_code": "EXT_8216"` ([second subscription](#second-subscription)) |
 | `422` | `Request could not be processed.` | Route-specific; see each route |
 | `429` | `Request could not be processed.` | Rate limit; read `Retry-After` |
 | `503` | `Request could not be processed.` | A required flag is off, or a Stripe call failed |
 
 A Stripe error that carries its own HTTP status (for example `401` for a revoked key while the
 customer is created) is returned with that status and the same neutral body.
+
+Every body above is `{"success": false, "message": "..."}`. The second-subscription refusal
+is the only one with a third field, `error_code`. Tell the two `409` answers apart by that
+field, not by the message.
 
 ### Response redaction
 
@@ -281,12 +286,47 @@ returns its URL. The user's Stripe customer in the billing group is created on f
 | `202` | Session created |
 | `200` | Replay: same idempotency key and same body as an earlier completed call; the stored response is returned |
 | `409` | Same idempotency key, different body |
+| `409` with `error_code` `EXT_8216` | `intent_type` `subscription` and the user already has a subscription in the billing group ([second subscription](#second-subscription)). Only with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on |
 | `422` | `plan_code`/`tier_code` missing for `subscription`, or `credit_product_code` missing for `credit_purchase`; a return URL outside the allow-list; a malformed idempotency key; the user has no access to the project; the group is not ready (no group, group or credentials not `active`, no stored secret key, group `checkout_enabled` off) |
-| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED`, `BILLING_CHECKOUT_ENABLED`, `STRIPE_BILLING_ENABLED`, or `STRIPE_CHECKOUT_ENABLED` is off; the group's Stripe account cannot be used; the lookup key matches no active price; encryption keys are missing; or the Stripe call failed |
+| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED`, `BILLING_CHECKOUT_ENABLED`, `STRIPE_BILLING_ENABLED`, or `STRIPE_CHECKOUT_ENABLED` is off; the group's Stripe account cannot be used; the lookup key matches no active price; encryption keys are missing; the Stripe call failed; or, with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, the user's stored status could not be read |
 
 The label and return-URL checks run before the rate limit, and the idempotency-key check runs
 before the flag checks, so a malformed request gets `422` even while Checkout is off (an empty
 allowlist answers `503` first).
+
+#### Second subscription
+
+Only one live subscription per user and billing group can be stored. A second one is charged
+by Stripe, its facts are refused by the database, and the user keeps the old plan while paying
+for both. With `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, a Checkout with `intent_type`
+`subscription` first reads the user's stored status in the billing group, the same value the
+[status read](#billing-status-read) returns:
+
+| Stored status | Answer |
+| --- | --- |
+| `trialing`, `active`, `past_due`, `unpaid`, `paused` | `409` `{"success": false, "message": "The user already has a subscription in this billing group.", "error_code": "EXT_8216"}` |
+| Any other, or no billing row | The Checkout continues |
+| Could not be read | `503` with the neutral body; retry |
+
+- A refused Checkout stores no intent and makes no Stripe call.
+- `active` with `cancel_at_period_end` `true` is still `active`: the user can subscribe again
+  when the period ends and the status becomes `canceled`.
+- `incomplete` is not refused, so a user whose first payment failed can start another
+  Checkout. Until Stripe ends the unpaid subscription, up to 23 hours later, the new one
+  cannot be stored either: its events are answered `200`, recorded `failed` with
+  `fact_write_rejected`, and not retried. When the unpaid one is stored as `canceled`, a
+  sync job stores the new one ([after a subscription ends](#after-a-subscription-ends)).
+  Where no sync worker runs, request a [resync](#resync) once the old one has ended.
+- The check runs after scope resolution and before the idempotency check. A repeated request
+  with the key and body of a Checkout the user has since paid gets this `409`, not the stored
+  session.
+- It compares against what is stored at that moment. Two subscription Checkouts opened
+  before either is paid both pass, and paying both still charges twice.
+- Credit purchases are never refused by it.
+- While the flag is off, nothing is read and a second subscription Checkout is created as
+  before.
+
+To change plan, see [change plan](scenarios.md#change-plan).
 
 ### Portal
 
@@ -416,34 +456,98 @@ Checked before the signature. Failing any row returns `503`
 
 ### Event handling
 
-Every verified event is first recorded in the delivery ledger. A repeat of the same event id
-for the same billing group returns `200` `duplicate_replay_accepted` without reprocessing.
+Every verified event is first recorded in the delivery ledger, per billing group and event id,
+and its outcome is recorded when processing ends. A repeat of an event that was processed
+returns `200` `duplicate_replay_accepted` without reprocessing. A repeat of an event that was
+not applied (failed, queued for resync, ignored, or abandoned by a process that died) is
+processed again, so a Stripe retry or a resend from the Dashboard repairs it. While an earlier
+delivery of the same event is still running, a repeat returns `503`.
+
+A purchase never moves backwards: `unknown` does not replace a known status, `pending` does
+not replace `paid` or anything after it, `paid` does not replace a refund or a dispute state,
+`partially_refunded` does not replace `refunded`, and `disputed` does not replace
+`dispute_won` or `dispute_lost`. Such a late event is acknowledged as processed and recorded
+in purchase history with reason `stale_observation_discarded`.
 
 | Event | Writes | Result |
 | --- | --- | --- |
 | `checkout.session.completed`, mode `payment` | Purchase | `paid` when the session is `complete` and `paid`, else `unknown` |
-| `checkout.session.completed`, mode `subscription` | Subscription | `pending`, unless a subscription event already recorded a live status (then kept) |
-| `checkout.session.completed`, other mode | Subscription | `unknown`, resync queued |
-| `customer.subscription.created`, `customer.subscription.updated` | Subscription | Stripe status mapped: `incomplete` and `incomplete_expired` to `incomplete`; `trialing`, `active`, `past_due`, `unpaid`, `paused`, `canceled` kept; anything else `unknown` |
-| `customer.subscription.deleted` | Subscription | `canceled` |
-| `invoice.paid` | Subscription | `active` |
-| `invoice.payment_failed` | Subscription | `past_due`, resync queued |
+| `checkout.session.completed`, mode `subscription` | Subscription | The state [read from Stripe](#subscription-events) for the session's subscription; `200` `ignored_noop` when the session names none |
+| `checkout.session.completed`, other mode | Nothing | `200` `ignored_noop` |
+| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | Subscription | The state [read from Stripe](#subscription-events) for that subscription |
+| `invoice.paid`, `invoice.payment_failed` | Subscription | The state [read from Stripe](#subscription-events) for the invoice's subscription; `200` `ignored_noop` for an invoice without one |
 | `charge.refunded` | Purchase | `refunded` when fully refunded, else `partially_refunded` |
 | `charge.dispute.created` | Purchase | `disputed` |
 | `charge.dispute.closed` | Purchase | `dispute_won` (`won`, `warning_closed`), `dispute_lost` (`lost`, `lost_evidence`, `charge_refunded`), else `unknown` |
 | Any other type | Nothing | `200` `ignored_noop` |
 
-- For `customer.subscription.*`, when the object's metadata has a bare `plan_code` (set outside
-  api.auth, for example in the Stripe Dashboard) and its first price has a lookup key, the plan
-  code must appear inside the lookup key (case-insensitive, `-` read as `_`). Otherwise the
-  event classifies as `unknown` and a resync is queued. The `consumer_plan_code` that Checkout
-  writes is not compared, since catalog lookup keys need not contain the plan code.
 - `STRIPE_ALLOWED_WEBHOOK_EVENTS` can narrow this table: a type it does not list is answered
   `200` `ignored_noop` without being classified or written; see [Stripe adapter
   settings](#stripe-adapter-settings).
-- `current_period_end` is read from the subscription's first item (where API
-  `2026-05-27.dahlia` puts it). Invoice and Checkout events carry no period dates; the stored
-  ones are kept.
+
+### Subscription events
+
+A subscription, invoice, or subscription Checkout event only tells `api.auth` which
+subscription changed. Its own `status` and dates are not stored, because Stripe does not
+deliver events in order. The webhook reads that subscription from Stripe with the billing
+group's key and stores the answer ([architecture](architecture.md#subscription-state-is-read-from-stripe)).
+
+| Stripe subscription field | Stored as |
+| --- | --- |
+| `status` | `incomplete_expired` becomes `canceled`; `incomplete`, `trialing`, `active`, `past_due`, `unpaid`, `paused`, `canceled` are kept; anything else is `unknown` |
+| `cancel_at_period_end` | `cancel_at_period_end` |
+| `current_period_end` of the first item (where API `2026-05-27.dahlia` puts it) | `current_period_end` |
+| `trial_end` | `trial_end` |
+
+| Outcome of the read | Response | Delivery ledger |
+| --- | --- | --- |
+| Stripe returned the subscription and it was stored | `200` `accepted` | `processed`, `facts_written` |
+| Stripe returned it, but a read that started later is already stored | `200` `accepted` | `processed`, `stale_observation_discarded` |
+| The event names no subscription | `200` `ignored_noop` | `ignored`, `no_subscription_in_event` |
+| Stripe has no such subscription (`404`) | `200` `accepted` | `failed`, `subscription_not_found_at_provider` |
+| Any other read failure, or no answer within 4 seconds; a sync job was queued | `200` `accepted` | `resync_required`, `subscription_read_failed` |
+| The same, and no sync job could be queued | `500` | `failed`, `subscription_read_failed` |
+| `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false`; a sync job was queued | `200` `accepted` | `resync_required`, `subscription_read_disabled` |
+
+- A sync job is queued only while `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on. With
+  both off, the rows that queue a job answer `500` instead.
+- When the subscription's metadata has a bare `plan_code` (set outside api.auth, for example
+  in the Stripe Dashboard) and its first price has a lookup key, the plan code must appear
+  inside the lookup key (case-insensitive, `-` read as `_`). Otherwise the subscription is
+  stored as `unknown`. The `consumer_plan_code` that Checkout writes is not compared, since
+  catalog lookup keys need not contain the plan code.
+- The time the read started is stored as `last_synced_at`. A write whose read started earlier
+  than the stored `last_synced_at` is discarded.
+
+#### After a subscription ends
+
+A stored subscription in `pending`, `incomplete`, `trialing`, `active`, `past_due`, `unpaid`,
+`paused`, `stale`, or `unknown` takes the user's one subscription slot in the billing group.
+Every event of another subscription of that user in the group is refused by the database,
+recorded `failed` with `fact_write_rejected`, and not retried.
+
+When a write changes that stored subscription to `canceled`, a user-level sync job is queued
+for the user and the billing group. The worker lists the customer's subscriptions in Stripe
+and stores the current one (live over ended, newest first), so a subscription paid while the
+slot was taken gets its row without waiting for its next event.
+
+- The job is a `webhook_resync` with priority `3` and `sanitized_metadata.reason`
+  `subscription_ended`.
+- The webhook queues it (`source` `webhook`). So does the sync worker when one of its
+  subscription jobs stores the end (`source` `scheduled`). Both use the same deduplication
+  key, so there is one active job per user and billing group.
+- It is queued for every subscription that ends, also when the user has no other one. The
+  job then costs one Stripe API call and stores the same `canceled` state again.
+- Nothing is queued for a subscription first stored as `canceled`, for one already stored
+  as `canceled`, for a read discarded as older, by a job that already listed the customer's
+  subscriptions, or while `BILLING_SYNC_ENABLED` and `STRIPE_SYNC_ENABLED` are both off.
+- If the job cannot be queued, the event is still `processed` and the sync job still
+  `completed`: the end is stored. The paid subscription is then stored at its next event
+  or by a [resync](#resync).
+- The job is queued when the end is stored, so it depends on an event of the ended
+  subscription arriving, or on a sync job reading it.
+- The user has no plan between the first payment of the new subscription and the run of
+  this job.
 
 ### Attribution
 
@@ -463,12 +567,14 @@ An event is attributed in this order:
    objects created before Checkout copied its metadata. A match on a stored row wins over
    metadata that names a different user.
 3. An event that matches neither writes no fact and queues nothing; it is answered `200`
-   `accepted`.
+   `accepted` and its delivery is left `failed`, so it is processed if it is resent later.
 
 Refs and labels come from the metadata first (`api_auth_*` names, or the same names without
 the prefix; `consumer_*` labels, or the bare `plan_code`, `tier_code`, `tier_name`,
 `credit_product_code`), then from the matched row, then, for a subscription, from the catalog
-item whose Stripe price the subscription uses.
+item whose Stripe price the subscription uses. For a subscription the metadata is that of the
+subscription read from Stripe, and the catalog item is matched from the price in a
+`customer.subscription.*` event; invoice and Checkout events carry no price.
 
 On the path-scoped route the facts are filed under the group in the URL; on the global route,
 under the group resolved from `project_hash`.
@@ -477,12 +583,17 @@ under the group resolved from `project_hash`.
 
 | Status | Body | When |
 | --- | --- | --- |
-| `200` | `{"success": true, "status": "accepted"}` | Processed, or not writable and a resync was queued, or the classifier failed |
-| `200` | `{"success": true, "status": "ignored_noop"}` | Event type not handled |
-| `200` | `{"success": true, "status": "duplicate_replay_accepted"}` | Already received for this group |
+| `200` | `{"success": true, "status": "accepted"}` | Processed; or a subscription could not be read from Stripe or written and a sync job was queued; or the event has no local user, the database refused it, or Stripe no longer has its subscription, and it was acknowledged without writing |
+| `200` | `{"success": true, "status": "ignored_noop"}` | Event type not handled or not enabled, or an invoice or Checkout Session that names no subscription |
+| `200` | `{"success": true, "status": "duplicate_replay_accepted"}` | Already processed for this group |
 | `401` | `{"success": false, "message": "Webhook rejected."}` | Signature, timestamp, JSON, event id, or `api_version` check failed |
+| `403` | `{"success": false, "message": "Webhook rejected."}` | The event's references name a different user, project, or billing group |
 | `429` | `{"success": false, "message": "Webhook rejected."}` | Too many failures from this IP; `Retry-After` set |
-| `503` | `{"success": false, "message": "Webhook unavailable."}` | A [gate](#webhook-gates) failed; Stripe retries later |
+| `500` | `{"success": false, "message": "Webhook unavailable."}` | The delivery could not be recorded; a purchase fact could not be written; or a subscription could not be read from Stripe or written and no sync job could be queued. Stripe retries and the retry is processed |
+| `503` | `{"success": false, "message": "Webhook unavailable."}` | A [gate](#webhook-gates) failed, ownership could not be checked, or an earlier delivery of the same event is still being processed; Stripe retries later |
+
+The ledger outcome behind each `200` is listed in
+[troubleshooting](troubleshooting.md#webhooks-return-200-but-facts-do-not-change).
 
 ## Admin contract
 
@@ -717,10 +828,10 @@ Credit packages never appear in the plan.
 | Status | Meaning |
 | --- | --- |
 | `free` | No paid fact; also the default |
-| `pending` | Checkout completed; the subscription has not been confirmed by a later event |
-| `incomplete` | Stripe `incomplete` or `incomplete_expired` |
+| `pending` | Not written by the current code. Rows stored before the webhook read subscriptions from Stripe can still hold it until their next event or resync |
+| `incomplete` | Stripe `incomplete`: the first payment has not been made. Stripe ends it after 23 hours at most. Rows stored before `incomplete_expired` was read as `canceled` can still hold it for a subscription that has ended ([runbook](../../RUNBOOKS/stripe-billing.md#subscriptions-stuck-in-incomplete)) |
 | `trialing`, `active`, `past_due`, `unpaid`, `paused` | The Stripe status of the same name |
-| `canceled` | Stripe `canceled` or `customer.subscription.deleted` |
+| `canceled` | Stripe `canceled`, or `incomplete_expired` (the first payment was never made, so the user never had the plan) |
 | `former` | Reserved; not written by the current code |
 | `stale` | Read-time status once `stale_after` has passed |
 | `unknown` | Evidence could not be classified |
@@ -737,8 +848,10 @@ Credit packages never appear in the plan.
 
 ## Error codes
 
-Billing codes are `EXT_8200` to `EXT_8215`. Only two reach a response body; the S2S and webhook
-routes answer with the neutral bodies above and never include a code.
+Billing codes are `EXT_8200` to `EXT_8216`. Three reach a response body: `EXT_8200` and
+`EXT_8211` in the standard error envelope of the admin routes, and `EXT_8216` as `error_code`
+in the S2S Checkout refusal of a [second subscription](#second-subscription). Every other S2S
+and webhook answer is a neutral body without a code.
 
 | Code | Name | Where it appears |
 | --- | --- | --- |
@@ -758,15 +871,16 @@ routes answer with the neutral bodies above and never include a code.
 | `EXT_8213` | Billing sync degraded | Not raised by current routes |
 | `EXT_8214` | Billing rate limited | Not raised; answered `429` |
 | `EXT_8215` | Billing security event | Not raised by current routes |
+| `EXT_8216` | Billing subscription already active | `409` from S2S Checkout, in the top-level `error_code` field |
 
 ## Idempotency
 
 | Surface | Behavior |
 | --- | --- |
-| Checkout | Key: `Idempotency-Key`, else `client_intent_ref`, matching `^[A-Za-z0-9._:-]{1,128}$` (`422` otherwise). Scoped per user and billing group for subscriptions, per user and project for credit purchases. The whole body is hashed: same key and body replays the stored response (`200`), a different body is `409`. A call that failed before completing leaves no stored response, so retrying it creates a session. Without a key every call is new |
+| Checkout | Key: `Idempotency-Key`, else `client_intent_ref`, matching `^[A-Za-z0-9._:-]{1,128}$` (`422` otherwise). Scoped per user and billing group for subscriptions, per user and project for credit purchases. The whole body is hashed: same key and body replays the stored response (`200`), a different body is `409`. A call that failed before completing leaves no stored response, so retrying it creates a session. Without a key every call is new. The [second-subscription](#second-subscription) check runs first: once the user has a subscription, a replay gets its `409` |
 | Portal | Same key format, `Idempotency-Key` header only. Replay and conflict come from this process's memory; a restart or another replica forgets them |
 | Stripe API calls | Stripe idempotency keys are derived from internal refs (new per Checkout or Portal call; per group and user for customer creation), never from the caller's key |
-| Webhooks | Deduplicated per billing group and Stripe event id (stored as an HMAC) |
+| Webhooks | Deduplicated per billing group and Stripe event id (stored as an HMAC). Only an event that was processed is a duplicate; one that was not applied is processed again |
 | Sync jobs | An active job with the same dedupe key (user, project, group, refs, reason) is not queued twice |
 | Credit fulfillment | The consumer's responsibility, keyed on `purchase_ref` |
 
@@ -797,6 +911,7 @@ value is `1`, `true`, `yes`, `y`, or `on`.
 | `BILLING_ENABLED` | Master switch: S2S routes, webhooks, provisioning, reconcile, and the plan projection (`none` while off) |
 | `BILLING_S2S_ENABLED` | S2S routes; off gives `401` |
 | `BILLING_CHECKOUT_ENABLED` | Checkout; off gives `503` |
+| `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` | Refuses a subscription Checkout with `409` `EXT_8216` while the user already has a subscription in the billing group ([second subscription](#second-subscription)). Turn it on once every consumer handles that answer |
 | `BILLING_PORTAL_ENABLED` | Portal; off gives `503` |
 | `BILLING_SYNC_ENABLED` | Resync queuing (`disabled` while off); the worker runs jobs when this or `STRIPE_SYNC_ENABLED` is on |
 | `STRIPE_BILLING_ENABLED` | Required with `BILLING_ENABLED` for Checkout and Portal, and to enable any group capability |
@@ -830,6 +945,7 @@ Generate values outside source control and never paste them into tickets or docs
 | `STRIPE_API_VERSION` | `2026-05-27.dahlia` | API version sent to Stripe. Any other value shows as a critical mismatch in health; routes do not block on it |
 | `STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS` | `300` | Signature timestamp tolerance; must be positive |
 | `STRIPE_ALLOWED_WEBHOOK_EVENTS` | The 9 handled event types | Event types the webhooks process; any other type is answered `ignored_noop` without writes. May list a subset; a type outside the 9 makes Stripe config loading fail. Health reports it as a count |
+| `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED` | `true` | Whether the webhook reads a subscription from Stripe when an event names it. `false` hands every subscription event to a sync job instead, so the plan changes when the worker runs; it needs `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED`, otherwise those events are answered `500` |
 
 The installed `stripe` package must be `15.2.1` for health to report the provider ready.
 

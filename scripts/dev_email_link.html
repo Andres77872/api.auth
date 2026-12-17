@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Confirmar solicitud · Auth local</title>
+  <script nonce="__NONCE__">
+    (() => {
+      let token = new URLSearchParams(location.search).get("token")
+      const path = location.pathname
+      history.replaceState(null, "", path)
+      const reset = path === "/auth/password/reset"
+      const action = reset ? "Restablecer contraseña" :
+        path === "/auth/email/verify" ? "Activar correo" : "Confirmar vínculo con Patreon"
+
+      document.addEventListener("DOMContentLoaded", () => {
+        const form = document.querySelector("form")
+        const password = document.querySelector("input")
+        const submit = form.querySelector("button")
+        const notice = document.querySelector("#notice")
+        const title = document.querySelector("h1")
+        title.textContent = action
+        if (!token || !/^[\w-]+\.[\w-]+$/.test(token)) {
+          notice.textContent = "Abre el enlace completo del correo más reciente."
+          return
+        }
+        form.hidden = false
+        password.disabled = !reset
+        document.querySelector("label").hidden = !reset
+        submit.textContent = action
+        form.addEventListener("submit", async event => {
+          event.preventDefault()
+          if (submit.disabled || !token) return
+          submit.disabled = true
+          try {
+            const body = {token}
+            if (reset) body.new_password = password.value
+            const reply = await fetch(path, {method: "POST", credentials: "same-origin", redirect: "error",
+              headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})
+            if (!reply.ok) {
+              notice.textContent = reply.status === 429 ? "Espera y vuelve a intentarlo." :
+                reset && reply.status === 400 ? "Elige una contraseña más segura y vuelve a intentarlo." :
+                "No pudimos procesar la solicitud. Revisa que la sesión y el enlace sigan vigentes."
+              submit.disabled = false
+              return
+            }
+            password.value = ""
+            token = null
+            form.hidden = true
+            title.textContent = "Solicitud recibida"
+            notice.textContent = "Si el enlace era válido, ya puedes iniciar sesión con los datos actualizados."
+          } catch {
+            notice.textContent = "No se recibió respuesta. Comprueba el estado de la cuenta antes de repetir."
+            submit.disabled = false
+          }
+        })
+      })
+    })()
+  </script>
+  <style nonce="__NONCE__">
+    * { box-sizing: border-box }
+    body { margin: 0; color: #132834; background: #f4f6f6; font: 1rem/1.55 system-ui, sans-serif }
+    main { max-width: 31rem; margin: min(16vh,9rem) auto; padding: 2rem }
+    small { font-weight: 700; letter-spacing: .09em; color: #196255 }
+    h1 { margin: .8rem 0; font-size: clamp(1.6rem,6vw,2.15rem); line-height: 1.22 }
+    p { margin: 1rem 0 1.5rem; color: #455d67 }
+    label { font-weight: 600 }
+    input,button { display: block; width: 100%; padding: .9rem 1rem; font: inherit; border-radius: .55rem }
+    input { margin: .5rem 0 1rem; background: white; color: inherit; border: 1px solid #667b84 }
+    button { border: 0; font-weight: 650; color: white; background: #105748; cursor: pointer }
+    :focus-visible { outline: 3px solid #245bdb; outline-offset: 3px }
+    button:disabled { opacity: .7 }
+  </style>
+</head>
+<body>
+  <main>
+    <small>AUTH · DESARROLLO LOCAL</small>
+    <h1>Confirmar solicitud</h1>
+    <p role="status" id="notice">Continúa solo si solicitaste este cambio.</p>
+    <noscript>Activa JavaScript y vuelve a abrir el enlace para confirmar la solicitud.</noscript>
+    <form hidden>
+      <label hidden>Nueva contraseña<input type="password" autocomplete="new-password" required minlength="8" disabled></label>
+      <button type="submit">Confirmar</button>
+    </form>
+  </main>
+</body>
+</html>

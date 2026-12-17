@@ -64,14 +64,19 @@ class MailpitProvider:
         if request.html:
             message.add_alternative(request.html, subtype="html")
 
+        submitted = False
         try:
             with smtplib.SMTP(self.host, self.port, timeout=self.timeout_seconds) as smtp:
+                submitted = True
                 smtp.send_message(message)
         except Exception as exc:  # pragma: no cover - depends on local Mailpit service.
+            rejected = isinstance(exc, (smtplib.SMTPDataError, smtplib.SMTPRecipientsRefused,
+                                         smtplib.SMTPSenderRefused))
             raise EmailProviderError(
                 "Mailpit SMTP send failed",
                 metadata={"provider": self.provider_name, "reason": sanitize_email_log_value(str(exc))},
-                retryable=True,
+                retryable=int(getattr(exc, "smtp_code", 400)) < 500,
+                uncertain=submitted and not rejected,
             ) from exc
 
         return EmailSendResult(

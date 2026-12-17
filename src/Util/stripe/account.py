@@ -100,11 +100,15 @@ def get_stripe_client_for_group(
     stripe_global_config: StripeConfig | None = None,
     secrets: StripeAccountSecrets | None = None,
     db: Any = db_billing,
+    timeout_seconds: float | None = None,
+    max_network_retries: int | None = None,
 ) -> StripeBillingClient:
     """Build a fresh per-request Stripe client bound to a group's account key.
 
     Decrypted secrets are not cached across requests. The api_version is pinned to the
     global config so the SDK version contract stays uniform across accounts.
+    `timeout_seconds` and `max_network_retries` bound a call made while a request waits;
+    left out, the client keeps its defaults.
     """
 
     cfg = stripe_global_config or load_stripe_config()
@@ -115,7 +119,12 @@ def get_stripe_client_for_group(
             api_version=cfg.api_version,
             db=db,
         )
-    return StripeBillingClient(secret_key=secrets.secret_key, api_version=cfg.api_version)
+    limits: dict[str, Any] = {}
+    if timeout_seconds is not None:
+        limits["timeout_seconds"] = timeout_seconds
+    if max_network_retries is not None:
+        limits["max_network_retries"] = max_network_retries
+    return StripeBillingClient(secret_key=secrets.secret_key, api_version=cfg.api_version, **limits)
 
 
 __all__ = [

@@ -66,7 +66,8 @@ class APIAuditLogger:
     ]
 
     SENSITIVE_FIELD_EXACT = {
-        'email', 'recipient', 'subject', 'html', 'text', 'body',
+        'email', 'recipient', 'subject', 'html', 'text', 'body', 'variables',
+        'subject_template', 'text_template', 'html_template', 'referer', 'referrer',
         'lookup_id', 'secret', 'token', 'idempotency_key',
         'current_password', 'new_password', *OAUTH_REDACTION_FIELD_NAMES,
         *PATREON_REDACTION_FIELD_NAMES,
@@ -87,7 +88,7 @@ class APIAuditLogger:
     
     # Sensitive headers to filter
     SENSITIVE_HEADERS = [
-        'authorization', 'cookie', 'x-api-key', 'x-auth-token',
+        'authorization', 'cookie', 'set-cookie', 'location', 'x-api-key', 'x-auth-token',
         'x-session-token', 'x-api-secret', 'idempotency-key',
         'svix-id', 'svix-signature', 'svix-timestamp',
         'webhook-signature', 'x-webhook-signature', 'x-resend-signature',
@@ -355,11 +356,12 @@ class APIAuditLogger:
         """
         filtered = {}
         for key, value in headers.items():
+            if key.lower() in {"referer", "referrer"}:
+                continue
             if key.lower() in APIAuditLogger.SENSITIVE_HEADERS:
                 filtered[key] = APIAuditLogger.REDACTED_VALUE
-            else:
-                filtered[key] = value
-        
+            elif key.lower() in {"accept", "content-length", "content-type", "retry-after", "cache-control", "x-patreon-event"}:
+                filtered[key] = APIAuditLogger.sanitize_sensitive_text(value)
         return filtered
     
     @staticmethod
@@ -606,7 +608,8 @@ class APIAuditLogger:
         referer: Optional[str],
         project_id: Optional[str],
         metadata: Optional[Dict],
-        auth_method: str = "session"
+        auth_method: str = "session",
+        endpoint_digest: bytes | None = None,
     ) -> bool:
         """
         Log API request start to database (called in background).
@@ -626,7 +629,7 @@ class APIAuditLogger:
             # Filter sensitive data
             filtered_headers = APIAuditLogger.filter_headers(request_headers) if request_headers else None
             filtered_body = APIAuditLogger.filter_sensitive_data(request_body) if request_body else None
-            filtered_query = APIAuditLogger.filter_sensitive_data(request_query) if request_query else None
+            filtered_query = None  # Query strings may contain bearer links.
             filtered_metadata = APIAuditLogger.filter_sensitive_data(metadata) if metadata else None
             # Readers of api_audit_log must never see token material
             session_id = audit_session_id(session_id)
@@ -649,10 +652,11 @@ class APIAuditLogger:
                     request_size_bytes,
                     client_ip,
                     user_agent,
-                    referer,
+                    None,  # No raw Referer column, even for callers outside the middleware.
                     project_id,
                     json.dumps(filtered_metadata) if filtered_metadata else None,
-                    auth_method
+                    auth_method,
+                    endpoint_digest,
                 ))
                 conn.commit()
 

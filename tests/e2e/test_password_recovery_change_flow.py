@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.Util.auth_lifecycle import revoke_user_auth_state_except_current as real_revoke_except_current
+from src.Util.auth_cleanup import _sweep_user
+from src.Util.auth_lifecycle import session_binding
 from tests.e2e.conftest import create_e2e_session
 
 
@@ -24,6 +25,7 @@ def _user(username="e2e-change-user"):
         user_hash="usr-e2e-change-hash",
         username=username,
         email="e2e.change@example.test",
+        auth_generation=1,
         user_type="consumer",
         is_active=True,
     )
@@ -86,18 +88,25 @@ async def test_change_password_chain_preserves_current_revokes_other_and_reset_f
             return user
         return None
 
+    claims = {"jti": token_a, "family_id": "family-a", "session_id": 99999, "auth_generation": 1}
+    preserved = session_binding(user.id, claims)
+
+    def after_commit(user_id, *, reason):
+        return _sweep_user(user_id, 2 if reason == "password_change" else 3,
+                           preserved if reason == "password_change" else None, reason)
+
     with (
         patch("src.Util.decorators.validate_session", return_value=current_session),
-        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value={"jti": token_a, "family_id": "family-a"}),
+        patch("src.routes.auth.JWTTokenHandler.decode_access_token", return_value=claims),
         patch("src.routes.auth.change_user_password", create=True, return_value={"password_changed": True}),
-        patch("src.routes.auth.revoke_user_auth_state_except_current", wraps=real_revoke_except_current) as revoke_except_current,
+        patch("src.routes.auth.cleanup_committed_auth", side_effect=after_commit) as cleanup,
         patch("src.routes.auth.get_user_by_credentials", side_effect=login_by_password),
         patch("src.routes.auth.get_user_accessible_projects", return_value=[project]),
         patch("src.routes.auth.get_project_by_hash", return_value=project),
         patch("src.routes.auth.get_user_groups_for_user", return_value=[]),
         patch("src.routes.auth.db_email.validate_password_reset_token", return_value={"token_valid": True, "purpose": "password_reset"}),
         patch("src.routes.auth.db_email.consume_password_reset_token", return_value={"password_changed": True, "user_id": user.id}),
-        patch("src.routes.auth.revoke_user_auth_state") as revoke_all,
+        patch("src.routes.auth.db_email.get_email_idempotency", return_value=None),
         patch("src.Util.email.resend_provider.ResendProvider", create=True) as resend_provider,
     ):
         change_response = await client.post(
@@ -106,6 +115,9 @@ async def test_change_password_chain_preserves_current_revokes_other_and_reset_f
             headers={"Authorization": f"Bearer {token_a}", "User-Agent": "pytest"},
         )
         assert change_response.status_code == 200, change_response.text
+        cleanup.assert_called_once_with(user.id, reason="password_change")
+        assert fake_redis.get(f"session:{token_a}") is not None
+        assert fake_redis.get(f"session:{token_b}") is None
         login_calls.append("change-complete")
 
         old_login = await client.post(
@@ -122,16 +134,11 @@ async def test_change_password_chain_preserves_current_revokes_other_and_reset_f
             headers={"Idempotency-Key": "reset-chain-proof"},
         )
 
-    revoke_except_current.assert_called_once()
-    revoke_kwargs = revoke_except_current.call_args.kwargs
-    assert revoke_kwargs["current_access_jti"] == token_a
-    assert revoke_kwargs["current_family_id"] == "family-a"
-    assert fake_redis.get(f"session:{token_a}") is not None
-    assert fake_redis.get(f"session:{token_b}") is None
     assert old_login.status_code == 401
     assert new_login.status_code == 200
     assert reset_response.status_code == 202
     assert "access_token" not in reset_response.cookies
     assert "refresh_token" not in reset_response.cookies
-    revoke_all.assert_called_once_with(user.id, reason="password_reset")
+    cleanup.assert_called_with(user.id, reason="password_reset")
+    assert fake_redis.get(f"session:{token_a}") is None
     resend_provider.assert_not_called()

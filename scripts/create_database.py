@@ -32,6 +32,7 @@ DB_CONFIG = {
     'password': os.getenv('DB_MYSQL_PASSWORD'),
     'charset': 'utf8mb4',
     'cursorclass': pymysql.cursors.DictCursor,
+    'init_command': "SET SESSION time_zone='+00:00'",
     'autocommit': False
 }
 
@@ -200,7 +201,23 @@ def execute_sql_file(connection, file_path):
         return False
 
 
-def create_database():
+def require_empty_development_target(connection):
+    """The canonical SQL selects magic_auth literally. Never repurpose an existing schema."""
+    if (os.getenv("APP_ENV") not in {"development", "dev", "test"}
+            or os.getenv("DB_NAME") != "magic_auth"
+            or DB_CONFIG["host"] not in {"mysql", "mysql-test", "127.0.0.1", "localhost", "::1"}):
+        raise RuntimeError("Fresh setup needs an explicit, local development or test target")
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='magic_auth')
+                OR EXISTS(SELECT 1 FROM information_schema.routines WHERE routine_schema='magic_auth')
+                OR EXISTS(SELECT 1 FROM information_schema.events WHERE event_schema='magic_auth') AS populated
+        """)
+        if cursor.fetchone()["populated"]:
+            raise RuntimeError("Refusing to initialize a nonempty schema. Use a new development volume.")
+
+
+def create_database(*, fresh_dev=False):
     """Main function to create the database"""
     print_header("Magic Auth Database Creation Script")
     
@@ -215,6 +232,8 @@ def create_database():
     try:
         # Connect without specifying database
         connection = pymysql.connect(**DB_CONFIG)
+        if fresh_dev:
+            require_empty_development_target(connection)
         print("✓ Connected successfully")
         
         # Calculate total steps
@@ -304,7 +323,7 @@ def create_database():
         cursor.execute("""
             SELECT COUNT(*) as count 
             FROM information_schema.tables 
-            WHERE table_schema = 'magic_auth'
+            WHERE table_schema = 'magic_auth' AND table_type = 'BASE TABLE'
         """)
         table_count = cursor.fetchone()['count']
         print(f"  Tables created: {table_count}")
@@ -353,4 +372,7 @@ def create_database():
 
 
 if __name__ == '__main__':
-    create_database()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fresh-dev', action='store_true', help='Refuse populated or non-development targets')
+    create_database(fresh_dev=parser.parse_args().fresh_dev)

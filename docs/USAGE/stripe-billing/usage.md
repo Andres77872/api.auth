@@ -236,6 +236,10 @@ curl -X POST "$BASE_URL/internal/users/$USER_HASH/billing/checkout" \
   `intent_type` `credit_purchase` with `credit_product_code`). Redirect the user to `url`.
 - Retrying with the same key and body returns the stored response with `200`; a different body
   with the same key returns `409`.
+- With `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, a subscription Checkout for a user who
+  already has a subscription returns `409` with `"error_code": "EXT_8216"`. Check the status
+  read before offering a plan, and handle this answer by sending the user to the Portal
+  ([change plan](scenarios.md#change-plan)).
 - The outcome arrives later by webhook; read it with the status or purchase routes.
 
 ## Open the customer portal

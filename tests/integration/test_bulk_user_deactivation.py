@@ -86,7 +86,7 @@ async def test_bulk_deactivated_credentials_fail_closed_after_revocation(
 
     with patch("src.Util.auth_lifecycle.redis_client", fake_redis):
         pair = issue_project_token_pair(
-            user={"id": "2", "user_hash": "usr-target-001", "username": "target", "user_type": "consumer"},
+            user={"auth_generation": 1, "id": "2", "user_hash": "usr-target-001", "username": "target", "user_type": "consumer"},
             project={"id": "1", "project_hash": "prj-test-001", "project_name": "Test Project"},
             groups=["Consumers"],
             permissions=[],

@@ -50,6 +50,7 @@ def link_seams(monkeypatch, integration_env):
         for obj, name, value in [
             (users, "get_user_by_hash", MagicMock(side_effect=lambda value: target if value == TARGET_HASH else user)),
             (auth, "_check_email_send_rate_limit", MagicMock(return_value=None)),
+            (users, "email_change_authority", MagicMock(return_value={"auth_generation": 1, "session_binding": bytes(32)})),
             (users, "_check_email_send_rate_limit", MagicMock(return_value=None)),
             (users, "_check_resend_cooldown", MagicMock(return_value=None)),
             (auth_patreon, "_load_current_session", MagicMock(return_value=session)),
@@ -72,7 +73,7 @@ def link_seams(monkeypatch, integration_env):
             queues[name] = stack.enter_context(patch.object(
                 db, name, MagicMock(return_value={"user_id": "1", "email_message_id": "fixture-email"}),
             ))
-        begin = stack.enter_context(patch.object(auth.db_email, "begin_email_idempotency", return_value=None))
+        begin = stack.enter_context(patch.object(auth.db_email, "get_email_idempotency", return_value=None))
         generate = stack.enter_context(patch.object(route_support, "generate_link_token", wraps=route_support.generate_link_token))
         proof_generate = stack.enter_context(patch.object(auth_patreon, "generate_patreon_proof_token", wraps=auth_patreon.generate_patreon_proof_token))
         yield SimpleNamespace(
@@ -198,7 +199,7 @@ async def test_new_reset_token_can_be_redeemed_without_origin_header(client, lin
     with (
         patch.object(auth.db_email, "validate_password_reset_token", return_value={"token_valid": True, "purpose": "password_reset"}),
         patch.object(auth.db_email, "consume_password_reset_token", return_value={"password_changed": True, "user_id": "1"}) as consume,
-        patch.object(auth, "revoke_user_auth_state") as revoke,
+        patch.object(auth, "cleanup_committed_auth") as revoke,
     ):
         result = await client.post("/auth/password/reset", json={"token": token, "new_password": "Valid-reset-password-2026!"})
     assert result.status_code == 202, result.text

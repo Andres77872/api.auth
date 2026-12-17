@@ -144,7 +144,7 @@ def test_password_change_keeps_the_callers_session_and_revokes_the_others():
     from src.Util.auth_lifecycle import issue_project_token_pair, revoke_user_auth_state_except_current
 
     fake = fakeredis.FakeStrictRedis()
-    user = {"id": "u-1", "user_hash": "uh-1", "username": "alice", "user_type": "consumer"}
+    user = {"id": "u-1", "user_hash": "uh-1", "username": "alice", "user_type": "consumer", "auth_generation": 1}
     project = {"id": "prj-A", "project_hash": "ph-A", "project_name": "Project A"}
     cache = CacheManager()
     cache.redis = fake

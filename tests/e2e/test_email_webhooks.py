@@ -20,6 +20,8 @@ async def test_valid_resend_delivery_webhook_updates_message_status(client, e2e_
     event = {"id": "evt-delivered-1", "type": "email.delivered", "data": {"email_id": "email_123"}}
 
     with patch("src.routes.email_webhooks.verify_resend_webhook", return_value=[event]), \
+         patch("src.routes.email_webhooks.receive_email_provider_event",
+               return_value={"receipt_status": "pending"}) as receive, \
          patch("src.routes.email_webhooks.apply_email_provider_event", return_value=True) as apply_event:
         response = await client.post(
             "/webhooks/email/resend",
@@ -27,7 +29,7 @@ async def test_valid_resend_delivery_webhook_updates_message_status(client, e2e_
             headers={"svix-id": "evt-delivered-1", "svix-timestamp": "1710000000", "svix-signature": "v1,valid"},
         )
 
-    assert response.status_code in {200, 204}
+    assert response.status_code == 200
     apply_event.assert_called_once()
 
 
@@ -59,6 +61,8 @@ async def test_replayed_webhook_event_id_does_not_apply_twice(client, e2e_env):
     event = {"id": "evt-replay-1", "type": "email.delivered", "data": {"email_id": "email_123"}}
 
     with patch("src.routes.email_webhooks.verify_resend_webhook", return_value=[event]), \
+         patch("src.routes.email_webhooks.receive_email_provider_event",
+               side_effect=[{"receipt_status":"pending"}, {"receipt_status":"applied", "duplicate_count":1}]) as receive, \
          patch("src.routes.email_webhooks.apply_email_provider_event", return_value=True) as apply_event:
         first = await client.post(
             "/webhooks/email/resend",
@@ -71,8 +75,9 @@ async def test_replayed_webhook_event_id_does_not_apply_twice(client, e2e_env):
             headers={"svix-id": "evt-replay-1", "svix-timestamp": "1710000000", "svix-signature": "v1,valid"},
         )
 
-    assert first.status_code in {200, 204}
-    assert second.status_code in {200, 204}
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert receive.call_count == 2
     apply_event.assert_called_once()
 
 
@@ -82,10 +87,12 @@ async def test_bounce_and_complaint_update_suppression_without_plaintext_email(c
     event = {
         "id": f"evt-{event_type}",
         "type": event_type,
-        "data": {"email_id": "email_123", "to": "person@example.com"},
+        "data": {"email_id": "email_123", "to": "person@example.com", "bounce": {"type": "Permanent"}},
     }
 
     with patch("src.routes.email_webhooks.verify_resend_webhook", return_value=[event]), \
+         patch("src.routes.email_webhooks.receive_email_provider_event",
+               return_value={"receipt_status": "pending"}) as receive, \
          patch("src.routes.email_webhooks.apply_email_provider_event", return_value=True) as apply_event:
         response = await client.post(
             "/webhooks/email/resend",
@@ -93,8 +100,10 @@ async def test_bounce_and_complaint_update_suppression_without_plaintext_email(c
             headers={"svix-id": event["id"], "svix-timestamp": "1710000000", "svix-signature": "v1,valid"},
         )
 
-    assert response.status_code in {200, 204}
-    event_payload = str(apply_event.call_args)
+    assert response.status_code == 200
+    assert receive.call_args.kwargs["status"] == "pending"
+    apply_event.assert_called_once()
+    event_payload = str(receive.call_args)
     assert "person@example.com" not in event_payload
     assert "recipient_hash" in event_payload or "email_hash" in event_payload
 
@@ -104,14 +113,32 @@ async def test_webhook_raw_payload_is_not_written_to_audit_log(client, e2e_env):
     e2e_env["audit"].log_request = MagicMock()
     raw = b'{"type":"email.delivered","token":"lookup.secret","to":"person@example.com"}'
 
-    with patch("src.routes.email_webhooks.verify_resend_webhook", return_value=[]):
+    with patch("src.routes.email_webhooks.verify_resend_webhook", return_value=[{"type":"email.opened"}]), \
+         patch("src.routes.email_webhooks.receive_email_provider_event", return_value={"receipt_status":"ignored"}):
         response = await client.post(
             "/webhooks/email/resend",
             content=raw,
             headers={"svix-id": "evt-audit", "svix-timestamp": "1710000000", "svix-signature": "v1,valid"},
         )
 
-    assert response.status_code in {200, 204}
+    assert response.status_code == 200
     audit_call_text = str(e2e_env["audit"].log_request.call_args_list)
     assert "lookup.secret" not in audit_call_text
     assert "person@example.com" not in audit_call_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "expected"), [("verifier", 503), ("receipt", 503), ("empty_receipt", 503),
+                                                      ("projection", 200), ("multiple", 400)])
+async def test_receipt_is_the_acknowledgment_boundary(client, e2e_env, failure, expected):
+    from src.routes import email_webhooks as route
+    event = {"type": "email.delivered", "data": {"email_id": "id-1"}}
+    with patch.object(route, "verify_resend_webhook", return_value=[event]*(2 if failure == "multiple" else 1),
+                      side_effect=RuntimeError if failure == "verifier" else None), \
+         patch.object(route, "receive_email_provider_event", side_effect=ConnectionError if failure == "receipt" else None,
+                      return_value=None if failure == "empty_receipt" else {"receipt_status":"pending"}), \
+         patch.object(route, "apply_email_provider_event", side_effect=ConnectionError) as apply:
+        response = await client.post("/webhooks/email/resend", content=b"{}",
+                                     headers={"svix-id": "msg-1", "svix-timestamp": "1710000000", "svix-signature": "v1,valid"})
+    assert response.status_code == expected
+    assert apply.call_count == (failure == "projection")
