@@ -8,15 +8,22 @@ plus render variables; this module does not encode companion business state.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
+
+from pymysql import OperationalError
+from starlette.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field, field_validator
 
 from src.Util.db import db_email
-from src.Util.email.config import EmailConfigError
+from src.Util.email.internal_receipts import InternalOperation, ReceiptFailure
+from src.Util.email.idempotency import request_fingerprint
+from src.Util.error_handler import ConflictError
 from src.Util.email.route_support import load_route_email_config, new_email_id, utc_now
 from src.Util.email.security import encrypt_render_payload, hash_email, mask_email, normalize_email, single_recipient
 from src.Util.email.templates import (
@@ -45,6 +52,8 @@ class ResolveEmailIdentityRequest(BaseModel):
 
 
 class SendTemplateEmailRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    notice_generation: int = Field(default=1, ge=1, le=4294967295, strict=True)
     recipient_email: str = Field(
         min_length=3,
         max_length=320,
@@ -61,8 +70,8 @@ class SendTemplateEmailRequest(BaseModel):
     variables: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "Render variables. Keys outside the template's allowlist are silently dropped and values "
-            "are stringified. `app_name` and `recipient_masked` are pre-filled by the server; an "
+            "Send only allowlisted string variables with an operation key. In legacy mode other keys "
+            "are dropped and values are stringified. `app_name` and `recipient_masked` are pre-filled by the server; an "
             "`action_url`, when present, must be an absolute http(s) URL with a usable host."
         ),
     )
@@ -180,12 +189,54 @@ async def resolve_email_identity(
     }
 
 
+def _failure(status_code: int, code: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code, headers={"Cache-Control": "no-store"},
+        content={"status": "error", "error": {"category": "email", "code": code, "message": "Internal email operation unavailable."}},
+    )
+
+
+def _receipt_error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, ReceiptFailure):
+        return _failure(exc.status, exc.code)
+    if isinstance(exc, ConflictError):
+        return _failure(409, "EMAIL_OPERATION_CONFLICT")
+    if isinstance(exc, OperationalError) and exc.args and exc.args[0] == 1644:
+        if "Email recipient unavailable" in str(exc):
+            return _failure(422, "EMAIL_RECIPIENT_BLOCKED")
+    logger.warning("Internal email operation failed (%s)", type(exc).__name__)
+    return _failure(503, "EMAIL_OPERATION_UNAVAILABLE")
+
+
+@router.post(
+    "/receipts/lookup",
+    response_model=None,
+    responses={**_INTERNAL_EMAIL_AUTH_ERRORS, 404: {"description": "No receipt for this operator"},
+               410: {"description": "The operation is outside its recovery window"}},
+)
+def lookup_internal_receipt(
+    response: Response,
+    idempotency_key: Annotated[list[str] | None, Header(alias="Idempotency-Key")] = None,
+    _root_user=Depends(require_root_user),
+):
+    """Look up a root operator's receipt without submitting an email."""
+    try:
+        operation = InternalOperation.from_header(idempotency_key, _root_user.id)
+        prior = db_email.get_internal_receipt(operation)
+    except Exception as exc:
+        return _receipt_error(exc)
+    response.headers["Cache-Control"] = "no-store"
+    return prior if prior is not None else _failure(404, "EMAIL_RECEIPT_NOT_FOUND")
+
+
 @router.post(
     "/send-template",
+    response_model=None,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         **_INTERNAL_EMAIL_AUTH_ERRORS,
-        409: {"description": "`provider_idempotency_key` was already used for this provider."},
+        409: {"description": "The operation has different terms or the legacy provider key was used."},
+        410: {"description": "The original operation key has expired."},
         422: {
             "description": (
                 "Invalid recipient; unknown, disabled or non-internal `template_code`; or variables "
@@ -197,8 +248,10 @@ async def resolve_email_identity(
 )
 async def send_template_email(
     payload: SendTemplateEmailRequest,
+    request: Request = None,
     _root_user=Depends(require_root_user),
-) -> dict[str, Any]:
+    idempotency_key: Annotated[list[str] | None, Header(alias="Idempotency-Key")] = None,
+):
     """Queue one transactional email, rendered from an internal-purpose template, in the outbox.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
@@ -209,12 +262,52 @@ async def send_template_email(
     Variables are filtered to the template allowlist and render-checked before queuing.
 
     **Responses:** 202 with `email_message_id` and `lifecycle_status: template_email_enqueued`.
-    Nothing is sent synchronously: the email outbox worker delivers it later (a suppressed
-    recipient ends as `suppressed`). Poll `POST /internal/email/message-status` for the outcome.
+    Idempotency-Key identifies a recoverable operation independently of the
+    transport. A replay can only read the submitting actor's original receipt.
+    Credit grant notices require a recoverable key and the matching schema.
     """
+    if payload.template_code.strip().lower() == "email_credit_grant_notification":
+        if not idempotency_key:
+            return _failure(422, "EMAIL_OPERATION_KEY_REQUIRED")
+        if request is None or getattr(request.app.state, "email_grants_ready", False) is not True:
+            return _failure(503, "EMAIL_OPERATION_UNAVAILABLE")
+    try:
+        return await run_in_threadpool(_send_template, payload, _root_user, idempotency_key)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return _receipt_error(exc)
 
+
+def _send_template(payload: SendTemplateEmailRequest, actor, keys: list[str] | None):
     recipient_email = _normalize_email_or_422(payload.recipient_email)
     template_code = str(payload.template_code or "").strip().lower()
+    config = load_route_email_config()
+    operation = None
+    if keys is not None:
+        operation = InternalOperation.from_header(keys, actor.id)
+        if payload.provider_idempotency_key is not None or any(
+            name != name.strip() or not name or not isinstance(value, str)
+            for name, value in payload.variables.items()
+        ):
+            raise ReceiptFailure(422, "EMAIL_OPERATION_INVALID")
+        def fingerprint(pepper: str | bytes) -> bytes:
+            return request_fingerprint(
+                scope="internal.email.send.v1", user_id=actor.id, recipient_hash=None,
+                body={"template": template_code, "recipient": recipient_email,
+                      "variables": payload.variables, "priority": payload.priority,
+                      "generation": payload.notice_generation},
+                pepper=pepper,
+            )
+
+        operation = replace(
+            operation, intent_hash=fingerprint(config.idempotency_pepper_bytes),
+            previous_intent_hash=fingerprint(config.receipt_previous_pepper) if config.receipt_previous_pepper else None,
+        )
+        prior = db_email.get_internal_receipt(operation)
+        if prior:
+            return prior
+
     try:
         template = resolve_template(template_code)
     except EmailTemplateDisabled as exc:
@@ -237,8 +330,12 @@ async def send_template_email(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="template_code is not allowed for internal template delivery",
         )
+    allowed = tuple(allowed_variables(template_code, template.allowed_variables))
+    if operation is not None and (set(payload.variables) - set(allowed)
+                                  or set(payload.variables) & {"app_name", "recipient_masked"}):
+        raise ReceiptFailure(422, "EMAIL_OPERATION_INVALID")
     variables = _template_variables(
-        tuple(allowed_variables(template_code, template.allowed_variables)),
+        allowed,
         dict(payload.variables or {}),
         recipient_email=recipient_email,
     )
@@ -248,15 +345,6 @@ async def send_template_email(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="template variables are invalid",
-        ) from exc
-
-    try:
-        config = load_route_email_config()
-    except EmailConfigError as exc:
-        logger.warning("Internal template email config is invalid: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Transactional email is not configured.",
         ) from exc
 
     email_message_id = new_email_id("em")
@@ -277,13 +365,59 @@ async def send_template_email(
         render_payload_ciphertext=encrypt_render_payload(variables, key=config.payload_key),
         payload_purge_at=utc_now() + timedelta(days=max(1, int(config.terminal_retention_days or 30))),
         priority=int(payload.priority),
+        operation=operation,
     )
+    if not row or not row.get("email_message_id"):
+        raise RuntimeError("Missing enqueue receipt")
     return {
         "accepted": True,
-        "email_message_id": (row or {}).get("email_message_id") or email_message_id,
+        "email_message_id": row["email_message_id"],
         "lifecycle_status": (row or {}).get("lifecycle_status") or "template_email_enqueued",
         "template_code": template_code,
     }
+
+
+_CreditMessageId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+class CreditStatusQuery(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    email_message_ids: list[_CreditMessageId] = Field(min_length=1, max_length=db_email.CREDIT_STATUS_PAGE)
+
+    @field_validator("email_message_ids")
+    @classmethod
+    def unique_ids(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("Message IDs must be unique")
+        return values
+
+
+class CreditStatusItem(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    email_message_id: _CreditMessageId
+    purpose: Literal["delivery_operation"]
+    template_code: Literal["email_credit_grant_notification"]
+    status: Literal["pending", "processing", "retry", "sent", "delivered", "bounced",
+                    "complained", "suppressed", "dead", "cancelled"]
+    revision: int = Field(gt=0)
+    uncertain: bool
+
+
+class CreditStatusResult(BaseModel):
+    items: list[CreditStatusItem]
+
+
+@router.post("/message-status/batch", response_model=CreditStatusResult, responses=_INTERNAL_EMAIL_AUTH_ERRORS)
+def credit_message_status_batch(
+    payload: CreditStatusQuery, response: Response, _root_user=Depends(require_root_user),
+):
+    """Read up to 200 credit notices. Missing or out-of-scope IDs are omitted."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return CreditStatusResult(items=db_email.credit_notice_statuses(payload.email_message_ids))
+    except Exception as exc:
+        logger.warning("Credit status projection failed (%s)", type(exc).__name__)
+        return _failure(503, "EMAIL_STATUS_UNAVAILABLE")
 
 
 @router.post(

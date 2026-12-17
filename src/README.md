@@ -114,7 +114,7 @@ The [error reference](/documentation/USAGE/errors.md) lists every code.
 
 ## Route Modules
 
-API version `3.0.0` registers 239 method/path operations across 27 modules in
+API version `3.0.0` registers 242 method/path operations across 27 modules in
 `src/routes`, each under one tag:
 
 | Module | Tag | Operations | Surface |
@@ -139,8 +139,8 @@ API version `3.0.0` registers 239 method/path operations across 27 modules in
 | `admin_patreon.py` | Admin - Patreon | 8 | Root-only Patreon operations |
 | `internal_patreon.py` | Patreon Internal | 2 | Patreon entitlement S2S read and resync |
 | `patreon_webhooks.py` | Patreon Webhooks | 1 | Patreon webhook |
-| `email_templates.py` | Admin - Email Templates | 8 | Root-only template lifecycle |
-| `internal_email.py` | Internal Email | 3 | Root-gated internal email operations |
+| `email_templates.py` | Admin - Email Templates | 9 | Root-only template lifecycle |
+| `internal_email.py` | Internal Email | 5 | Root-gated internal email operations |
 | `email_webhooks.py` | Email Webhooks | 1 | Resend/Svix webhook |
 | `audit_logs.py` | Audit Logs | 6 | Audit, security events, export, email logs |
 | `admin_dashboard.py` | Admin Dashboard | 8 | Dashboard, health, activity, statistics |

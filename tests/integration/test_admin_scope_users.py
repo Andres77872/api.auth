@@ -28,7 +28,10 @@ def _email_seams():
         lookup_id="lookup", token_hash=b"h" * 32, token_fingerprint="fp", expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
     )
     db_email = MagicMock()
-    db_email.enqueue_admin_password_reset_link.return_value = {"email_message_id": "m-1", "user_email_id": "e-1"}
+    db_email.enqueue_admin_password_reset_link.side_effect = lambda **kw: {
+        "request_status": "accepted", "target_user_id": kw["target_user_id"],
+        "email_message_id": kw["email_message_id"], "user_email_id": "e-1", "expires_at": generated.expires_at,
+    }
     db_email.list_admin_user_emails.return_value = [{"id": "e-1", "email_normalized": "x@example.com", "status": "active"}]
     db_email.resend_user_email_activation.return_value = {"email_message_id": "m-2"}
     seams = {

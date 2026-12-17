@@ -391,7 +391,13 @@ export async function logout(): Promise<void> {
   }
 }
 
-/** Always resolves on 202, which does not reveal whether the account exists. */
+async function requireEmailAcceptance(response: Response): Promise<void> {
+  if (response.status !== 202) throw await toApiError(response)
+  const result = await response.json()
+  if (result?.success !== true) throw new Error("Unconfirmed request")
+}
+
+/** Confirm receipt without inferring account existence or delivery. */
 export async function requestPasswordReset(identifier: string, idempotencyKey = crypto.randomUUID()): Promise<void> {
   // Reuse the same idempotencyKey when retrying the same submission.
   const response = await fetch(`${API}/auth/password/forgot`, {
@@ -403,13 +409,18 @@ export async function requestPasswordReset(identifier: string, idempotencyKey = 
     },
     body: JSON.stringify({ email_or_username: identifier }),
   });
-  if (response.status !== 202) throw await toApiError(response); // 400 VAL_3001/VAL_3002, 429 INT_7005, 503 INT_7003
+  await requireEmailAcceptance(response)
 }
 
 /** Call once when an emailed link page loads: returns the token and strips it from the address bar. */
 export function takeLinkToken(): string {
   const token = new URLSearchParams(location.search).get('token') ?? '';
-  history.replaceState(null, '', location.pathname); // keep the link token out of history and referrers
+  try {
+    history.replaceState(null, '', location.pathname)
+  } catch {
+    location.replace(location.pathname)
+    return ''
+  }
   return token;
 }
 
@@ -419,7 +430,7 @@ async function postLinkToken(path: string, body: Record<string, string>): Promis
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (response.status !== 202) throw await toApiError(response); // 400 or 429; 202 covers every link outcome
+  await requireEmailAcceptance(response)
 }
 
 /** Page for /auth/email/verify?token=... */

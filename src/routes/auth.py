@@ -5,6 +5,8 @@ Handles user authentication, registration, and session management
 for the group-based multi-project authentication system.
 """
 
+import asyncio
+from functools import wraps
 import logging
 import time
 from typing import Optional, Any
@@ -309,6 +311,30 @@ def _safe_log_email_activity(
         logger.debug("Email activity log failed", exc_info=True)
 
 
+# Hide the ordinary cost difference between a real effect and a neutral no-op.
+# The reset floor covers local password hashing without giving invalid proofs
+# CPU time. Sleep only after the worker slot, SQL locks and connection are free.
+PUBLIC_EMAIL_RECEIPT_SECONDS = 0.050
+PUBLIC_RESET_RECEIPT_SECONDS = 0.200
+
+
+def _neutral_receipt_timing(minimum: float):
+    def decorate(handler):
+        @wraps(handler)
+        async def paced(*args, **kwargs):
+            started = time.perf_counter()
+            result = await handler(*args, **kwargs)
+            if result.status_code == 202:
+                result.headers["Cache-Control"] = "no-store"
+                remaining = minimum - (time.perf_counter() - started)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+            return result
+
+        return paced
+    return decorate
+
+
 def _check_email_send_rate_limit(*, request: Request, purpose: str, recipient_hash_hex_value: str, user_id: str | None = None):
     try:
         EmailRateLimiter().check_send_request(
@@ -547,6 +573,7 @@ def _json_or_form_request_body(schema: dict, *, required: bool = True) -> dict:
         ),
     },
 )
+@_neutral_receipt_timing(PUBLIC_EMAIL_RECEIPT_SECONDS)
 @log_unauthenticated_operation(
     operation_name="email_activation_verify",
     activity_type=ActivityType.USER_EMAIL_ACTIVATED,
@@ -660,6 +687,7 @@ async def verify_email_activation(
         ),
     },
 )
+@_neutral_receipt_timing(PUBLIC_EMAIL_RECEIPT_SECONDS)
 @log_unauthenticated_operation(
     operation_name="password_reset_request",
     activity_type=ActivityType.PASSWORD_RESET_REQUESTED,
@@ -781,6 +809,7 @@ async def forgot_password_link(
         ),
     },
 )
+@_neutral_receipt_timing(PUBLIC_RESET_RECEIPT_SECONDS)
 @log_unauthenticated_operation(
     operation_name="password_reset_consume",
     activity_type=ActivityType.PASSWORD_RESET_CONSUMED,
@@ -1548,6 +1577,7 @@ def _register_password_job(username: str, password: str, user_group_hash: str):
 async def validate_user_session(
         credentials: HTTPAuthorizationCredentials = Depends(security),
         include_recent_auth: bool = False,
+        request: Request = None,
         log_context: LogContext = None,
         response: Response = None,
         background_tasks: BackgroundTasks = None,
@@ -1616,6 +1646,9 @@ async def validate_user_session(
         ).isoformat()
 
         proof = {}
+        if (user_info.user_type == "root" and request is not None
+                and getattr(request.app.state, "email_grants_ready", False) is True):
+            proof["email_grant_contract"] = db_email.EMAIL_GRANT_CONTRACT
         if include_recent_auth:
             try:
                 proof["recent_auth"] = require_recent_reauthentication(

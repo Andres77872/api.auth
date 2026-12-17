@@ -219,6 +219,8 @@ for provisioning and backup requirements.
 
 ### Transactional Auth Email Tables (`09_email_activation_tables.sql`)
 
+`email_internal_receipts` binds the operation digest, verified operator and keyed content fingerprint to a single outbox ID. Rows contain no address or render variables. The retention job removes expired receipts after 30 days once delivery and any reconciliation have closed. The original key can first be admitted for 24 hours.
+
 | Table | Description |
 |-------|-------------|
 | `user_emails` | Authoritative account email identity + lifecycle (`pending`/`activated`/`removed`/`suppressed`); uniqueness enforced via VIRTUAL generated columns |
@@ -743,7 +745,7 @@ as a known schema/runtime gap before enabling billing activity persistence.
 - **Database**: MySQL 8.0+
 - **Character Set**: utf8mb4
 - **Collation**: utf8mb4_unicode_ci
-- **Tables**: 91 CREATE TABLE declarations (including the OAuth issuer registry, versioned client-resource bindings, local MCP settings and tool policies)
+- **Tables**: 92 CREATE TABLE declarations (including the OAuth issuer registry, versioned client-resource bindings, local MCP settings and tool policies)
 - **Indexes**: 77 explicit `CREATE INDEX` / `CREATE UNIQUE INDEX` statements
 - **Stored Procedures**: 338
 - **Functions**: 1

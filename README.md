@@ -132,7 +132,7 @@ or answer the secure prompt. SQL includes no default root credential. See
 
 ## 📡 API Surface
 
-The app currently registers **239 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
+The app currently registers **242 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
 
 | Surface | Prefix | Module | Count | Contract |
 |---------|--------|--------|-------|----------|
@@ -156,8 +156,8 @@ The app currently registers **239 route-module endpoint methods across 27 `src/r
 | Admin Patreon | `/admin/patreon` | `admin_patreon.py` | 8 | ROOT-only Patreon status and operations |
 | Patreon Internal | `/internal/users/{user_hash}/entitlements` | `internal_patreon.py` | 2 | S2S entitlement read and resync |
 | Patreon Webhooks | `/webhooks/patreon` | `patreon_webhooks.py` | 1 | Raw Patreon webhook intake |
-| Internal Email | `/internal/email` | `internal_email.py` | 3 | Root-gated identity, template send, message status |
-| Email Templates | `/admin/email-templates` | `email_templates.py` | 8 | ROOT-only template lifecycle |
+| Internal Email | `/internal/email` | `internal_email.py` | 5 | Root-gated identity, template send, message status |
+| Email Templates | `/admin/email-templates` | `email_templates.py` | 9 | ROOT-only template lifecycle |
 | Email Webhooks | `/webhooks/email` | `email_webhooks.py` | 1 | Raw Resend/Svix webhook intake |
 | Audit Logs | `/admin/audit`, `/admin/email/logs` | `audit_logs.py` | 6 | Audit, security events, export, user activity |
 | Admin Dashboard | `/admin` | `admin_dashboard.py` | 8 | Dashboard, health, activity, statistics |

@@ -552,23 +552,23 @@ TEMPLATES: dict[str, TransactionalEmailTemplate] = {
     "email_credit_grant_notification": TransactionalEmailTemplate(
         code="email_credit_grant_notification",
         purpose="delivery_operation",
-        subject_template="You have $credits Magic Worlds credits",
+        subject_template="Check your offer for $credits Magic Worlds credits",
         required_variables=("credits", "action_url", "expires_at"),
         html_template=_document(
             title="Magic Worlds credits",
-            preheader="A Magic Worlds administrator sent credits to this email address.",
+            preheader="Check whether this offer is still available in your Magic Worlds profile.",
             content_html=(
                 _heading("Magic Worlds credits")
                 + _paragraph(
-                    "A Magic Worlds administrator sent <strong>$credits</strong> credits to "
+                    "A Magic Worlds administrator offered <strong>$credits</strong> credits to "
                     "$recipient_masked."
                 )
                 + _paragraph(
-                    "If this email is already linked to your account, the credits have been added. "
-                    "Otherwise, open Magic Worlds and create or activate an account with this email "
-                    "to receive them."
+                    "Sign in to Magic Worlds and verify this email address. Open your profile to check "
+                    "availability and your balance. The offer may have expired, been withdrawn or already "
+                    "been claimed."
                 )
-                + _button("$action_url", "Open Magic Worlds")
+                + _button("$action_url", "Check availability")
                 + _link_fallback("$action_url")
                 + _paragraph("Expiration: $expires_at", muted=True, margin="0")
             ),
@@ -576,9 +576,10 @@ TEMPLATES: dict[str, TransactionalEmailTemplate] = {
         text_template=(
             "Magic Worlds credits\n"
             "====================\n\n"
-            "A Magic Worlds administrator sent $credits credits to $recipient_masked.\n\n"
-            "If this email is already linked to your account, the credits have been added. "
-            "Otherwise, open Magic Worlds and create or activate an account with this email to receive them:\n\n"
+            "A Magic Worlds administrator offered $credits credits to $recipient_masked.\n\n"
+            "Sign in to Magic Worlds and verify this email address. Open your profile to check "
+            "availability and your balance. The offer may have expired, been withdrawn or already "
+            "been claimed.\n\n"
             "$action_url\n\n"
             "Expiration: $expires_at"
         ),
@@ -970,6 +971,8 @@ def _sample_value_for_variable(name: str) -> str:
         "proof_token": "sample0000000000.preview000000000000",
         "lookup_id": "sample0000000000",
     }
+    if name.endswith("_url") and name not in samples:
+        return "https://example.test/preview"
     return samples.get(name, f"sample {name.replace('_', ' ')}")
 
 

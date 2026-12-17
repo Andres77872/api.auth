@@ -266,6 +266,8 @@ GENERATION_COLUMNS = {
     ("users", "auth_cleanup_attempts"): "smallint unsigned",
     ("user_email_link_tokens", "auth_generation"): "bigint unsigned",
     ("email_messages", "claim_id"): "char(32)",
+    ("email_messages", "status_revision"): "bigint unsigned",
+    ("email_messages", "status_uncertain"): "tinyint unsigned",
     ("email_messages", "delivery_ref"): "char(32)",
     ("email_provider_events", "event_digest"): "binary(32)",
     ("email_messages", "delivery_envelope"): "longblob",
@@ -796,6 +798,14 @@ def _diff_objects(cursor) -> list[Drift]:
 def _verify_markers(cursor) -> list[str]:
     failures: list[str] = []
     live = _live_objects(cursor)
+    cursor.execute(
+        "SELECT COUNT(*) AS count FROM information_schema.parameters "
+        "WHERE specific_schema=DATABASE() AND specific_name='sp_email_template_save_and_activate' "
+        "AND ordinal_position=6 AND parameter_mode='IN' AND parameter_name='p_expected_revision' "
+        "AND data_type='int'"
+    )
+    if int(cursor.fetchone()["count"]) != 1:
+        failures.append("missing email template revision guard in sp_email_template_save_and_activate")
     if _column_type(cursor, "user_project_api_keys", "root_owner_authorized") != "tinyint(1)":
         failures.append("missing or invalid user_project_api_keys.root_owner_authorized")
     # The drift report compares names only; procedures that read a missing column still
@@ -813,6 +823,7 @@ def _verify_markers(cursor) -> list[str]:
         ("email_templates", "uk_email_template_active"),
         ("email_provider_events", "idx_email_event_due"),
         ("email_idempotency_keys", "uk_email_idempotency_scope_key"),
+        ("email_internal_receipts", "uk_email_internal_message"),
     ):
         if not _index_exists(cursor, table, name):
             failures.append(f"missing index {table}.{name}")
@@ -832,6 +843,7 @@ def _verify_markers(cursor) -> list[str]:
             failures.append(f"{table}.{column} is {current!r}, expected {expected!r}")
 
     for table in (
+        "email_internal_receipts",
         "email_template_catalog",
         "patreon_link_proofs",
         "patreon_campaigns",

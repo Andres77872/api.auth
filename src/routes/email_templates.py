@@ -3,6 +3,7 @@
 Endpoints (prefix ``/admin/email-templates``):
 - ``GET    ""``                      list every transactional code + active source/version
 - ``POST   ""``                      create a dynamic internal template + version 1
+- ``POST   /preview-new``            render a new dynamic template without saving
 - ``GET    /{code}``                 active subject/html/text + allowlist + version history
 - ``PUT    /{code}``                 validate + sanitize-check, save a new active version
 - ``DELETE /{code}``                 disable without deleting catalog/version history
@@ -41,13 +42,13 @@ from src.Util.db import is_root_user
 from src.Util.db import db_email, db_email_templates
 from src.Util.db.db_email import list_user_emails
 from src.Util.decorators import log_and_handle_errors
+from src.Util.email.action_contract import editor_rules
 from src.Util.email.config import load_email_config, validate_email_readiness
 from src.Util.email.fake_provider import FakeEmailProvider
 from src.Util.email.mailpit import MailpitProvider
 from src.Util.email.provider import EmailProvider, EmailProviderError, EmailSendRequest
 from src.Util.email.rate_limit import EmailRateLimiter, RateLimitExceeded
-from src.Util.email.resend_provider import ResendProvider
-from src.Util.email.route_support import client_ip, hash_route_value, user_agent
+from src.Util.email.route_support import hash_route_value
 from src.Util.email.security import delivery_blocked, sanitize_email_log_value, single_recipient
 from src.Util.email.templates import (
     DYNAMIC_TEMPLATE_PURPOSES,
@@ -84,6 +85,7 @@ _TEMPLATE_CODE_DESCRIPTION = (
 # Request models
 # ---------------------------------------------------------------------------
 class TemplateDraft(BaseModel):
+    model_config = {"extra": "forbid"}
     subject_template: str = Field(
         description="Single-line subject (max 255 chars); `$name` / `${name}` placeholders from the allowlist only.",
     )
@@ -94,6 +96,10 @@ class TemplateDraft(BaseModel):
         ),
     )
     text_template: str = Field(description="Plain-text body (max 40,000 chars and 65,535 bytes as UTF-8).")
+
+
+class TemplateUpdate(TemplateDraft):
+    expected_revision: Optional[int] = Field(default=None, ge=1, strict=True)
 
 
 class TemplateCreateRequest(TemplateDraft):
@@ -118,6 +124,8 @@ class TemplateCreateRequest(TemplateDraft):
 
 
 class TemplatePreviewRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    expected_revision: Optional[int] = Field(default=None, ge=1, strict=True)
     subject_template: Optional[str] = Field(
         default=None,
         description="Draft subject. If any draft field is sent, all three are validated as a complete draft.",
@@ -200,8 +208,6 @@ def _audit(log_context: LogContext, action: str, details: Dict[str, Any]) -> Non
 
 
 def _provider_from_config(config) -> EmailProvider:
-    if config.provider == "resend":
-        return ResendProvider.from_config(config)
     if config.provider == "mailpit":
         return MailpitProvider.from_config(config)
     if config.provider == "fake" and config.explicit_test_runtime:
@@ -228,11 +234,46 @@ def _summary(code: str) -> Dict[str, Any]:
     }
 
 
+def _check_revision(active: TransactionalEmailTemplate, body) -> None:
+    expected = getattr(body, "expected_revision", None)
+    if expected is not None and active.revision != expected:
+        raise HTTPException(status_code=409, detail="The template changed. Review the current version.")
+
+
+def _test_address(user_id: str) -> tuple[str, str] | None:
+    for row in list_user_emails(user_id) or []:
+        if row.get("status") == "activated" and not row.get("removed_at"):
+            email = str(row.get("email_normalized") or "").strip()
+            if single_recipient(email):
+                return email, str(row.get("email_masked") or "your address")
+    return None
+
+
+def _test_capability(template: TransactionalEmailTemplate, user_id: str) -> str:
+    """Advisory only. GET must not consume quota or acquire delivery reservations."""
+    if not template.is_enabled:
+        return "disabled"
+    try:
+        config = load_email_config(validate_real_send_guard=True)
+        if config.provider not in {"mailpit", "fake"} or not validate_email_readiness(config).ready:
+            return "capture_unavailable"
+        address = _test_address(user_id)
+        if not address:
+            return "no_verified_address"
+        digest = hash_route_value(address[0], config)
+        if not digest or delivery_blocked(digest, db_email.is_recipient_suppressed):
+            return "blocked"
+        return "available"
+    except Exception:
+        return "unavailable"
+
+
 def _resolve_draft(code: str, body: Optional[TemplatePreviewRequest]) -> TransactionalEmailTemplate:
     """Return either the validated draft template or the active resolved one."""
 
     active = _load_template(code, allow_disabled=True)
-    if body is not None and (body.subject_template or body.html_template or body.text_template):
+    _check_revision(active, body)
+    if body is not None and body.model_fields_set.intersection(TemplateDraft.model_fields):
         validate_template_draft(
             template_code=code,
             subject_template=body.subject_template or "",
@@ -328,33 +369,7 @@ async def list_email_templates(
     return {"templates": templates, "generated_at": _now_iso()}
 
 
-@router.post("")
-@log_and_handle_errors(
-    operation_name="create_email_template",
-    activity_type=ActivityType.ADMIN_ACTION,
-    log_success=True,
-)
-async def create_email_template(
-    body: TemplateCreateRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    log_context: LogContext = None,
-) -> Dict[str, Any]:
-    """Create a dynamic (non-built-in) template code and activate its version 1.
-
-    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
-    cookie) of a root user; other users get 403.
-
-    **Request:** flat JSON `TemplateCreateRequest`. The draft is validated (placeholder
-    allowlist, required variables referenced, HTML safety, test render) before saving.
-
-    **Responses:** 200 with the code, `version: 1`, `revision` and `used_variables`.
-    400 for a code that is not snake_case or collides with a built-in, a purpose other
-    than `delivery_operation`/`security_notification`, invalid variable names,
-    `required_variables` not within `allowed_variables`, or a failing draft. 409 if the
-    code already exists.
-    """
-
-    _require_root(log_context)
+def _dynamic_draft(body: TemplateCreateRequest) -> tuple[TransactionalEmailTemplate, dict[str, object]]:
     code = _normalize_template_code(body.template_code)
     purpose = str(body.purpose or "").strip().lower()
     if purpose not in DYNAMIC_TEMPLATE_PURPOSES:
@@ -383,6 +398,82 @@ async def create_email_template(
     except TemplateValidationError as exc:
         raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
 
+    return TransactionalEmailTemplate(
+        code=code, purpose=purpose, allowed_variables=allowed, required_variables=required,
+        subject_template=body.subject_template, html_template=body.html_template,
+        text_template=body.text_template, is_dynamic=True,
+    ), summary
+
+
+def _preview(template: TransactionalEmailTemplate) -> dict[str, Any]:
+    code = template.code
+    samples = sample_variables(code, template.allowed_variables)
+    rendered = render_template_parts(replace(template, is_enabled=True), samples)
+    return {
+        "template_code": code,
+        "revision": template.revision,
+        "subject": rendered.subject,
+        "html": rendered.html,
+        "text": rendered.text,
+        "sample_variables": samples,
+        "generated_at": _now_iso(),
+    }
+
+
+@router.post("/preview-new")
+@log_and_handle_errors(
+    operation_name="preview_new_email_template",
+    activity_type=ActivityType.ADMIN_ACTION,
+    log_success=False,
+)
+async def preview_new_email_template(
+    body: TemplateCreateRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    log_context: LogContext = None,
+) -> Dict[str, Any]:
+    """Render an unsaved dynamic template for root using the same checks as creation.
+
+    The draft uses synthetic variables. It has no revision and reserves no code.
+    """
+    _require_root(log_context)
+    template, _ = _dynamic_draft(body)
+    try:
+        return _preview(template)
+    except (EmailTemplateError, TemplateValidationError) as exc:
+        raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
+
+
+@router.post("")
+@log_and_handle_errors(
+    operation_name="create_email_template",
+    activity_type=ActivityType.ADMIN_ACTION,
+    log_success=True,
+)
+async def create_email_template(
+    body: TemplateCreateRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    log_context: LogContext = None,
+) -> Dict[str, Any]:
+    """Create a dynamic (non-built-in) template code and activate its version 1.
+
+    **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
+    cookie) of a root user; other users get 403.
+
+    **Request:** flat JSON `TemplateCreateRequest`. The draft is validated (placeholder
+    allowlist, required variables referenced, HTML safety, test render) before saving.
+
+    **Responses:** 200 with the code, `version: 1`, `revision` and `used_variables`.
+    400 for a code that is not snake_case or collides with a built-in, a purpose other
+    than `delivery_operation`/`security_notification`, invalid variable names,
+    `required_variables` not within `allowed_variables`, or a failing draft. 409 if the
+    code already exists.
+    """
+
+    _require_root(log_context)
+    template, summary = _dynamic_draft(body)
+    code, purpose = template.code, template.purpose
+    allowed, required = template.allowed_variables, template.required_variables
+
     result = db_email_templates.create_dynamic_template(
         template_id=f"emt-{uuid.uuid4()}",
         template_code=code,
@@ -393,6 +484,8 @@ async def create_email_template(
         html_template=body.html_template,
         text_template=body.text_template,
     )
+    if (not result or result.get("version") != 1 or result.get("revision") != 1):
+        raise HTTPException(status_code=503, detail="Could not confirm template creation")
     _audit(
         log_context,
         "email_template_created",
@@ -402,8 +495,8 @@ async def create_email_template(
         "success": True,
         "template_code": code,
         "purpose": purpose,
-        "version": (result or {}).get("version") or 1,
-        "revision": (result or {}).get("revision") or 1,
+        "version": result["version"],
+        "revision": result["revision"],
         "is_dynamic": True,
         "is_enabled": True,
         "used_variables": summary.get("used_variables"),
@@ -430,6 +523,8 @@ async def get_email_template(
     **Responses:** 200 with the active parts, `source`, `version`, `revision`,
     `is_enabled`, `default` (the in-code parts for built-in codes, `null` for dynamic
     ones) and `versions` (each stored version's subject, `is_active` and `created_at`).
+    `field_rules` describes placement constraints. `test_delivery` reports capture eligibility
+    at read time. Authorization and quota are checked on every attempt.
     Disabled templates are returned too. 404 for an unknown code; 400 if template state
     cannot be read.
     """
@@ -454,6 +549,8 @@ async def get_email_template(
         "text_template": template.text_template,
         "required_variables": list(template.required_variables),
         "allowed_variables": sorted(allowed_variables(code, template.allowed_variables)),
+        "field_rules": editor_rules(template),
+        "test_delivery": _test_capability(template, log_context.user_id),
         "default": None if template.is_dynamic else {
             "subject_template": TEMPLATES[code].subject_template,
             "html_template": TEMPLATES[code].html_template,
@@ -481,7 +578,7 @@ async def get_email_template(
 )
 async def update_email_template(
     template_code: Annotated[str, Path(description=_TEMPLATE_CODE_DESCRIPTION)],
-    body: TemplateDraft,
+    body: TemplateUpdate,
     credentials: HTTPAuthorizationCredentials = Depends(security),
     log_context: LogContext = None,
 ) -> Dict[str, Any]:
@@ -490,7 +587,7 @@ async def update_email_template(
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token`
     cookie) of a root user; other users get 403.
 
-    **Request:** flat JSON `TemplateDraft` with all three parts, checked against this
+    **Request:** flat JSON `TemplateUpdate` with all three parts and optional `expected_revision`, checked against this
     code's variable allowlist and required variables, the HTML safety rules and a test
     render.
 
@@ -499,12 +596,13 @@ async def update_email_template(
     template.
 
     **Responses:** 200 with the new `version`, `revision` and `used_variables`; 400 on
-    validation failure; 404 for an unknown code.
+    validation failure, 404 for an unknown code and 409 if the catalog revision changed.
     """
 
     _require_root(log_context)
     code = _require_known_code(template_code)
     previous = _load_template(code, allow_disabled=True)
+    _check_revision(previous, body)
 
     try:
         summary = validate_template_draft(
@@ -525,8 +623,13 @@ async def update_email_template(
         subject_template=body.subject_template,
         html_template=body.html_template,
         text_template=body.text_template,
+        expected_revision=previous.revision,
     )
+    if result and result.get("request_status") == "revision_conflict":
+        raise HTTPException(status_code=409, detail="The template changed. Review the current version.")
     new_version = (result or {}).get("version")
+    if type(new_version) is not int or new_version < 1:
+        raise HTTPException(status_code=503, detail="Could not confirm the saved version")
 
     _audit(
         log_context,
@@ -582,19 +685,9 @@ async def preview_email_template(
     _require_root(log_context)
     code = _require_known_code(template_code)
     try:
-        template = _resolve_draft(code, body)
-        rendered = render_template_parts(replace(template, is_enabled=True), sample_variables(code, template.allowed_variables))
+        return _preview(_resolve_draft(code, body))
     except (EmailTemplateError, TemplateValidationError) as exc:
         raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
-
-    return {
-        "template_code": code,
-        "subject": rendered.subject,
-        "html": rendered.html,
-        "text": rendered.text,
-        "sample_variables": sample_variables(code, template.allowed_variables),
-        "generated_at": _now_iso(),
-    }
 
 
 @router.delete("/{template_code}")
@@ -675,31 +768,33 @@ async def send_test_email_template(
     **Responses:** 200 with the masked recipient and provider. 400 when the template is
     disabled, the caller has no activated email, email delivery is not ready, the draft is
     invalid, the provider rejects the send, or the shared email send rate limits are
-    exhausted (error code `INT_7005`). 404 for an unknown code.
+    exhausted (error code `INT_7005`). 404 for an unknown code, 409 for a stale revision,
+    503 when a capture transport or authorization check is unavailable.
     """
 
     _require_root(log_context)
     code = _require_known_code(template_code)
-    active_for_send = _load_template(code, allow_disabled=False)
+    try:
+        template = _resolve_draft(code, body)
+        if not template.is_enabled:
+            raise ValidationError(message="Email template is disabled", error_code=ErrorCode.INVALID_INPUT)
+        message_id = f"emt-test-{uuid.uuid4()}"
+        rendered = render_template_parts(
+            template, sample_variables(code, template.allowed_variables), message_id=message_id,
+        )
+    except (EmailTemplateError, TemplateValidationError) as exc:
+        raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
 
-    # Recipient is locked to the caller's own verified email — never arbitrary.
-    emails = list_user_emails(log_context.user_id) or []
-    activated = [e for e in emails if str(e.get("status") or "").lower() == "activated"]
-    if not activated:
+    address = _test_address(log_context.user_id)
+    if not address:
         raise ValidationError(
             message="You have no verified email address on file to receive a test email",
             error_code=ErrorCode.INVALID_INPUT,
         )
-    recipient = activated[0]
-    recipient_email = str(recipient.get("email_normalized") or "").strip()
-    recipient_masked = str(recipient.get("email_masked") or "your address")
-    if not single_recipient(recipient_email):
-        raise ValidationError(
-            message="Your verified email address is unavailable",
-            error_code=ErrorCode.INVALID_INPUT,
-        )
-
+    recipient_email, recipient_masked = address
     config = load_email_config(validate_real_send_guard=True)
+    if config.provider not in {"mailpit", "fake"}:
+        raise HTTPException(status_code=503, detail="Direct test delivery requires a capture transport")
     readiness = validate_email_readiness(config)
     if not readiness.ready:
         raise ValidationError(
@@ -722,21 +817,6 @@ async def send_test_email_template(
             error_code=ErrorCode.RATE_LIMIT_EXCEEDED,
         ) from exc
 
-    try:
-        template = _resolve_draft(code, body)
-        if not template.is_enabled:
-            raise ValidationError(message="Email template is disabled", error_code=ErrorCode.INVALID_INPUT)
-        message_id = f"emt-test-{uuid.uuid4()}"
-        rendered = render_template_parts(
-            template,
-            sample_variables(code, active_for_send.allowed_variables),
-            message_id=message_id,
-        )
-    except (EmailTemplateError, TemplateValidationError) as exc:
-        raise ValidationError(message=str(exc), error_code=ErrorCode.INVALID_INPUT) from exc
-
-    if config.provider == "resend":
-        raise HTTPException(status_code=503, detail="Direct test delivery requires a capture transport")
     try:
         permitted = not delivery_blocked(recipient_hash, db_email.is_recipient_suppressed) and (
             db_email.authorize_email_test(

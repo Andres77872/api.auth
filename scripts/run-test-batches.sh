@@ -44,6 +44,7 @@ declare -A REAL_DB_ONLY_TARGETS=(
   ["tests/integration/test_patreon_real_db.py"]=1
   ["tests/integration/test_password_reset_tokens_real_db.py"]=1
   ["tests/integration/test_email_delivery_real_db.py"]=1
+  ["tests/integration/test_internal_email_receipts_real_db.py"]=1
   ["tests/integration/test_password_work_real_redis.py"]=1
 )
 

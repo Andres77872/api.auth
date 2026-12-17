@@ -45,6 +45,7 @@ async def peer():
 
     async with httpx.AsyncClient(
         base_url=API, cookies=build_provider_cookie_jar(), trust_env=False,
+        limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
         event_hooks={"request": [count_check]},
     ) as pool:
         config = MagicAuthConfig(base_url=API, timeout_seconds=3.0, user_agent="worlds-trial/1")
@@ -60,6 +61,24 @@ async def peer():
                         print(200, flush=True)
                     except HTTPException as error:
                         print(error.status_code, flush=True)
+                    continue
+                if count == "burst":
+                    peak = active = 0
+                    async def protected_read():
+                        nonlocal active, peak
+                        active += 1
+                        peak = max(active, peak)
+                        started = time.perf_counter()
+                        try:
+                            result = await browser.get("/private", headers={"Authorization": "Bearer " + access})
+                            return result.status_code, (time.perf_counter() - started) * 1000
+                        finally:
+                            active -= 1
+                    before = checks
+                    outcomes = []
+                    for _ in range(10):
+                        outcomes.extend(await asyncio.gather(*(protected_read() for _ in range(4))))
+                    print(json.dumps([peak, checks - before, outcomes]), flush=True)
                     continue
                 timings = []
                 statuses = []
@@ -136,6 +155,19 @@ def main():
         latency = {f"p{percent}": round(values[math.ceil(len(values)*percent/100)-1], 2)
                    for percent in (50, 95, 99)}
         print("PASS 2 processes, one check per protected request, 100 warm requests (ms)", latency)
+        started = time.perf_counter()
+        for server in servers:
+            server.stdin.write(json.dumps([after["access_token"], "burst"]) + "\n")
+            server.stdin.flush()
+        results = [json.loads(server.stdout.readline()) for server in servers]
+        elapsed = time.perf_counter() - started
+        assert all(peak == 4 and calls == len(outcomes) == 40 for peak, calls, outcomes in results)
+        values = sorted(ms for _, _, outcomes in results for status, ms in outcomes if status == 200)
+        assert len(values) == 80
+        latency = {f"p{percent}": round(values[math.ceil(len(values)*percent/100)-1], 2)
+                   for percent in (50, 95, 99)}
+        print("PASS 2 pools of 4, 80 decisions, 80 validations, 0 rejections, requests/s",
+              round(80 / elapsed, 1), "latency (ms)", latency)
         competing = login(reset)
         for server in servers:
             server.stdin.write(json.dumps([competing["refresh_token"], "rotate"]) + "\n")
@@ -146,6 +178,22 @@ def main():
         post("/auth/logout", token=after["access_token"])
         check(after, 401)
         print("PASS activation, preserved login, neutral replay, reset, new session and logout")
+        password = next(line.split("=", 1)[1] for line in (HOME / "setup.env").read_text().splitlines()
+                        if line.startswith("BOOTSTRAP_ROOT_PASSWORD="))
+        root = post("/auth/login", form={"username": "root", "password": password, "project_hash": meta["project"]})
+        target = "/users/" + first["user"]["user_hash"]
+        current = login(reset)
+        check(current, 200)
+        request(target + "/type", method="PATCH", token=root["access_token"], form={"user_type": "admin"})
+        check(current, 401)
+        request(target + "/type", method="PATCH", token=root["access_token"], form={"user_type": "consumer"})
+        check(current, 401)
+        current = login(reset)
+        check(current, 200)
+        request(target + "/status?is_active=false", method="PUT", token=root["access_token"])
+        check(current, 401)
+        post("/auth/logout", token=root["access_token"])
+        print("PASS 2 processes denied the old role after role changes and the new login after deactivation")
         for server in servers:
             server.stdin.close()
             assert server.wait(timeout=10) == 0

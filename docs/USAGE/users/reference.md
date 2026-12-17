@@ -206,10 +206,18 @@ All success bodies carry `success` and usually `message`. Timestamps are ISO 860
 | Endpoint | Fields |
 | --- | --- |
 | `PUT /users/{user_hash}/status` | `user_hash`, `is_active`, `message` |
-| `POST /users/{user_hash}/reset-password` | `user` (`user_hash`, `username`), `reset_data` (`expires_at`, `delivery_status: "accepted"`, `has_delivery_target`), `instructions`. The response never contains the token, the link or the address |
+| `POST /users/{user_hash}/reset-password` | `user` (`user_hash`, `username`), `reset_data` (`expires_at` is null without a target, `delivery_status: "accepted"`, `has_delivery_target`), `instructions`. The response never contains the token, the link or the address |
 | `DELETE /users/{user_hash}` | `user_hash`, `username`, `deleted_at` |
 | `DELETE /users/{user_hash}/hard` | `user_hash`, `username`, `removed` (`mode: "hard"`, `user_type`, `emails_unlinked`, `owned_content: "cascade_deleted"`, `shared_resources: "preserved (ownership cleared)"`), `deleted_at` |
 | `PATCH /users/{user_hash}/type` | `user_hash`, `previous_type`, `new_type` |
+
+Request a reset with an empty POST body. Only a recently authenticated root operator can
+target an active non-root user. Pass that operator's user hash in `X-Expected-Operator` to
+reject a session switch with `409`. For `401 AUTH_1008`, authenticate again and ask the
+same operator to confirm the same target. Never replay this request automatically.
+`has_delivery_target=false` means no link was queued. A true value confirms admission to
+the queue. If the result is incomplete or returns `503`, check the outcome before retrying.
+Point the fixed public base at the application that consumes the link.
 
 ### User types
 

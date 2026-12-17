@@ -24,6 +24,8 @@ from src.routes import (
     audit_logs, api_keys, user_api_keys, email_templates, admin_billing, admin_oauth, assistant,
 )
 from src.Util.api_key_expiry import run_api_key_expiry_sweeper
+from src.Util.db import db_email
+from src.Util.email.config import load_email_config
 from src.assistant.readiness import warn_if_websocket_transport_missing
 from src.Util.auth_constants import DEFAULT_ALLOWED_ORIGINS
 from src.Util import docs_site
@@ -43,9 +45,23 @@ logging.getLogger("uvicorn.access").addFilter(SafeAccessLog())
 # the app does not depend on the working directory it is started from.
 description = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
 
+def _email_grants_ready() -> bool:
+    # Keep session validation and local reads available during an incompatible mail rollout.
+    try:
+        if not load_email_config().delivery_enabled:
+            return False
+        if db_email.email_contract_ready():
+            return True
+    except Exception:
+        pass
+    logging.getLogger(__name__).warning("Email grant integration unavailable at startup")
+    return False
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     validate_forwarded_allow_ips()
+    application.state.email_grants_ready = await run_in_threadpool(_email_grants_ready)
     application.state.password_work_pool = PasswordWorkPool(load_password_work_policy().concurrency)
     application.state.assistant_websocket_ready = warn_if_websocket_transport_missing()
     # Keeps `is_active` of expired API keys in step with `expires_at` (see api_key_expiry).

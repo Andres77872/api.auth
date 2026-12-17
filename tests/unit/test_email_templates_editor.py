@@ -802,3 +802,30 @@ def test_admin_recovery_always_identifies_the_initiator_in_both_bodies():
         change = {key: getattr(template, key).replace("$admin_notice", "")}
         with pytest.raises(EmailTemplateError):
             render_template_parts(replace(template, **change), values)
+
+
+@pytest.mark.parametrize("destination", ["/missing-origin", "//example.test/path", "", "http://", "https://bad:99999",
+                                         "https://name@example.test", "mailto:missing", "file:missing", "$unresolved"])
+def test_render_checks_dynamic_optional_destinations_after_substitution(destination):
+    from src.Util.email.templates import render_template_parts
+
+    template = TransactionalEmailTemplate(
+        code="ops_details", purpose="delivery_operation", subject_template="Update",
+        html_template='<a href="$details">Details</a>', text_template="Details",
+        allowed_variables=("details",), is_dynamic=True,
+    )
+    with pytest.raises(EmailTemplateError):
+        render_template_parts(template, {"details": destination})
+
+
+@pytest.mark.parametrize("destination", ["https://example.test/help", "http://example.test/update?x=1&y=2",
+                                         "mailto:help@example.test"])
+def test_render_accepts_absolute_dynamic_optional_destinations(destination):
+    from src.Util.email.templates import render_template_parts
+
+    template = TransactionalEmailTemplate(
+        code="ops_details", purpose="delivery_operation", subject_template="Update",
+        html_template='<a href="$details">Details</a>', text_template="Details",
+        allowed_variables=("details",), is_dynamic=True,
+    )
+    assert "Details" in render_template_parts(template, {"details": destination}).html

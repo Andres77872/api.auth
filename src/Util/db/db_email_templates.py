@@ -145,12 +145,13 @@ def save_and_activate_template(
     subject_template: str,
     html_template: str,
     text_template: str,
+    expected_revision: int | None = None,
 ) -> dict[str, Any] | None:
     """Insert a new version and make it the single active one, atomically."""
 
     return _callproc_one(
         "sp_email_template_save_and_activate",
-        [template_id, template_code, subject_template, html_template, text_template],
+        [template_id, template_code, subject_template, html_template, text_template, expected_revision],
         context=f"save_and_activate_template(template_code={template_code})",
         commit=True,
     )

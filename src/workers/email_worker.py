@@ -482,6 +482,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except EmailConfigError as exc:
         logging.error("Invalid mail configuration: %s", exc)
         return 78
+    if worker.delivery_enabled:
+        try:
+            if not db_email.email_contract_ready():
+                logging.error("Email schema is incompatible. No messages were claimed.")
+                return 78
+        except Exception:
+            logging.error("Email schema check unavailable. No messages were claimed.")
+            return 75
     worker.run_forever(once=args.once)
     return 0
 

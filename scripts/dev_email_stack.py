@@ -1,6 +1,6 @@
 """Manage the local capture environment without reading a developer's .env.
 
-No command removes a volume or imports users. The trial and working instances
+No command removes a volume or imports users. The trial, integration and working instances
 have independent projects, credentials, private networks and loopback ports.
 """
 
@@ -20,6 +20,26 @@ ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = ROOT / "docker-compose.email-dev.yml"
 LOCAL = ROOT / ".dev/email-local"
 DATABASE_HOST = "auth-mail-mysql"
+BROWSER_API_PORT = 8094
+# Exercise real step-up expiry in the private browser profile only.
+BROWSER_REAUTH_SECONDS = 12
+WORLDS_ORIGIN = "http://127.0.0.1:5177"
+# Leave the operator’s ordinary Vite development port free.
+DASHBOARD_ORIGIN = "http://127.0.0.1:15780"
+WORLDS_API_ORIGIN = "http://127.0.0.1:8017"
+
+
+def _destinations(port: int) -> dict[str, str]:
+    origin = f"http://127.0.0.1:{port}"
+    # Only this separate, disposable profile hands links to the product UI.
+    browser = port == BROWSER_API_PORT
+    return {
+        "AUTH_EMAIL_PUBLIC_BASE_URL": WORLDS_ORIGIN if browser else origin,
+        "PUBLIC_API_BASE_URL": origin,
+        "ALLOWED_ORIGINS": ",".join((origin, DASHBOARD_ORIGIN, WORLDS_ORIGIN)) if browser else origin,
+        "EMAIL_DEV_LANDING": "false" if browser else "true",
+        **({"OAUTH_RECENT_REAUTH_SECONDS": str(BROWSER_REAUTH_SECONDS)} if browser else {}),
+    }
 
 
 def _write(path: Path, variables: dict[str, str]) -> None:
@@ -53,18 +73,17 @@ def prepare(home: Path, api_port: int) -> None:
         **base, "DB_USER": "root", "DB_MYSQL_PASSWORD": root,
         "BOOTSTRAP_ROOT_PASSWORD": secrets.token_urlsafe(32),
     })
-    origin = f"http://127.0.0.1:{api_port}"
     keys = ("JWT_SECRET_KEY", "EMAIL_TOKEN_PEPPER", "EMAIL_HASH_PEPPER", "EMAIL_IDEMPOTENCY_PEPPER",
             "API_KEY_PEPPER", "OAUTH_EMAIL_HASH_PEPPER", "PATREON_EMAIL_HASH_PEPPER", "PATREON_PROOF_TOKEN_PEPPER")
     _write(home / "app.env", {
         **base, "DB_USER": "auth_dev", "DB_MYSQL_PASSWORD": database, "REDIS_HOST": "redis",
         "DB_REDIS_PASSWORD": redis, "REDIS_DB": "0", "REDIS_PORT": "6379",
         "DEBUG_MODE": "false", "ENVIRONMENT": "development", "FORWARDED_ALLOW_IPS": "",
-        "AUTH_EMAIL_PUBLIC_BASE_URL": origin, "PUBLIC_API_BASE_URL": origin, "ALLOWED_ORIGINS": origin,
+        **_destinations(api_port),
         "EMAIL_DELIVERY_ENABLED": "true", "EMAIL_PROVIDER": "mailpit",
         "EMAIL_ALLOW_REAL_SEND_IN_TESTS": "false", "EMAIL_FROM_ADDRESS": "Auth Dev <auth@example.test>",
         "EMAIL_WORKER_POLL_SECONDS": "2", "MAILPIT_SMTP_HOST": "mailpit", "MAILPIT_SMTP_PORT": "1025",
-        "MAILPIT_API_BASE_URL": "http://mailpit:8025", "EMAIL_DEV_LANDING": "true",
+        "MAILPIT_API_BASE_URL": "http://mailpit:8025",
         "EMAIL_PAYLOAD_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
         "RESEND_WEBHOOK_SECRET": "whsec_"+base64.b64encode(secrets.token_bytes(32)).decode(),
         "OAUTH_ENABLED": "false", "PATREON_LINKING_ENABLED": "false", "MCP_INTERNAL_ENABLED": "false",
@@ -75,12 +94,10 @@ def prepare(home: Path, api_port: int) -> None:
 
 def _check_profile(home: Path, port: int) -> None:
     """Do not accept a foreign or edited transport when restarting the stack."""
-    origin = f"http://127.0.0.1:{port}"
     expected = {
         "APP_ENV": "development", "DB_HOST": "mysql", "DB_NAME": "magic_auth",
         "REDIS_HOST": "redis", "EMAIL_PROVIDER": "mailpit", "MAILPIT_SMTP_HOST": "mailpit",
-        "MAILPIT_SMTP_PORT": "1025", "EMAIL_DELIVERY_ENABLED": "true", "EMAIL_DEV_LANDING": "true",
-        "AUTH_EMAIL_PUBLIC_BASE_URL": origin, "ALLOWED_ORIGINS": origin,
+        "MAILPIT_SMTP_PORT": "1025", "EMAIL_DELIVERY_ENABLED": "true", **_destinations(port),
     }
     lines = (home / "app.env").read_text(encoding="utf-8").splitlines()
     values = dict(line.split("=", 1) for line in lines if "=" in line)
@@ -136,7 +153,7 @@ def _inside(empty: bool) -> None:
         project, group = owners[0]
         counts = {}
         for name in ("users", "user_emails", "user_email_link_tokens", "email_messages", "email_provider_events",
-                     "email_delivery_attempts", "email_suppressions", "email_idempotency_keys", "email_recipient_controls",
+                     "email_delivery_attempts", "email_suppressions", "email_idempotency_keys", "email_internal_receipts", "email_recipient_controls",
                      "patreon_link_proofs", "email_template_catalog", "email_templates"):
             cursor.execute("SELECT COUNT(*) FROM "+name)
             counts[name] = cursor.fetchone()[0]
@@ -150,15 +167,18 @@ def _inside(empty: bool) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "up", "check", "stop", "provision", "inventory"))
-    parser.add_argument("--trial", action="store_true", help="Use the separate disposable acceptance instance")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--trial", action="store_true", help="Use the separate disposable acceptance instance")
+    profiles.add_argument("--integration", action="store_true", help="Use isolated ports and browser destinations")
     args = parser.parse_args()
     if args.action in {"provision", "inventory"}:
         _inside(args.action == "provision")
         return
 
     os.umask(0o077)
-    home = LOCAL / ("trial" if args.trial else "active")
-    api_port, ui_port = (8093, 8026) if args.trial else (8091, 8025)
+    profile = "integration" if args.integration else ("trial" if args.trial else "active")
+    home = LOCAL / profile
+    api_port, ui_port = {"integration": (BROWSER_API_PORT, 8027), "trial": (8093, 8026), "active": (8091, 8025)}[profile]
     if args.action in {"prepare", "up"}:
         prepare(home, api_port)
     if args.action == "check":
@@ -166,9 +186,10 @@ def main():
             raise SystemExit("Start the selected environment before checking it")
         prepare(home, api_port)
     env = {**os.environ, "MAIL_DEV_HOME": str(home), "MAIL_API_PORT": str(api_port), "MAIL_UI_PORT": str(ui_port)}
-    project = "api-auth-email-" + ("trial" if args.trial else "dev")
+    project = "api-auth-email-" + ("dev" if profile == "active" else profile)
     # A trial build must never replace the image used by the working stack.
     env["MAIL_APP_IMAGE"] = project + ":local"
+    env["MAIL_API_MODULE"] = "src.main" if args.integration else "scripts.dev_email_app"
     base = ["docker", "compose", "-p", project, "-f", str(COMPOSE), "--env-file", "/dev/null"]
 
     def compose(*arguments, capture=False):

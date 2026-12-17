@@ -25,6 +25,7 @@ It enforces, in order:
 from __future__ import annotations
 
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from src.Util.email.templates import (
     EmailTemplateError,
@@ -81,12 +82,24 @@ def _utf8_size(value: str) -> int:
     return len(value.encode("utf-8", "surrogatepass"))
 
 
-def _check_url_value(tag: str, attr: str, value: str) -> None:
+def _check_url_value(tag: str, attr: str, value: str, *, resolved_dynamic: bool) -> None:
     raw = (value or "").strip()
-    if not raw:
+    if not raw and not resolved_dynamic:
         return
     if any(char.isspace() or ord(char) < 32 or char == "\\" for char in raw):
         raise _violation("Invalid URL characters")
+    if resolved_dynamic:
+        try:
+            parts = urlsplit(raw)
+            if parts.scheme in {"http", "https"} and parts.hostname and parts.username is None:
+                if parts.port is None or parts.port > 0:
+                    return
+            if (attr == "href" and parts.scheme == "mailto" and not parts.netloc
+                    and "@" in parts.path and all(parts.path.split("@"))):
+                return
+        except ValueError:
+            pass
+        raise _violation("Dynamic templates require absolute HTTP(S) URLs or mailto links")
     # The action contract verifies sensitive placeholders in their full context.
     if raw.startswith("$"):
         return
@@ -116,8 +129,9 @@ def _check_style_value(value: str) -> None:
 class _HtmlGuard(HTMLParser):
     """Walk the document and raise on the first unsafe construct."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, resolved_dynamic: bool) -> None:
         super().__init__(convert_charrefs=True)
+        self.resolved_dynamic = resolved_dynamic
 
     def _check(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         name = tag.lower()
@@ -135,7 +149,7 @@ class _HtmlGuard(HTMLParser):
             if attr == "style":
                 _check_style_value(value)
             if attr in _URL_ATTRIBUTES:
-                _check_url_value(name, attr, value)
+                _check_url_value(name, attr, value, resolved_dynamic=self.resolved_dynamic)
             if name == "meta" and attr == "http-equiv" and value.strip().lower() == "refresh":
                 raise _violation("<meta http-equiv=\"refresh\"> is not allowed")
             if attr == "srcdoc":
@@ -148,10 +162,10 @@ class _HtmlGuard(HTMLParser):
         self._check(tag, attrs)
 
 
-def validate_html_body(html_template: str) -> None:
+def validate_html_body(html_template: str, *, resolved_dynamic: bool = False) -> None:
     """Reject an HTML body containing unsafe tags/attributes/URLs."""
 
-    guard = _HtmlGuard()
+    guard = _HtmlGuard(resolved_dynamic=resolved_dynamic)
     guard.feed(html_template or "")
     guard.close()
 

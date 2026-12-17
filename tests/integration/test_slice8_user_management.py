@@ -111,6 +111,10 @@ async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_c
         patch("src.routes.users.is_root_user", return_value=False),
         patch("src.Util.db.get_admin_assigned_projects", return_value=["proj-1"]),
         patch("src.Util.db.get_user_accessible_projects", return_value=[MagicMock(id="proj-1")]),
+        patch("src.routes.users.db_email.enqueue_admin_password_reset_link", return_value={
+            "request_status": "accepted", "target_user_id": target_user.id, "user_email_id": None,
+            "email_message_id": None, "expires_at": None,
+        }),
     ):
         response = await client.post(
             "/users/usr-target-001/reset-password",
@@ -122,7 +126,7 @@ async def test_root_reset_password_no_plaintext(client, fake_redis, patched_db_c
     # The reset is delivered as an emailed link: the response never carries a
     # password, token or link, only the delivery outcome.
     assert set(data["reset_data"]) == {"expires_at", "delivery_status", "has_delivery_target"}
-    assert data["reset_data"]["delivery_status"] == "accepted"
+    assert data["reset_data"] == {"delivery_status": "accepted", "has_delivery_target": False, "expires_at": None}
     body = response.text.lower()
     assert "temporary_password" not in body
     assert "token" not in body

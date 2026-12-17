@@ -188,6 +188,11 @@ BEGIN
     DECLARE v_builtin CHAR(64);
     DECLARE v_blocked BOOLEAN;
 
+    SET NEW.status_revision = 1;
+    SET NEW.status_uncertain = (NEW.status IN ('processing','dead') AND
+        (NEW.delivery_phase='uncertain' OR COALESCE(NEW.last_error_code,'') IN
+         ('EMAIL_DELIVERY_UNCERTAIN','EMAIL_RECONCILIATION_EXPIRED')));
+
     CALL sp_email_lock_recipient(NEW.recipient_hash,v_blocked);
     IF v_blocked THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Email recipient unavailable';
@@ -263,6 +268,13 @@ BEGIN
         SET NEW.delivery_envelope = NULL;
         SET NEW.lease_until = NULL;
     END IF;
+    -- A closed reconciliation remains uncertain after retention removes diagnostics.
+    SET NEW.status_uncertain = (NEW.status IN ('processing','dead') AND
+        (NEW.delivery_phase='uncertain' OR COALESCE(NEW.last_error_code,'') IN
+         ('EMAIL_DELIVERY_UNCERTAIN','EMAIL_RECONCILIATION_EXPIRED')
+         OR (NEW.status='dead' AND OLD.status_uncertain=1)));
+    SET NEW.status_revision = OLD.status_revision +
+        IF(NEW.status <> OLD.status OR NEW.status_uncertain <> OLD.status_uncertain, 1, 0);
 END//
 
 -- ===================================================================================

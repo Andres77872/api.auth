@@ -495,3 +495,32 @@ def test_worker_treats_unknown_transport_and_authorization_separately(fake_redis
         fake.send.assert_called_once()
     else:
         assert result.status == "retry" and not fake.sent_messages
+
+
+@pytest.mark.parametrize("ready,expected", [(True, 0), (False, 78), (None, 75)])
+def test_entrypoint_requires_current_mail_schema_before_first_claim(monkeypatch, ready, expected):
+    from unittest.mock import Mock
+    from src.workers import email_worker
+
+    worker = Mock(delivery_enabled=True)
+    probe = Mock(return_value=ready, side_effect=ConnectionError if ready is None else None)
+    monkeypatch.setattr(email_worker, "EmailWorker", Mock(return_value=worker))
+    monkeypatch.setattr(email_worker.db_email, "email_contract_ready", probe)
+    assert email_worker.main(["--once"]) == expected
+    probe.assert_called_once()
+    if ready:
+        worker.run_forever.assert_called_once_with(once=True)
+    else:
+        worker.run_forever.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled,ready", [(True, True), (True, False), (True, None), (False, True)])
+def test_compatibility_signal_requires_delivery_and_a_confirmed_schema(monkeypatch, enabled, ready):
+    from unittest.mock import Mock
+    from src import main
+
+    monkeypatch.setattr(main, "load_email_config", lambda: Mock(delivery_enabled=enabled))
+    probe = Mock(return_value=ready, side_effect=ConnectionError if ready is None else None)
+    monkeypatch.setattr(main.db_email, "email_contract_ready", probe)
+    assert main._email_grants_ready() is (enabled and ready is True)
+    assert probe.call_count == int(enabled)

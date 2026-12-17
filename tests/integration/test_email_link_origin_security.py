@@ -73,6 +73,11 @@ def link_seams(monkeypatch, integration_env):
             queues[name] = stack.enter_context(patch.object(
                 db, name, MagicMock(return_value={"user_id": "1", "email_message_id": "fixture-email"}),
             ))
+        queues["enqueue_admin_password_reset_link"].side_effect = lambda **kw: {
+            "request_status": "accepted", "target_user_id": kw["target_user_id"],
+            "email_message_id": kw["email_message_id"], "user_email_id": "test-channel",
+            "expires_at": route_support.utc_now(),
+        }
         begin = stack.enter_context(patch.object(auth.db_email, "get_email_idempotency", return_value=None))
         generate = stack.enter_context(patch.object(route_support, "generate_link_token", wraps=route_support.generate_link_token))
         proof_generate = stack.enter_context(patch.object(auth_patreon, "generate_patreon_proof_token", wraps=auth_patreon.generate_patreon_proof_token))
@@ -230,3 +235,42 @@ async def test_patreon_confirmation_keeps_requester_binding(client, link_seams):
     assert consume.call_args.kwargs["user_id"] == queued["user_id"]
     assert consume.call_args.kwargs["lookup_id"] == queued["lookup_id"]
     assert consume.call_args.kwargs["token_hash"] == queued["token_hash"]
+
+
+async def test_admin_reset_binds_confirmation_to_the_current_operator(client, link_seams):
+    queue = link_seams.queues["enqueue_admin_password_reset_link"]
+    path = f"/users/{TARGET_HASH}/reset-password"
+    headers = request_headers("https://app-one.example")
+    for operators in ([TARGET_HASH], [USER_HASH, USER_HASH]):
+        response = await client.post(path, headers=[*headers.items(), *(("X-Expected-Operator", o) for o in operators)])
+        assert response.status_code == 409
+    queue.assert_not_called()
+    link_seams.generate.assert_not_called()
+    headers["X-Expected-Operator"] = USER_HASH
+    response = await client.post(path, headers=headers)
+    assert response.status_code == 200 and response.json()["reset_data"]["has_delivery_target"] is True
+    queue.assert_called_once()
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"email_message_id": "wrong"}, {"expires_at": "invalid"},
+                                    {"user_email_id": None}, {"target_user_id": "wrong"}])
+async def test_admin_reset_requires_confirmed_admission(client, link_seams, invalid):
+    queue = link_seams.queues["enqueue_admin_password_reset_link"]
+    success = queue.side_effect
+    queue.side_effect = lambda **kw: {**success(**kw), **invalid} if invalid else invalid
+    response = await client.post(f"/users/{TARGET_HASH}/reset-password", headers=request_headers("https://app-one.example"))
+    assert response.status_code == 503
+    assert "reset_data" not in response.json()
+
+
+async def test_admin_reset_no_address_has_no_expiry(client, link_seams):
+    queue = link_seams.queues["enqueue_admin_password_reset_link"]
+    queue.side_effect = lambda **kw: {
+        "request_status": "accepted", "target_user_id": kw["target_user_id"],
+        "email_message_id": None, "expires_at": None, "user_email_id": None,
+    }
+    response = await client.post(f"/users/{TARGET_HASH}/reset-password", headers=request_headers("https://app-one.example"))
+    assert response.status_code == 200
+    assert response.json()["reset_data"] == {
+        "delivery_status": "accepted", "has_delivery_target": False, "expires_at": None,
+    }

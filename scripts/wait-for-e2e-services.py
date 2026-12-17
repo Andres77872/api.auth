@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "user_emails",
     "email_provider_events",
     "email_recipient_controls",
+    "email_internal_receipts",
     "user_external_accounts",
     "patreon_entitlements_current",
     "billing_groups",
@@ -30,6 +31,7 @@ EXPECTED_VIEWS = {
 EXPECTED_PROCEDURES = {
     "sp_create_api_key",
     "sp_claim_email_messages",
+    "sp_email_template_save_and_activate",
     "sp_begin_email_dispatch",
     "sp_finalize_email_message",
     "sp_receive_email_provider_event",

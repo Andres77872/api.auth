@@ -71,6 +71,60 @@ and its matching `.dev/email-local/trial/` configuration. Never reuse that volum
 instance. Do not remove a shared database, clear shared Redis keys or point older workers at
 the new queue.
 
+### Coordinated credit and browser checks
+
+The two-process revocation check and worker restart drill need a running trial. Use a
+fresh trial for an independent run. Keep it running through the grant check below.
+The worker drill temporarily stops only the idle trial worker, restores it in a finally
+block and checks for exactly one captured activation after two submissions.
+
+```bash
+python3 scripts/dev_email_stack.py up --trial
+.venv/bin/python -I -B scripts/check_worlds_sessions.py
+.venv/bin/python -I -B scripts/check_email_worker_pause.py --trial
+```
+
+The browser check uses a separate `--integration` installation.
+That profile listens on IPv4 loopback. The API is on 8094, Mailpit on 8027, the consumer
+on 5177, its BFF on 8017 and the test dashboard on 15780. Only this profile uses a
+12-second recent sign-in window and a fixed link destination of `http://127.0.0.1:5177`.
+Keep the same hostname in both builds and in CORS. The test server binds the development
+ports only while the browser script is running.
+
+The browser and grant checks use neighboring Worlds and SDK checkouts, the Worlds Python
+environment, a disposable local MySQL 8.4 Unix socket under `/tmp`, and built UI assets
+under `/tmp`. Set `LLM_PROFILE_TEST_MYSQL_SOCKET` to the private socket of the
+network-isolated, disposable server. The test harness uses the local MySQL root user
+to create and drop its own temporary schemas. Install Playwright in the Worlds test
+environment and point `CHROMIUM_EXECUTABLE` at a local compatible browser if necessary.
+Set `WORLDS_BUILD` and `DASHBOARD_BUILD` to the absolute output directories of the two
+builds, each containing `index.html` and `assets/`. Build the consumer with
+`VITE_API_BASE_URL=http://127.0.0.1:8017` and `VITE_MAINTENANCE_MODE=false`, and the dashboard
+with `VITE_API_BASE_URL=http://127.0.0.1:8094`. From the identity repository, run
+
+```bash
+../magic-worlds-api/.venv/bin/python -I -B scripts/check_worlds_grants.py
+python3 scripts/dev_email_stack.py check --trial
+python3 scripts/dev_email_stack.py stop --trial
+python3 scripts/dev_email_stack.py up --integration
+../magic-worlds-api/.venv/bin/python -I -B scripts/check_worlds_browser.py "$WORLDS_BUILD" --dashboard "$DASHBOARD_BUILD"
+python3 scripts/dev_email_stack.py check --integration
+python3 scripts/dev_email_stack.py stop --integration
+```
+
+The grant script targets the trial. Its optional `--capacity` exercise adds 500 synthetic
+messages. Run the account timing comparison in `scripts/check_public_email_pairs.py` on
+a separate fresh trial so real IP quotas remain effective. Both stop commands keep their
+volumes and configuration. Stopping and starting alone does not reproduce a clean install.
+
+At startup, an enabled worker verifies the receipt indexes, status columns and revision
+parameter before claiming anything. An incompatible schema returns exit 78. A database
+check failure returns exit 75. The identity API advertises `receipts-and-status-v1` only on
+current root session validations after startup checks. Keep creation, dispatch and refresh
+paused when this capability is missing. Recover existing receipts by explicit lookup. Restart
+the matching services after a successful schema check. Use a fresh synthetic installation
+for a rollback rehearsal and keep earlier workers away from the new queue.
+
 ## Required Configuration
 
 Production enablement requires `EMAIL_DELIVERY_ENABLED=true`, `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, sender address/domain verification, token/hash/idempotency peppers, payload key, MySQL 8.0+, Redis, and SPF/DKIM/DMARC.

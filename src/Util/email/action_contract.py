@@ -106,6 +106,24 @@ def _standalone(text, value):
     ) and value in text)
 
 
+def editor_rules(template):
+    """Field-level placement hints. Parsing and the final render remain server-side."""
+    from src.Util.email.templates import allowed_variables
+
+    allowed = allowed_variables(template.code, template.allowed_variables)
+    subject = set(allowed) - SENSITIVE_TEMPLATE_VARIABLES
+    action = _ACTIONS.get(template.code, (None, None))[0]
+    if action:
+        subject.intersection_update({"app_name", "credits"})
+    return {
+        "subject_variables": sorted(subject),
+        "direct_link": action,
+        "both_bodies": sorted(set(template.required_variables) - {action}),
+        "standalone_text": sorted(name for name in (action, "proof_token") if name in template.required_variables),
+        "forbidden_body_variables": sorted(set(allowed) & {"lookup_id"}),
+    }
+
+
 def validate_layout(template):
     """Check actual HTML contexts with unique sentinels, never with credentials."""
     from src.Util.email.template_validation import validate_html_body
@@ -185,8 +203,8 @@ def validate_rendered(template, variables, subject, html, text, *, delivery):
     if (not subject.strip() or len(subject) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in subject)
             or not text.strip() or not html.strip()):
         raise EmailTemplateError("Invalid rendered email content")
-    validate_html_body(html)
     code = template.code
+    validate_html_body(html, resolved_dynamic=code not in TEMPLATES)
     action_name, path = _ACTIONS.get(code, (None, None))
     action = variables.get(action_name)
     visible = _Placement(action).inspect(html)

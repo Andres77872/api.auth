@@ -34,7 +34,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Annotated, Optional, Dict, Any
 
-from fastapi import APIRouter, Depends, Form, Path, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.Models import (
@@ -1356,8 +1356,15 @@ async def update_user_status(
 
 @router.post(
     "/{user_hash}/reset-password",
-    responses={**EMAIL_LINK_ERROR_RESPONSES, 429: {"description": "Rate limited (`INT_7005`); see the `Retry-After` header."}},
-    openapi_extra={"parameters": [PUBLIC_BASE_URL_HEADER_PARAMETER]},
+    responses={
+        **EMAIL_LINK_ERROR_RESPONSES,
+        409: {"description": "The authenticated operator changed."},
+        429: {"description": "Rate limited (`INT_7005`) with the `Retry-After` header."},
+    },
+    openapi_extra={"parameters": [PUBLIC_BASE_URL_HEADER_PARAMETER, {
+        "name": "X-Expected-Operator", "in": "header", "required": False,
+        "description": "User hash of the operator who confirmed the action.", "schema": {"type": "string"},
+    }]},
 )
 @log_and_handle_errors(
     operation_name="reset_user_password",
@@ -1375,9 +1382,10 @@ async def reset_user_password(
 
     **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
     A recent sign-in or OAuth reauthentication of this same session is required.
-    On `401 AUTH_1008` reauthenticate before retrying the original operation.
+    On `401 AUTH_1008` reauthenticate and ask the same operator to confirm the target again.
 
-    **Request:** no body. No password is set or returned: the user finishes
+    **Request:** no body. Optional `X-Expected-Operator` must match the authenticated user hash.
+    No password is set or returned. The user finishes
     the reset by submitting the emailed token to `POST /auth/password/reset`.
     The link goes to the primary activated address, else the earliest-activated
     one.
@@ -1387,7 +1395,8 @@ async def reset_user_password(
       user has no activated address (nothing is sent). The response never
       includes the token, link, or full address.
     - `400` — the target is a root user, or no trusted email-link origin (`VAL_3001`).
-    - `503` — email-link origin configuration is unavailable (`INT_7003`).
+    - `409` — the operator changed.
+    - `503` — email-link origin configuration is unavailable or the admission could not be confirmed.
     - `403` — root access required.
     - `404` — unknown or inactive `user_hash`.
     - `429` — rate limited; `Retry-After` is set.
@@ -1400,6 +1409,9 @@ async def reset_user_password(
     )
 
     require_root_authority(current_user.id)
+    operators = request.headers.getlist("X-Expected-Operator")
+    if operators and operators != [current_user.user_hash]:
+        raise HTTPException(status_code=409, detail="The signed-in operator changed. Confirm the target again.")
     authority = email_change_authority(current_user.id, credentials.credentials, "email_admin_reset")
     public_base_url(request)
 
@@ -1455,6 +1467,17 @@ async def reset_user_password(
         created_ip_hash=hash_route_value(client_ip(request), config),
     )
 
+    if (not isinstance(row, dict) or row.get("request_status") != "accepted"
+            or row.get("target_user_id") != target_user.id
+            or not {"user_email_id", "expires_at", "email_message_id"} <= row.keys()):
+        raise HTTPException(status_code=503, detail="Password reset admission could not be confirmed")
+    has_target = row["user_email_id"] is not None
+    expires = row["expires_at"]
+    if (has_target and (not row["user_email_id"] or row["email_message_id"] != email_message_id
+                        or not isinstance(expires, datetime))
+            or not has_target and (row["email_message_id"] is not None or expires is not None)):
+        raise HTTPException(status_code=503, detail="Password reset admission could not be confirmed")
+
     _safe_log_email_activity(
         user_id=current_user.id,
         activity_type=ActivityType.ADMIN_PASSWORD_RESET_REQUESTED,
@@ -1462,7 +1485,7 @@ async def reset_user_password(
             "action": "admin_password_reset_requested",
             "target_user_hash": target_user.user_hash,
             "email_message_id": (row or {}).get("email_message_id"),
-            "has_delivery_target": bool((row or {}).get("user_email_id")),
+            "has_delivery_target": has_target,
         },
         request=request,
         target_user_id=target_user.id,
@@ -1491,9 +1514,9 @@ async def reset_user_password(
             "username": target_user.username,
         },
         "reset_data": {
-            "expires_at": ((row or {}).get("expires_at") or generated.expires_at).replace(tzinfo=timezone.utc).isoformat(),
+            "expires_at": expires.replace(tzinfo=timezone.utc).isoformat() if has_target else None,
             "delivery_status": "accepted",
-            "has_delivery_target": bool((row or {}).get("user_email_id")),
+            "has_delivery_target": has_target,
         },
         "instructions": "If the target user has an activated email, a secure reset link was queued for delivery."
     }

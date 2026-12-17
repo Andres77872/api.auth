@@ -112,7 +112,7 @@ Operations → Runbooks.
 
 MCP management and personal connections are implemented separately under `src/mcp_auth/`. The dashboard at `/mcp` uses `/admin/mcp` and users can list or revoke their grants at `/auth/mcp/connections`. OAuth clients discover the public protocol endpoints from the resource and issuer metadata.
 
-API version `3.0.0` registers **239 HTTP method/path operations across 27 `src/routes/*.py`
+API version `3.0.0` registers **242 HTTP method/path operations across 27 `src/routes/*.py`
 modules** (`assistant.py` adds one WebSocket endpoint and no HTTP operations). The count excludes
 FastAPI's built-in `/docs`, `/redoc` and `/openapi.json` routes and the routes declared directly in
 `src/main.py` (`/ping`, the `/documentation` wiki, `/llms.txt`
@@ -141,8 +141,8 @@ document.
 | Admin Patreon | `/admin/patreon` | `admin_patreon.py` | 8 | Root |
 | Patreon internal | `/internal/users/{user_hash}/entitlements` | `internal_patreon.py` | 2 | Dedicated Patreon S2S bearer |
 | Patreon webhook | `/webhooks/patreon` | `patreon_webhooks.py` | 1 | Patreon signature |
-| Internal email | `/internal/email` | `internal_email.py` | 3 | Root access session |
-| Email templates | `/admin/email-templates` | `email_templates.py` | 8 | Root |
+| Internal email | `/internal/email` | `internal_email.py` | 5 | Root access session |
+| Email templates | `/admin/email-templates` | `email_templates.py` | 9 | Root |
 | Email webhook | `/webhooks/email` | `email_webhooks.py` | 1 | Svix signature |
 | Audit logs | `/admin/audit`, `/admin/email/logs` | `audit_logs.py` | 6 | Admin/root |
 | Admin dashboard | `/admin` | `admin_dashboard.py` | 8 | Admin/root |

@@ -14,8 +14,9 @@ cookie) of a root user. `{template_code}` is matched case-insensitively.
 | --- | --- | --- | --- |
 | `/admin/email-templates` | GET | — | List every code with its active version and state (no bodies) |
 | `/admin/email-templates` | POST | [`TemplateCreateRequest`](#templatecreaterequest) | Create a dynamic code and activate version 1 |
+| `/admin/email-templates/preview-new` | POST | [`TemplateCreateRequest`](#templatecreaterequest) | Render a new dynamic draft with synthetic values, without saving or reserving the code |
 | `/admin/email-templates/{template_code}` | GET | — | Active subject and bodies, variables, in-code default, version history |
-| `/admin/email-templates/{template_code}` | PUT | [`TemplateDraft`](#templatedraft) | Validate and save a new active version; re-enables a disabled code |
+| `/admin/email-templates/{template_code}` | PUT | [`TemplateUpdate`](#templateupdate) | Validate and save a new active version; re-enables a disabled code |
 | `/admin/email-templates/{template_code}` | DELETE | — | Disable the code; history is kept |
 | `/admin/email-templates/{template_code}/preview` | POST | Optional [`TemplatePreviewRequest`](#templatepreviewrequest) | Render a draft or the active version with sample values |
 | `/admin/email-templates/{template_code}/send-test` | POST | Optional [`TemplatePreviewRequest`](#templatepreviewrequest) | Send a rendered test to the caller's own activated address |
@@ -29,6 +30,8 @@ Prefix `/internal/email`. Access token of a root user (`require_root_user`).
 | --- | --- | --- | --- | --- |
 | `/internal/email/resolve-identity` | POST | `{"email": "..."}` | `200` | Find the active user who owns an activated address |
 | `/internal/email/send-template` | POST | [Send-template body](#send-template-body) | `202` | Queue an email from a `delivery_operation` or `security_notification` template |
+| `/internal/email/receipts/lookup` | POST | Same `Idempotency-Key` header and submitting root | `200` | Recover a receipt without admitting another message |
+| `/internal/email/message-status/batch` | POST | `{"email_message_ids":["em-…"]}`, 1–200 unique IDs | `200` | Read credit notification states in one request |
 | `/internal/email/message-status` | POST | `{"email_message_id": "em-..."}` | `200` | Read one outbox message's redacted state |
 
 ### Provider webhook
@@ -49,9 +52,12 @@ All three fields are required.
 | `html_template` | At most 65,535 bytes as UTF-8 (the `TEXT` column); see [draft validation](#draft-validation) |
 | `text_template` | At most 40,000 characters and 65,535 bytes as UTF-8 |
 
-> [!NOTE]
-> Stored bodies are MySQL `TEXT` columns (65,535 bytes). A body that passes validation but is
-> larger than that fails when it is saved.
+### TemplateUpdate
+
+Send all three draft fields and the positive integer `expected_revision` from the detail.
+The revision is optional for legacy callers. The server compares the revision read before
+validation with the locked catalog row inside the write transaction. Concurrent saves from
+the same revision yield one new version and one `409`. Retain local edits for comparison.
 
 ### TemplateCreateRequest
 
@@ -66,9 +72,10 @@ All three fields are required.
 
 ### TemplatePreviewRequest
 
-Optional `subject_template`, `html_template`, `text_template`. With no body, or with all three
-empty, the active version is used. If any field is set, the three are validated as a complete
-draft. Variable values always come from the server's sample set; callers cannot supply them.
+Omit the body or all three draft keys to render the active version. Sending even one key
+requires valid, nonempty `subject_template`, `html_template` and `text_template`. Explicit
+empty strings, nulls and partial drafts are rejected. Only the server supplies sample values.
+Preview and send-test also accept `expected_revision`. A stale revision returns `409`.
 
 ### TemplateRollbackRequest
 
@@ -78,12 +85,17 @@ draft. Variable values always come from the server's sample set; callers cannot 
 
 ### Send-template body
 
+Credit notifications require `Idempotency-Key`. The API returns `422` if it is absent
+or `503` if the deployment has not confirmed support for receipts and status revisions.
+Use the legacy option only with other templates.
+
 | Field | Required | Default | Rules |
 | --- | --- | --- | --- |
 | `recipient_email` | Yes | — | 3–320 characters; trimmed and lower-cased. Need not belong to a user. |
 | `template_code` | Yes | — | Enabled code whose purpose is `delivery_operation` or `security_notification` |
-| `variables` | No | `{}` | Keys outside the template's allowlist are dropped; values become strings. `app_name` (`Magic Worlds`) and `recipient_masked` are pre-filled and replaced only by an allowed key. `action_url`, when present, must be an absolute `http`/`https` URL with a usable host. |
-| `provider_idempotency_key` | No | `template-email-{email_message_id}` | At most 128 characters; must be unique per provider |
+| `variables` | No | `{}` | With `Idempotency-Key`, use only allowlisted string variables and omit server-provided `app_name` and `recipient_masked`. Legacy mode drops unknown variables and stringifies values. `action_url`, when present, must be an absolute `http`/`https` URL with a usable host. |
+| `provider_idempotency_key` | No | `template-email-{email_message_id}` | Legacy mode only. At most 128 characters and unique per provider. |
+| `notice_generation` | No | `1` | Integer in 1–4294967295, fixed across replays |
 | `priority` | No | `4` | 0–9; lower values are claimed first |
 
 ## Draft validation
@@ -103,8 +115,9 @@ version before a rollback. It stops at the first violation and returns it as `40
      `tfoot`, `tr`, `td`, `th`, `div`, `span`, `p`, `br`, `hr`, `a`, `img`, `h1`–`h6`, `strong`,
      `b`, `em`, `i`, `u`, `small`, `blockquote`, `ul`, `ol`, `li`, `center`, `font`;
    - no `on*` attributes, no `srcdoc`, no `<meta http-equiv="refresh">`;
-   - URL attributes (`href`, `src`) use `http`, `https`, `mailto`, a
-     relative path, or start with a `$` placeholder;
+   - Dynamic URL attributes are checked after substitution. Use absolute `http` or
+     `https` URLs with a host, or `mailto` in `href`. Action links follow their specific
+     route and origin rules. Relative secondary assets remain available in built-in templates.
    - `style` values contain no `expression(`, `javascript:`, `vbscript:`, `@import`,
      `behavior:` or `-moz-binding`.
 5. The draft renders with the code's sample values.
@@ -175,6 +188,14 @@ Rendered messages carry the headers `X-Transactional-Scope: auth_transactional`,
 `null` for dynamic ones) and `versions[]` (`version`, `subject_template`, `is_active`,
 `created_at`).
 
+`field_rules` lists `subject_variables`, `direct_link`, `both_bodies`, `standalone_text`
+and `forbidden_body_variables`. Clients use the rules as authoring hints. Server validation
+still checks the complete rendered message. `test_delivery` is an advisory result for the
+current operator. Possible values are `available`, `disabled`, `no_verified_address`,
+`capture_unavailable`, `blocked` and `unavailable`. Reading the detail consumes no send
+quota. The final request checks the current recipient, suppression status, operator,
+revision, capture transport and rate limits.
+
 ### Write responses
 
 | Route | Response fields |
@@ -183,7 +204,7 @@ Rendered messages carry the headers `X-Transactional-Scope: auth_transactional`,
 | `PUT /admin/email-templates/{template_code}` | `success`, `template_code`, `version`, `revision`, `is_enabled` (`true`), `used_variables`, `updated_at` |
 | `DELETE /admin/email-templates/{template_code}` | `success`, `template_code`, `is_enabled` (`false`), `revision`, `disabled_at` |
 | `POST .../rollback` | `success`, `template_code`, `version`, `revision`, `is_enabled` (`true`), `rolled_back_at` |
-| `POST .../preview` | `template_code`, `subject`, `html`, `text`, `sample_variables`, `generated_at` |
+| `POST .../preview` or `POST .../preview-new` | `template_code`, `revision` (null for a new draft), `subject`, `html`, `text`, `sample_variables`, `generated_at` |
 | `POST .../send-test` | `success`, `template_code`, `recipient_masked`, `provider`, `sent_at` |
 
 `used_variables` is sorted. Update, disable and rollback increment the catalog `revision`; create
@@ -203,6 +224,7 @@ starts it at `1`.
 
 Preview and send-test use the same render path as the worker, so the HTML matches a real send.
 Send-test adds the subject prefix `[TEST] ` and the header `X-Email-Template-Test: true`.
+It sends directly to Mailpit or an explicit test fake. Success confirms capture only.
 
 ### Internal responses
 
@@ -224,6 +246,28 @@ Send-test adds the subject prefix `[TEST] ` and the header `X-Email-Template-Tes
 }
 ```
 
+For a recoverable admission, persist one `Idempotency-Key` per intent and generation before
+sending. Its format is `v1.<10-digit Unix seconds>.<32 random lowercase hex digits>`.
+Supply `notice_generation` as a positive integer (default 1), allowlisted string variables
+and no transport key. The initial window is 24 hours, with at most five minutes of clock
+skew into the future. A matching replay returns the original `202` receipt, even if
+the current template or provider changed. An incompatible intent returns `409`.
+
+With the same verified root, `POST /internal/email/receipts/lookup` returns the same four
+fields with `200`. Only `404` with `EMAIL_RECEIPT_NOT_FOUND` indicates absence. Recheck
+eligibility and use the same key and intent. Keep uncertain attempts for lookup after a
+timeout, service interruption or malformed receipt. Stop on `410`. Receipts are retained
+for at least 30 days and through outstanding reconciliation. After purge the initial window
+still prevents admitting an expired key. A lookup never admits or restarts a message.
+
+`POST /internal/email/message-status/batch` returns an `items` array. Each item has only
+`email_message_id`, `purpose` (`delivery_operation`), `template_code`
+(`email_credit_grant_notification`), `status`, positive integer `revision` and Boolean
+`uncertain`. Match the ID exactly. Ignore older revisions, contradictory repeated
+revisions, duplicates and unrelated IDs. Keep the last known data on omissions or
+service errors. A message in reconciliation or with expired reconciliation remains
+unsafe to retry. The lookup is read-only and never triggers another delivery.
+
 `POST /internal/email/message-status` returns `email_message_id`, `purpose`, `template_code`,
 `recipient_masked`, `provider`, `provider_message_id`, `status`, `attempt_count`,
 `max_attempts`, `sent_at`, `terminal_at`, `last_error_code`, `created_at` and `updated_at`. The
@@ -239,6 +283,7 @@ recipient address, body and variables are never returned.
 | `403` | `AUTHZ_2001` | Caller is not a root user ("ROOT access required to manage email templates") |
 | `404` | `NF_4004` | Unknown `template_code`, or rollback to a version that does not exist |
 | `409` | `CONF_5004` | Create with a `template_code` that already exists |
+| `409` | — | Preview, update or test request with an outdated catalog revision |
 | `400` | `VAL_3001` | Request body fails schema validation ("Request validation failed") |
 | `400` | `VAL_3001` | Create: code not snake_case or collides with a built-in; purpose not allowed; invalid variable names; required not a subset of allowed |
 | `400` | `VAL_3001` | Draft fails [validation](#draft-validation), or the stored version fails it on rollback |
@@ -363,6 +408,7 @@ All four are required; `load_email_config` fails without them.
 | `EMAIL_TOKEN_PEPPER` | HMAC pepper for link tokens |
 | `EMAIL_HASH_PEPPER` | HMAC pepper for recipient hashes (suppression, rate-limit keys, `recipient_hash`) |
 | `EMAIL_IDEMPOTENCY_PEPPER` | Pepper for idempotency keys |
+| `EMAIL_RECEIPT_PREVIOUS_PEPPER` | Optional previous value for verifying internal receipt replays during rotation. Keep it until all older receipts expire, including reconciliation. Rotate once per recovery window. This does not rotate public idempotency keys. |
 | `EMAIL_PAYLOAD_KEY` | Fernet key (URL-safe base64, 32 bytes) that encrypts render payloads |
 
 ### Lifetimes and retention

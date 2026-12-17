@@ -29,6 +29,11 @@ curl "http://localhost:8000/admin/email-templates/email_activation" \
 Returns the active subject, HTML and text, the built-in `default` bodies and `versions[]`. Use a
 `version` from that list for a rollback.
 
+Check the detail's `field_rules`, `revision` and `test_delivery`. Preview all three
+parts together. Pass `expected_revision` from that detail to preview, save and send-test.
+Discard a preview on every edit, including code and purpose changes. On `409` keep the local
+draft and compare with a new read before confirming another action.
+
 ### Edit a template
 
 `PUT /admin/email-templates/{template_code}` — all three parts are required. The draft is
@@ -39,15 +44,16 @@ curl -X PUT "http://localhost:8000/admin/email-templates/email_activation" \
   -H "Authorization: Bearer $ROOT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
+    "expected_revision": 1,
     "subject_template": "Activate your $app_name email",
     "html_template": "<!DOCTYPE html><html><body><p>Confirm $recipient_masked.</p><p><a href=\"$activation_link\">Activate</a></p><p>The link expires in $expires_in.</p></body></html>",
     "text_template": "Confirm $recipient_masked for $app_name:\n$activation_link\nThe link expires in $expires_in."
   }'
 ```
 
-Returns the new `version`, `revision` and `used_variables`. The new version is active at once,
-including for queued messages the worker has not rendered yet. Saving re-enables a disabled
-template.
+Returns `version`, `revision` and `used_variables`. Newly queued messages use the new
+version. Messages already admitted retain their pinned template and retries preserve the
+frozen envelope. Saving re-enables a disabled template.
 
 Use only the placeholders in `allowed_variables`, keep every required one (here
 `$activation_link`), and write `$$` for a literal dollar sign.
@@ -64,7 +70,7 @@ curl -X POST "http://localhost:8000/admin/email-templates/email_activation/previ
 
 Returns `subject`, `html`, `text` and the `sample_variables` used. Values always come from the
 server's sample set. Show the HTML in a sandboxed iframe without scripts. Disabled templates can
-be previewed.
+be previewed. Explicit empty, null or partial drafts fail validation.
 
 ### Send a test email to yourself
 
@@ -82,21 +88,25 @@ curl -X POST "http://localhost:8000/admin/email-templates/email_activation/send-
   "success": true,
   "template_code": "email_activation",
   "recipient_masked": "a***e@example.com",
-  "provider": "resend",
+  "provider": "mailpit",
   "sent_at": "2026-09-24T12:00:00Z"
 }
 ```
 
-The message goes straight to the provider, not through the outbox, with the subject prefix
-`[TEST] `. Requirements:
+The test uses capture directly, outside the outbox, with the subject prefix `[TEST] `.
+A successful response confirms capture. A real external provider returns `503`.
+The following conditions apply at the time of the request.
 
-- your account has an activated email address (the first one is used; you cannot choose another);
-- the template is enabled;
-- email readiness is `ready`;
+- The first active address on your own account is verified and eligible for delivery.
+- The template is enabled and its revision is current.
+- Mailpit or an explicit test fake is ready.
 - the `email_template_test` rate limits are not exhausted (by default 3 per recipient per hour,
   10 per day, 5 per user per hour).
 
 ### Create a dynamic template
+
+Preview the same body at `POST /admin/email-templates/preview-new` first. No code is reserved.
+The preview uses server samples and a null revision. Check links with fully qualified destinations.
 
 `POST /admin/email-templates` — for internal notices only (`delivery_operation` or
 `security_notification`).
@@ -156,24 +166,40 @@ from a server.
 
 ### Queue an internal email
 
+For `email_credit_grant_notification`, use a recoverable key on every request.
+Check `session.email_grant_contract` on the current root session validation
+before accepting credit orders. Only `receipts-and-status-v1` enables that workflow.
+If it is absent, keep the grant list local and pause writes and remote refresh.
+The receipt lookup remains read-only.
+
 `POST /internal/email/send-template`
 
 ```bash
+# Persist this operation once for the notice. Reuse it across restarts.
+OPERATION="v1.$(date +%s).$(openssl rand -hex 16)"
 curl -X POST "http://localhost:8000/internal/email/send-template" \
+  -H "Idempotency-Key: $OPERATION" \
   -H "Authorization: Bearer $ROOT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "recipient_email": "player@example.com",
     "template_code": "email_credit_grant_notification",
     "variables": {"credits": "25", "action_url": "https://app.example.com/credits", "expires_at": "No expiration"},
-    "provider_idempotency_key": "credit-grant-8841"
+    "notice_generation": 1,
+    "priority": 6
   }'
 ```
 
 Returns `202` with `email_message_id` (`em-...`) and `lifecycle_status: template_email_enqueued`.
 Only templates with purpose `delivery_operation` or `security_notification` are accepted.
-Variables outside the template's allowlist are dropped, and the message is test-rendered before it
-is queued. Reusing a `provider_idempotency_key` returns `409`.
+Use only allowlisted string variables. In case of a lost response, look up the same
+operation with the original operator. See the [receipt contract](reference.md) for expiry,
+conflicts and legacy mode.
+
+```bash
+curl -X POST "http://localhost:8000/internal/email/receipts/lookup" \
+  -H "Authorization: Bearer $ROOT_TOKEN" -H "Idempotency-Key: $OPERATION"
+```
 
 ### Check a message's delivery state
 

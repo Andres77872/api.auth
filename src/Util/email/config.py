@@ -17,6 +17,7 @@ from src.Util.auth_constants import (
     EMAIL_FROM_ADDRESS_ENV,
     EMAIL_HASH_PEPPER_ENV,
     EMAIL_IDEMPOTENCY_PEPPER_ENV,
+    EMAIL_RECEIPT_PREVIOUS_PEPPER_ENV,
     EMAIL_IDEMPOTENCY_TTL_SECONDS_ENV,
     EMAIL_PAYLOAD_KEY_ENV,
     EMAIL_PASSWORD_RESET_TOKEN_TTL_SECONDS_ENV,
@@ -83,6 +84,7 @@ class EmailConfig:
     app_env: str
     explicit_test_runtime: bool
     retention_purge_interval_seconds: int = 3600
+    receipt_previous_pepper: str | None = None
 
     @property
     def token_pepper_bytes(self) -> bytes:
@@ -242,6 +244,7 @@ def load_email_config(
         token_pepper=token_pepper,
         hash_pepper=hash_pepper,
         idempotency_pepper=idempotency_pepper,
+        receipt_previous_pepper=_get(values, EMAIL_RECEIPT_PREVIOUS_PEPPER_ENV) or None,
         payload_key=payload_key,
         activation_token_ttl_seconds=_int(values, EMAIL_ACTIVATION_TOKEN_TTL_SECONDS_ENV, 86_400),
         password_reset_token_ttl_seconds=_int(values, EMAIL_PASSWORD_RESET_TOKEN_TTL_SECONDS_ENV, 3_600),

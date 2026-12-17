@@ -39,11 +39,11 @@ ROUTE_COUNTS = {
     "auth_oauth.py": 9,
     "auth_patreon.py": 4,
     "bulk_operations.py": 4,
-    "email_templates.py": 8,
+    "email_templates.py": 9,
     "email_webhooks.py": 1,
     "global_roles.py": 28,
     "internal_billing.py": 6,
-    "internal_email.py": 3,
+    "internal_email.py": 5,
     "internal_patreon.py": 2,
     "patreon_webhooks.py": 1,
     "permission_assignments.py": 17,
@@ -191,11 +191,11 @@ def test_route_inventory_matches_source_and_central_indexes():
     }
 
     assert actual == ROUTE_COUNTS
-    assert sum(actual.values()) == 239
+    assert sum(actual.values()) == 242
 
     for index in CENTRAL_INDEXES:
         text = index.read_text(encoding="utf-8")
-        assert re.search(r"\b239\b.*\b27\b|\b27\b.*\b239\b", text, re.DOTALL)
+        assert re.search(r"\b242\b.*\b27\b|\b27\b.*\b242\b", text, re.DOTALL)
         for module, count in ROUTE_COUNTS.items():
             assert re.search(
                 rf"`{re.escape(module)}`[^\n]*\|\s*{count}\s*\|",
@@ -459,7 +459,7 @@ def test_schema_inventory_matches_canonical_sql():
         ),
     }
     assert expected_counts == {
-        "Tables": 91,
+        "Tables": 92,
         "Indexes": 77,
         "Stored Procedures": 338,
         "Functions": 1,

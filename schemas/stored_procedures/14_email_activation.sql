@@ -1837,6 +1837,17 @@ BEGIN
       AND status <> 'expired';
     SET v_idempotency_rows = ROW_COUNT();
 
+    -- An uncertain or still-running delivery needs the original reference.
+    DELETE FROM email_internal_receipts
+    WHERE expires_at <= UTC_TIMESTAMP()
+      AND EXISTS (
+          SELECT 1 FROM email_messages m WHERE m.id=email_internal_receipts.email_message_id
+            AND m.status NOT IN ('pending','processing','retry')
+            AND (m.delivery_phase <> 'uncertain' OR m.reconcile_until <= UTC_TIMESTAMP())
+      )
+    ORDER BY expires_at LIMIT 5000;
+    SET v_idempotency_rows = v_idempotency_rows + ROW_COUNT();
+
     DELETE FROM email_provider_events
     WHERE received_at<=UTC_TIMESTAMP()-INTERVAL 30 DAY ORDER BY received_at LIMIT 5000;
     SET v_event_rows=ROW_COUNT();
@@ -2133,9 +2144,10 @@ CREATE PROCEDURE sp_email_template_save_and_activate(
     IN p_template_code VARCHAR(100),
     IN p_subject_template VARCHAR(255),
     IN p_html_template TEXT,
-    IN p_text_template TEXT
+    IN p_text_template TEXT,
+    IN p_expected_revision INT
 )
-BEGIN
+proc: BEGIN
     DECLARE v_next_version INT DEFAULT 1;
     DECLARE v_revision INT DEFAULT NULL;
 
@@ -2156,6 +2168,12 @@ BEGIN
 
     IF v_revision IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'email template code not found';
+    END IF;
+
+    IF p_expected_revision IS NOT NULL AND v_revision <> p_expected_revision THEN
+        ROLLBACK;
+        SELECT 'revision_conflict' AS request_status;
+        LEAVE proc;
     END IF;
 
     -- Lock existing rows for this code to serialise concurrent saves; the

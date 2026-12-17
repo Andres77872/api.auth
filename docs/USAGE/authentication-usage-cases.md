@@ -357,8 +357,14 @@ These public routes serve the links sent by email. Adding, listing and resending
 - `429 INT_7005` carries `Retry-After` and `error.details.retry_after_seconds`; wait before retrying.
 - An optional `Idempotency-Key` header makes retries safe: a repeat with the same key replays the
   stored `202` without repeating side effects. Malformed keys are ignored.
-- None of these routes creates a session. After a successful activation or reset, send the user to
-  a normal login.
+- None creates a session. A neutral receipt cannot tell the browser whether the password
+  or address changed. Offer sign-in and a check in Profile. If a session is present, recheck
+  that same login with a protected read before retiring it. A new login in another tab or
+  a temporary outage must not trigger logout.
+- The service waits until 50 ms from entry for neutral forgot/verify replies and 200 ms for
+  neutral password-reset replies. The wait is asynchronous and outside password-work slots.
+  These are minimums for common cases. Slower work can exceed them. The public input, origin,
+  capacity and validation failures keep their own status and never confirm private outcomes.
 - Emailed links point at `/auth/email/verify?token=...` and `/auth/password/reset?token=...` on the
   public base URL; the frontend must serve those pages and POST the token here. The link token has
   the form `<lookup_id>.<secret>`. Never log full links or link tokens.
@@ -386,7 +392,7 @@ expire after `EMAIL_ACTIVATION_TOKEN_TTL_SECONDS` (default `86400`).
 
 ### Request a password reset email
 
-`POST /auth/password/forgot` — body `email_or_username`. A missing identifier is the only non-`202` validation error (`400 VAL_3002`).
+`POST /auth/password/forgot` — body `email_or_username`. A missing identifier returns `400 VAL_3002`. An untrusted origin returns `400 VAL_3001` when there is no valid fixed destination. Unavailable origin configuration returns `503 INT_7003`.
 
 ```bash
 curl -s -X POST "$API/auth/password/forgot" \

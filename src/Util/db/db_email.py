@@ -22,7 +22,43 @@ from pymysql import OperationalError
 from pymysql.constants import ER
 
 from src.Util.db_config import get_connection
+from src.Util.email.internal_receipts import InternalOperation, RECEIPT_DAYS
 from src.Util.db_error_wrapper import handle_db_operation
+
+
+# Advertise this contract only after the matching deployment passed preflight.
+EMAIL_GRANT_CONTRACT = "receipts-and-status-v1"
+
+
+def email_contract_ready() -> bool:
+    """Inspect the schema once per process, before advertising or draining the queue."""
+    with get_connection() as con, con.cursor() as cur:
+        try:
+            cur.execute(
+                """SELECT
+                   (SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema=DATABASE() AND table_name='email_messages'
+                      AND column_name IN ('status_revision','status_uncertain','template_revision',
+                                          'template_digest','claim_id','delivery_phase'))=6
+                   AND (SELECT COUNT(*) FROM information_schema.columns
+                        WHERE table_schema=DATABASE() AND table_name='email_internal_receipts'
+                          AND column_name IN ('actor_hash','intent_hash','operation_hash','email_message_id',
+                                              'template_code','expires_at'))=6
+                   AND (SELECT COUNT(*) FROM information_schema.statistics
+                        WHERE table_schema=DATABASE() AND table_name='email_internal_receipts'
+                          AND non_unique=0 AND seq_in_index=1
+                          AND ((index_name='PRIMARY' AND column_name='operation_hash')
+                            OR (index_name='uk_email_internal_message' AND column_name='email_message_id')))=2
+                   AND EXISTS (SELECT 1 FROM information_schema.parameters
+                               WHERE specific_schema=DATABASE()
+                                 AND specific_name='sp_email_template_save_and_activate'
+                                 AND ordinal_position=6 AND parameter_name='p_expected_revision'
+                                 AND parameter_mode='IN' AND data_type='int') AS ready"""
+            )
+            row = cur.fetchone()
+            return bool(row and (row["ready"] if isinstance(row, dict) else row[0]) == 1)
+        finally:
+            con.rollback()
 
 
 GENERIC_PUBLIC_REPLAY_BODY = {
@@ -390,6 +426,35 @@ def resolve_activated_email_identity(*, email_normalized: str) -> dict[str, Any]
     )
 
 
+def _read_internal_receipt(cur, operation: InternalOperation, *, locked=False) -> dict[str, Any] | None:
+    # Return server time even on a miss. Only a writer in this transaction can
+    # see an unbound reservation. The primary key serializes concurrent requests.
+    cur.execute(
+        """SELECT UNIX_TIMESTAMP() AS server_time, r.actor_hash, r.intent_hash,
+                  r.email_message_id, r.template_code,
+                  (r.expires_at <= UTC_TIMESTAMP() AND m.status NOT IN ('pending','processing','retry')
+                   AND (m.delivery_phase <> 'uncertain' OR m.reconcile_until <= UTC_TIMESTAMP())) AS expired
+           FROM (SELECT 1) AS clock_row
+           LEFT JOIN email_internal_receipts r ON r.operation_hash=%s
+           LEFT JOIN email_messages m ON m.id=r.email_message_id""" + (" FOR UPDATE" if locked else ""),
+        (operation.operation_hash,),
+    )
+    row = _fetch_one_dict(cur)
+    if row is None:
+        raise RuntimeError("Email operation clock unavailable")
+    if row["actor_hash"] is not None and not row["email_message_id"] and not locked:
+        raise RuntimeError("Incomplete internal email receipt")
+    return operation.verify(row)
+
+
+def get_internal_receipt(operation: InternalOperation) -> dict[str, Any] | None:
+    with get_connection() as con:
+        try:
+            return _read_internal_receipt(con.cursor(), operation)
+        finally:
+            con.rollback()
+
+
 def enqueue_template_delivery_email(
     *,
     email_message_id: str,
@@ -404,6 +469,7 @@ def enqueue_template_delivery_email(
     render_payload_ciphertext: bytes,
     payload_purge_at: datetime,
     priority: int = 4,
+    operation: InternalOperation | None = None,
 ) -> dict[str, Any] | None:
     """Enqueue a generic template-backed email delivery message.
 
@@ -411,44 +477,80 @@ def enqueue_template_delivery_email(
     auth delivery outbox row using an existing email_messages purpose.
     """
 
+    def _insert(cur):
+        cur.execute(
+            """
+            INSERT INTO email_messages (
+                id, user_id, user_email_id, token_id, purpose, template_code, template_revision,
+                recipient_email, recipient_hash, recipient_masked, provider,
+                provider_idempotency_key, status, priority, attempt_count, max_attempts,
+                next_attempt_at, render_payload_ciphertext, payload_purge_at, created_at, updated_at
+            ) VALUES (
+                %s, NULL, NULL, NULL, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, 'pending', %s, 0, 8,
+                UTC_TIMESTAMP(), %s, %s, UTC_TIMESTAMP(), UTC_TIMESTAMP()
+            )
+            """,
+            [
+                email_message_id,
+                purpose,
+                template_code,
+                expected_revision,
+                recipient_email,
+                recipient_hash,
+                recipient_masked,
+                provider,
+                provider_idempotency_key,
+                int(priority),
+                render_payload_ciphertext,
+                payload_purge_at,
+            ],
+        )
+
     def _operation():
         with get_connection() as con:
-            cur = con.cursor()
-            cur.execute(
-                """
-                INSERT INTO email_messages (
-                    id, user_id, user_email_id, token_id, purpose, template_code, template_revision,
-                    recipient_email, recipient_hash, recipient_masked, provider,
-                    provider_idempotency_key, status, priority, attempt_count, max_attempts,
-                    next_attempt_at, render_payload_ciphertext, payload_purge_at, created_at, updated_at
-                ) VALUES (
-                    %s, NULL, NULL, NULL, %s, %s, %s,
-                    %s, %s, %s, %s,
-                    %s, 'pending', %s, 0, 8,
-                    UTC_TIMESTAMP(), %s, %s, UTC_TIMESTAMP(), UTC_TIMESTAMP()
-                )
-                """,
-                [
-                    email_message_id,
-                    purpose,
-                    template_code,
-                    expected_revision,
-                    recipient_email,
-                    recipient_hash,
-                    recipient_masked,
-                    provider,
-                    provider_idempotency_key,
-                    int(priority),
-                    render_payload_ciphertext,
-                    payload_purge_at,
-                ],
-            )
-            con.commit()
+            try:
+                con.begin()
+                cur = con.cursor()
+                if operation is not None:
+                    if not operation.intent_hash:
+                        raise ValueError("Missing internal email intent")
+                    cur.execute(
+                        """INSERT INTO email_internal_receipts
+                           (operation_hash, actor_hash, intent_hash, template_code, expires_at)
+                           VALUES (%s,%s,%s,%s,DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s DAY))
+                           ON DUPLICATE KEY UPDATE operation_hash=operation_hash""",
+                        (operation.operation_hash, operation.actor_hash, operation.intent_hash,
+                         template_code, RECEIPT_DAYS),
+                    )
+                    prior = _read_internal_receipt(cur, operation, locked=True)
+                    if prior is not None:
+                        con.rollback()
+                        return prior
+
+                _insert(cur)
+                if operation is not None:
+                    cur.execute(
+                        """UPDATE email_internal_receipts SET email_message_id=%s
+                           WHERE operation_hash=%s AND email_message_id IS NULL""",
+                        (email_message_id, operation.operation_hash),
+                    )
+                    if cur.rowcount != 1:
+                        raise RuntimeError("Internal email admission lost its reservation")
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
             return {
                 "email_message_id": email_message_id,
                 "lifecycle_status": "template_email_enqueued",
             }
 
+    # Keyed requests have a dedicated public error vocabulary. Never export
+    # database duplicate-key messages, constraint names or caller input.
+    if operation is not None:
+        return _operation()
     return handle_db_operation(
         _operation,
         error_context=f"enqueue_template_delivery_email(email_message_id={email_message_id})",
@@ -810,6 +912,32 @@ def list_email_delivery_logs(
     )
 
 
+# Bound one indexed outbox read to the maximum Worlds page.
+CREDIT_STATUS_PAGE = 200
+
+
+def credit_notice_statuses(message_ids: list[str]) -> list[dict[str, Any]]:
+    """Expose only the current credit-notice projection, never delivery metadata."""
+    if not 1 <= len(message_ids) <= CREDIT_STATUS_PAGE or len(set(message_ids)) != len(message_ids):
+        raise ValueError("Invalid status batch")
+    markers = ",".join(["%s"] * len(message_ids))
+    with get_connection() as con:
+        try:
+            cur = con.cursor()
+            cur.execute(
+                f"""SELECT id AS email_message_id, purpose, template_code, status,
+                           status_revision AS revision, status_uncertain AS uncertain
+                    FROM email_messages
+                    WHERE id IN ({markers}) AND purpose='delivery_operation'
+                    AND BINARY template_code='email_credit_grant_notification'""", message_ids,
+            )
+            rows = _fetch_all_dicts(cur)
+        finally:
+            con.rollback()
+    requested = set(message_ids)
+    return [{**row, "uncertain": bool(row["uncertain"])} for row in rows if row["email_message_id"] in requested]
+
+
 def get_email_delivery_log(email_message_id: str) -> dict[str, Any] | None:
     """Return one delivery log row without plaintext recipient/body/template vars."""
 
@@ -931,6 +1059,7 @@ __all__ = [
     "enqueue_template_delivery_email",
     "finalize_email_message",
     "get_email_delivery_log",
+    "credit_notice_statuses",
     "get_email_outbox_health",
     "is_recipient_suppressed",
     "list_admin_user_emails",
