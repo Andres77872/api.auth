@@ -305,7 +305,7 @@ def test_webhook_metrics_count_delivery_outcomes(group, real_db_conn, monkeypatc
     from src.Util import system_metrics
 
     monkeypatch.setattr(system_metrics, "get_connection", _tuple_connection)
-    monkeypatch.setattr(system_metrics, "load_stripe_config", lambda: SimpleNamespace(webhooks_enabled=True))
+    monkeypatch.setattr(system_metrics, "load_stripe_config", lambda: SimpleNamespace(billing_enabled=True))
     monkeypatch.setattr(system_metrics.SystemMetrics, "_redis_count_for_prefix", staticmethod(lambda _prefix: {}))
     counters = ("retrying_deliveries", "failed_deliveries_24h", "abandoned_deliveries_24h", "duplicate_events_24h")
     before = system_metrics.SystemMetrics.get_billing_webhook_metrics()
@@ -357,7 +357,6 @@ def webhook(scopes, monkeypatch, real_db_conn):  # noqa: F811
 
     scope = scopes[0]
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setattr(stripe_webhooks, "get_billing_group_by_hash",
                         lambda **_: {"id": scope["group"], "status": "active", "webhooks_enabled": True})
     monkeypatch.setattr(stripe_webhooks, "get_stripe_account_secrets_for_group",

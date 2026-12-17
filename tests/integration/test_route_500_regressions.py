@@ -487,11 +487,7 @@ def billing_enabled(monkeypatch):
         internal_billing, "resolve_user_billing_group",
         lambda **_: {"user_id": "usr-1", "project_id": "prj-1", "billing_group_id": "bg-1"},
     )
-    for name in (
-        "BILLING_ENABLED", "BILLING_S2S_ENABLED", "BILLING_CHECKOUT_ENABLED", "BILLING_PORTAL_ENABLED",
-        "STRIPE_BILLING_ENABLED", "STRIPE_CHECKOUT_ENABLED", "STRIPE_PORTAL_ENABLED",
-    ):
-        monkeypatch.setenv(name, "true")
+    monkeypatch.setenv("BILLING_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", BILLING_TOKEN)
     # An empty allowlist refuses every Checkout/Portal request with 503 before the key is read.
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", "https://app.example.test")

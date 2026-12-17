@@ -4,10 +4,9 @@
 -- Catalog, connections (encrypted credentials), project bindings, URL allow-lists, and
 -- the namespace-aware external-identity procedures used by the shared OAuth pipeline.
 --
--- The provider-keyed procedures in 15_external_accounts.sql are left untouched: Patreon
--- and older callers keep using them, and rows they write get identity_namespace = provider
--- from the insert trigger. The *_external_identity procedures below key on
--- (identity_namespace, provider_sub_hash) instead.
+-- Older callers use 15_external_accounts.sql. The *_external_identity procedures below
+-- key on (identity_namespace, provider_sub_hash). The Patreon namespace is reserved
+-- for the proof and closure transactions in 16_patreon_entitlements.sql.
 --
 -- sp_oauth_connection_get_operational_credentials is SERVER-ONLY and returns ciphertext.
 -- Nothing else selects a ciphertext or HMAC column.
@@ -622,6 +621,9 @@ BEGIN
         RESIGNAL;
     END;
 
+    IF p_provider = 'patreon' OR p_identity_namespace = 'patreon' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon requires a verified link proof';
+    END IF;
     IF NOT EXISTS (
         SELECT 1 FROM oauth_provider_catalog
         WHERE provider_type = p_provider AND status IN ('enabled','degraded') AND link_enabled = TRUE
@@ -705,6 +707,9 @@ CREATE PROCEDURE sp_unlink_external_identity(
     IN p_reason VARCHAR(64)
 )
 BEGIN
+    IF p_provider = 'patreon' OR p_identity_namespace = 'patreon' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Use the dedicated Patreon unlink procedure';
+    END IF;
     -- A namespace ending in ':*' (a multi-tenant connection) unlinks that provider's
     -- identities under the prefix; any other namespace matches exactly.
     UPDATE user_external_accounts
@@ -773,7 +778,7 @@ BEGIN
         RESIGNAL;
     END;
 
-    IF NOT EXISTS (
+    IF p_provider = 'patreon' OR p_identity_namespace = 'patreon' OR NOT EXISTS (
         SELECT 1 FROM oauth_provider_catalog
         WHERE provider_type = p_provider AND status = 'enabled' AND login_enabled = TRUE
     ) THEN

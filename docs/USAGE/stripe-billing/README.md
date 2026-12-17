@@ -12,7 +12,7 @@ Billing never creates sessions or login credentials, and everything is off by de
 | --- | --- |
 | Billing group | The billing unit: one Stripe account, one catalog, one or more projects. A project belongs to at most one active group. Subscriptions are per user and group, so one subscription covers every project in the group; credit purchases stay tied to the project they were bought in |
 | Group credentials | The group's Stripe secret key, webhook secret, and optional portal configuration id, stored encrypted and never returned. Every Stripe call for the group uses them |
-| Capabilities | Per-group switches (`checkout_enabled`, `portal_enabled`, `provisioning_enabled`, `webhooks_enabled`) that work only together with the global flags |
+| Capabilities | Per-group switches (`checkout_enabled`, `portal_enabled`, `provisioning_enabled`, `webhooks_enabled`, `sync_enabled`) that work only while `BILLING_ENABLED`, the one global switch, is on. A change takes effect on the next request |
 | Catalog | Subscription plans and credit packages owned by `api.auth`. Creating or repricing an item creates the Stripe Product and Price. `features` is opaque JSON that consumers interpret |
 | Facts | Normalized subscription status (per user and group) and purchase status (per purchase), written from Stripe webhooks |
 | Opaque refs | `bco-`, `bsub-`, `bpur-`, `bpo-` values returned instead of Stripe ids |
@@ -30,11 +30,12 @@ Full tables: [reference](reference.md#endpoints).
 
 ## Rules and caveats
 
-- Checkout and Portal need both `BILLING_ENABLED` and `STRIPE_BILLING_ENABLED`, plus their own
-  `BILLING_*` and `STRIPE_*` flags and a ready group. Health can report Stripe `ready` while they
-  answer `503` ([feature flags](reference.md#feature-flags)).
-- The S2S routes answer `401` to everything until `BILLING_ENABLED`, `BILLING_S2S_ENABLED`, the
-  bearer token, and `BILLING_ID_HMAC_SECRET` are all set.
+- `BILLING_ENABLED` is the only server switch. Checkout, Portal, provisioning, webhooks, and
+  sync are turned on per billing group ([capabilities](reference.md#capabilities)); the
+  per-capability switches of earlier releases are ignored
+  ([feature flags](reference.md#feature-flags)).
+- The S2S routes answer `401` to everything until `BILLING_ENABLED` is on and the bearer token
+  and `BILLING_ID_HMAC_SECRET` are set.
 - Checkout does not check `price_ref` or the plan labels against the catalog. Consumers must
   take them from the catalog read.
 - Facts change through webhooks and through the sync worker, which fetches the Stripe object

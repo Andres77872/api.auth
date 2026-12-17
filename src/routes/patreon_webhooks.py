@@ -1,11 +1,7 @@
-"""Patreon webhook receiver foundation.
+"""Verify exact webhook bytes, then commit one durable reconciliation request.
 
-Patreon webhooks are an entitlement fast path only.  This module reads exact raw
-request bytes, verifies Patreon's HMAC-MD5 signature before parsing JSON or
-mutating durable state, records local idempotency, classifies complete member
-payloads, and falls back to source-of-truth resync for ambiguous data.
-
-Trace: SDD change ``patreon-account-link`` tasks ``6.1`` through ``6.6``.
+Patreon does not supply a reliable ordering key. Only an authoritative provider
+read may select a level. Webhook payloads never grant or revoke benefits.
 """
 
 from __future__ import annotations
@@ -13,9 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-from dataclasses import asdict, is_dataclass
-from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
@@ -27,14 +21,10 @@ from src.Util.api_audit_logger import APIAuditLogger
 from src.Util.db import db_patreon
 from src.Util.email.route_support import client_ip, user_agent
 from src.Util.error_handler import rate_limit_headers
-from src.Util.patreon import classifier as patreon_classifier
-from src.Util.patreon import sync as patreon_sync
-from src.Util.patreon.catalog import ensure_patreon_catalog_safely
 from src.Util.patreon.config import PatreonConfigError, load_patreon_config
 from src.Util.patreon.rate_limit import PatreonRateLimitExceeded, PatreonRateLimiter
 from src.Util.patreon.security import (
     compute_patreon_delivery_hash,
-    fingerprint_from_digest,
     hash_patreon_identifier,
     raw_body_sha256,
     sanitize_patreon_log_value,
@@ -46,12 +36,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Patreon Webhooks"])
 
-# Test/integration seams.  They default to the real Phase 3/4 helpers without
-# creating Redis/DB/provider side effects at import time.
 rate_limiter = None
-classify_patreon_member = patreon_classifier.classify_patreon_entitlement
-enqueue_member_resync = patreon_sync.enqueue_member_resync
-enqueue_resync = enqueue_member_resync
 
 _WEBHOOK_PATH = constants.PATREON_WEBHOOK_ROUTE
 _WEBHOOK_METHOD = "POST"
@@ -82,24 +67,6 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
-
-
-def _plain_mapping(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, Mapping):
-        return {str(key): item for key, item in value.items()}
-    if is_dataclass(value):
-        return {str(key): item for key, item in asdict(value).items()}
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        try:
-            dumped = model_dump()
-        except Exception:
-            dumped = None
-        if isinstance(dumped, Mapping):
-            return {str(key): item for key, item in dumped.items()}
-    return {}
 
 
 def _string_field(value: Any, *names: str, default: str | None = None) -> str | None:
@@ -243,28 +210,6 @@ def _relationship_id(member: Mapping[str, Any] | None, name: str) -> str | None:
     return None
 
 
-def _relationship_present(member: Mapping[str, Any] | None, name: str) -> bool:
-    relationship = _relationships(member).get(name)
-    return isinstance(relationship, Mapping) and "data" in relationship
-
-
-def _payload_for_single_member(payload: Mapping[str, Any], member: Mapping[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = {"data": [member]}
-    included = payload.get("included")
-    if isinstance(included, list):
-        result["included"] = included
-    return result
-
-
-def _member_complete_for_webhook(member: Mapping[str, Any] | None) -> bool:
-    return bool(
-        _string_field(member, "id")
-        and _relationship_id(member, "user")
-        and _relationship_id(member, "campaign")
-        and _relationship_present(member, "currently_entitled_tiers")
-    )
-
-
 def _config_secret(config: Any, *names: str) -> str | None:
     for name in names:
         value = _string_field(config, name)
@@ -281,32 +226,7 @@ def _hash_identifier_or_none(
 ) -> bytes | None:
     if not raw_id or not secret:
         return None
-    try:
-        return hash_patreon_identifier(raw_id=raw_id, kind=kind, pepper=secret)
-    except Exception:
-        return None
-
-
-def _fingerprint_or_none(digest: bytes | None) -> str | None:
-    if not digest:
-        return None
-    try:
-        return fingerprint_from_digest(digest)
-    except Exception:
-        return None
-
-
-def _campaign_db_id_from_hash(campaign_hash: bytes | None) -> str | None:
-    fingerprint = _fingerprint_or_none(campaign_hash)
-    return f"pcamp-{fingerprint}" if fingerprint else None
-
-
-def _membership_id_from_hashes(campaign_hash: bytes | None, member_hash: bytes | None) -> str | None:
-    campaign_fp = _fingerprint_or_none(campaign_hash)
-    member_fp = _fingerprint_or_none(member_hash)
-    if not campaign_fp or not member_fp:
-        return None
-    return f"pmem-{campaign_fp}-{member_fp}"
+    return hash_patreon_identifier(raw_id=raw_id, kind=kind, pepper=secret)
 
 
 def _delivery_hash_material(
@@ -327,39 +247,6 @@ def _delivery_hash_material(
         member_reference=member_reference,
         campaign_id=campaign_reference,
         pepper=_config_secret(config, "webhook_delivery_hash_pepper"),
-    )
-
-
-async def _call_record_delivery(**kwargs: Any) -> Mapping[str, Any] | None:
-    return await _maybe_await(db_patreon.record_patreon_webhook_delivery(**kwargs))
-
-
-def _delivery_is_duplicate(row: Mapping[str, Any] | None) -> bool:
-    item = _plain_mapping(row)
-    status = (_string_field(item, "delivery_status", "status", default="") or "").lower()
-    return bool(item.get("duplicate") or status in {"duplicate", "replay", "replayed"})
-
-
-async def _record_delivery_ledger(
-    *,
-    event_type: str,
-    raw_body: bytes,
-    member_hash: bytes | None,
-    campaign_hash: bytes | None,
-    delivery_hash: bytes,
-    status: str,
-    reason: str,
-) -> Mapping[str, Any] | None:
-    return await _call_record_delivery(
-        delivery_id=f"pwhd-{uuid4().hex}",
-        delivery_hash=delivery_hash,
-        event_type=event_type,
-        member_id_hash=member_hash,
-        campaign_id_hash=campaign_hash,
-        raw_body_sha256=raw_body_sha256(raw_body),
-        signature_valid=True,
-        status=status,
-        sanitized_metadata={"route": _WEBHOOK_PATH, "reason": reason},
     )
 
 
@@ -518,355 +405,6 @@ async def _signature_failure_response(
     )
 
 
-def _classification_mapping(value: Any) -> dict[str, Any]:
-    if isinstance(value, patreon_classifier.PatreonClassificationResult):
-        return asdict(value)
-    return _plain_mapping(value)
-
-
-def _classification_result_from(value: Any, *, source: str, is_complete: bool) -> patreon_classifier.PatreonClassificationResult:
-    if isinstance(value, patreon_classifier.PatreonClassificationResult):
-        return value
-    item = _classification_mapping(value)
-    reasons_value = item.get("reasons")
-    if isinstance(reasons_value, str):
-        reasons = (reasons_value,)
-    elif isinstance(reasons_value, Sequence) and not isinstance(reasons_value, (str, bytes, bytearray)):
-        reasons = tuple(str(reason) for reason in reasons_value if str(reason or "").strip())
-    else:
-        reason = _string_field(item, "reason")
-        reasons = (reason,) if reason else ()
-    tier_map_miss = bool(item.get("tier_map_miss") or item.get("unknown_tier") or "tier_map_miss" in reasons)
-    status = str(item.get("status") or constants.PATREON_ENTITLEMENT_STATUS_PENDING).strip().lower()
-    if status not in constants.PATREON_SAFE_ENTITLEMENT_STATUSES:
-        status = constants.PATREON_ENTITLEMENT_STATUS_PENDING
-    return patreon_classifier.PatreonClassificationResult(
-        external_source=item.get("external_source") or constants.PATREON_PROVIDER_NAME,
-        status=status,
-        plan_code=str(item.get("plan_code") or "free"),
-        tier_code=item.get("tier_code"),
-        tier_name=item.get("tier_name"),
-        link_status=str(item.get("link_status") or constants.PATREON_LINK_STATUS_LINKED),
-        next_renewal_at=item.get("next_renewal_at"),
-        grace_period_until=item.get("grace_period_until"),
-        last_synced_at=item.get("last_synced_at"),
-        stale_after=item.get("stale_after"),
-        classification_version=_safe_int(item.get("classification_version"), constants.PATREON_DEFAULT_CONTRACT_VERSION),
-        source=source,
-        is_complete=bool(item.get("is_complete", is_complete)),
-        resync_required=bool(item.get("resync_required") or tier_map_miss),
-        tier_map_miss=tier_map_miss,
-        unknown_tier=bool(item.get("unknown_tier") or tier_map_miss),
-        downgrade_applied=bool(item.get("downgrade_applied")),
-        reasons=reasons,
-    )
-
-
-async def _classify_payload(
-    *,
-    payload: Mapping[str, Any],
-    config: Any,
-    is_complete: bool,
-    current_snapshot: Mapping[str, Any] | None,
-) -> patreon_classifier.PatreonClassificationResult:
-    kwargs = {
-        "patreon_payload": payload,
-        "tier_map": patreon_sync.tier_map_from_config(config),
-        "now": datetime.now(timezone.utc).replace(microsecond=0),
-        "source": constants.PATREON_SYNC_SOURCE_WEBHOOK,
-        "is_complete": is_complete,
-        "current_snapshot": current_snapshot or {},
-        "stale_after_seconds": _safe_int(
-            getattr(config, "sync_stale_after_seconds", None),
-            constants.DEFAULT_PATREON_SYNC_STALE_AFTER_SECONDS,
-        ),
-    }
-    result = await _maybe_await(classify_patreon_member(**kwargs))
-    return _classification_result_from(
-        result,
-        source=constants.PATREON_SYNC_SOURCE_WEBHOOK,
-        is_complete=is_complete,
-    )
-
-
-def _parse_datetime(value: Any) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
-
-
-def _should_resync_instead_of_commit(
-    *,
-    event_type: str,
-    classification: patreon_classifier.PatreonClassificationResult,
-    is_complete: bool,
-) -> tuple[bool, str]:
-    """Decide whether a verified delivery is applied directly or via a resync.
-
-    A complete, signed member document is Patreon's own statement of the member's
-    current state, so it is applied directly, downgrades included; that is what
-    makes cancellations and declines take effect without waiting for a sweep.
-    Patreon sends no event timestamp, so ordering cannot be judged per delivery;
-    the scheduled sweep is what corrects a late redelivery. Partial payloads,
-    deletes and unmapped tiers go through a source-of-truth read instead.
-    """
-
-    if not is_complete or not classification.is_complete:
-        return True, "partial_payload_resync_required"
-    if event_type.endswith(":delete"):
-        return True, "delete_event_requires_source_of_truth_resync"
-    if classification.tier_map_miss or classification.unknown_tier:
-        return True, "tier_map_miss_resync_required"
-    if classification.resync_required:
-        return True, "classifier_requested_resync"
-    return False, "complete_verified_payload"
-
-
-async def _resolve_link_by_provider_hash(provider_sub_hash: bytes) -> Mapping[str, Any] | None:
-    return await _maybe_await(db_patreon.get_patreon_link_by_provider_sub_hash(provider_sub_hash=provider_sub_hash))
-
-
-async def _current_snapshot_for_user(user_hash: str | None) -> Mapping[str, Any] | None:
-    if not user_hash:
-        return None
-    try:
-        row = await _maybe_await(db_patreon.get_entitlement_by_user_hash(user_hash))
-    except Exception:
-        return None
-    return _plain_mapping(row) or None
-
-
-async def _enqueue_member_source_of_truth_resync(
-    *,
-    raw_member_id: str | None,
-    campaign_db_id: str | None,
-    member_hash: bytes | None,
-    user_id: str | None,
-    config: Any,
-    reason: str,
-) -> bool:
-    if not raw_member_id and member_hash is None and not user_id:
-        return False
-    try:
-        await _maybe_await(
-            enqueue_member_resync(
-                campaign_id=campaign_db_id,
-                user_id=user_id,
-                member_id_hash=member_hash,
-                raw_member_id=raw_member_id if member_hash is None else None,
-                config=config,
-                id_hmac_secret=_config_secret(config, "id_hmac_secret", "provider_sub_pepper"),
-                job_type=patreon_sync.JOB_TYPE_WEBHOOK_RESYNC,
-                source=constants.PATREON_SYNC_SOURCE_WEBHOOK,
-                sanitized_metadata={"reason": reason, "route": _WEBHOOK_PATH},
-                db_module=db_patreon,
-            )
-        )
-        return True
-    except Exception as exc:
-        logger.debug("Patreon webhook resync enqueue failed: %s", type(exc).__name__)
-        return False
-
-
-async def _persist_classification(
-    *,
-    payload: Mapping[str, Any],
-    member: Mapping[str, Any],
-    classification: patreon_classifier.PatreonClassificationResult,
-    link_row: Mapping[str, Any],
-    campaign_db_id: str,
-    membership_id: str,
-    id_secret: str,
-    config: Any,
-) -> None:
-    user_id = _string_field(link_row, "user_id", "id")
-    external_account_id = _string_field(link_row, "external_account_id")
-    if not user_id or not external_account_id:
-        raise RuntimeError("Patreon webhook link resolver returned incomplete server-side link context")
-    persistence = patreon_sync.PatreonMemberPersistenceContext(
-        user_id=user_id,
-        external_account_id=external_account_id,
-        membership_id=membership_id,
-        campaign_db_id=campaign_db_id,
-        id_hmac_secret=id_secret,
-        safe_metadata={"source": "patreon_webhook", "reason": "verified_webhook"},
-    )
-    patreon_sync.persist_member_classification(
-        patreon_payload=payload,
-        classification_result=classification,
-        persistence=persistence,
-        config=config,
-        db_module=db_patreon,
-        now=datetime.now(timezone.utc).replace(microsecond=0),
-        source=constants.PATREON_SYNC_SOURCE_WEBHOOK,
-    )
-
-
-async def _process_verified_member_payload(
-    *,
-    request: Request,
-    event_type: str,
-    payload: Mapping[str, Any],
-    member: Mapping[str, Any],
-    config: Any,
-    raw_member_id: str | None,
-    raw_campaign_id: str | None,
-    raw_user_id: str | None,
-    member_hash: bytes | None,
-    campaign_hash: bytes | None,
-) -> str:
-    """Apply one verified member delivery; returns the ledger outcome."""
-
-    is_complete = _member_complete_for_webhook(member)
-    provider_secret = _config_secret(config, "provider_sub_pepper")
-    id_secret = _config_secret(config, "id_hmac_secret", "provider_sub_pepper")
-    provider_sub_hash = _hash_identifier_or_none(raw_id=raw_user_id, kind="user", secret=provider_secret)
-    campaign_db_id = _campaign_db_id_from_hash(campaign_hash)
-    membership_id = _membership_id_from_hashes(campaign_hash, member_hash)
-
-    link_row = await _resolve_link_by_provider_hash(provider_sub_hash) if provider_sub_hash else None
-    current_snapshot = await _current_snapshot_for_user(_string_field(link_row, "user_hash")) if link_row else None
-    member_payload = _payload_for_single_member(payload, member)
-
-    classification = await _classify_payload(
-        payload=member_payload,
-        config=config,
-        is_complete=is_complete,
-        current_snapshot=current_snapshot,
-    )
-    should_resync, reason = _should_resync_instead_of_commit(
-        event_type=event_type,
-        classification=classification,
-        is_complete=is_complete,
-    )
-
-    if not link_row:
-        # Nobody linked this Patreon user: there is no entitlement to update, and a
-        # resync would only page through the whole campaign for nothing. If the
-        # user links later, the confirm step reads their membership directly.
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_RECEIVED,
-            event="webhook_ignored",
-            outcome="member_not_linked",
-            request=request,
-            status_code=200,
-            reason="member_not_linked",
-            details={"event_type": event_type, "is_complete": is_complete},
-        )
-        return "ignored"
-
-    if not campaign_db_id or not membership_id or not id_secret:
-        reason = "incomplete_server_context_resync_required"
-        resync_enqueued = await _enqueue_member_source_of_truth_resync(
-            raw_member_id=raw_member_id,
-            campaign_db_id=campaign_db_id,
-            member_hash=member_hash,
-            user_id=_string_field(link_row, "user_id", "id"),
-            config=config,
-            reason=reason,
-        )
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_RECEIVED,
-            event="webhook_received",
-            outcome="resync_enqueued" if resync_enqueued else "resync_unavailable",
-            request=request,
-            status_code=200,
-            reason=reason,
-            details={
-                "event_type": event_type,
-                "is_complete": is_complete,
-                "classification_status": classification.status,
-                "resync_enqueued": resync_enqueued,
-                "tier_map_miss": classification.tier_map_miss,
-                "unknown_tier": classification.unknown_tier,
-            },
-        )
-        return "processed"
-
-    if should_resync:
-        resync_enqueued = await _enqueue_member_source_of_truth_resync(
-            raw_member_id=raw_member_id,
-            campaign_db_id=campaign_db_id,
-            member_hash=member_hash,
-            user_id=_string_field(link_row, "user_id", "id"),
-            config=config,
-            reason=reason,
-        )
-        activity_type = ActivityType.PATREON_TIER_MAP_MISS if classification.tier_map_miss else ActivityType.PATREON_WEBHOOK_RECEIVED
-        await record_patreon_webhook_activity(
-            activity_type,
-            event="webhook_resync_required",
-            outcome="resync_enqueued" if resync_enqueued else "resync_unavailable",
-            request=request,
-            status_code=200,
-            reason=reason,
-            details={
-                "event_type": event_type,
-                "is_complete": is_complete,
-                "classification_status": classification.status,
-                "resync_enqueued": resync_enqueued,
-                "tier_map_miss": classification.tier_map_miss,
-                "unknown_tier": classification.unknown_tier,
-            },
-        )
-        return "processed"
-
-    # The membership row created/updated below references its campaign row.
-    ensure_patreon_catalog_safely(config)
-    await _maybe_await(
-        _persist_classification(
-            payload=member_payload,
-            member=member,
-            classification=classification,
-            link_row=link_row,
-            campaign_db_id=campaign_db_id,
-            membership_id=membership_id,
-            id_secret=id_secret,
-            config=config,
-        )
-    )
-    await record_patreon_webhook_activity(
-        ActivityType.PATREON_ENTITLEMENT_CHANGED,
-        event="webhook_processed",
-        outcome="snapshot_upserted",
-        request=request,
-        status_code=200,
-        reason=reason,
-        details={
-            "event_type": event_type,
-            "is_complete": is_complete,
-            "classification_status": classification.status,
-            "tier_map_miss": classification.tier_map_miss,
-            "unknown_tier": classification.unknown_tier,
-        },
-    )
-    return "processed"
-
-
-async def _mark_delivery(delivery_row: Mapping[str, Any] | None, status: str) -> None:
-    """Record the delivery's outcome in the ledger; best effort, never raises."""
-
-    delivery_id = _string_field(_plain_mapping(delivery_row), "delivery_id")
-    method = getattr(db_patreon, "mark_patreon_webhook_delivery", None)
-    if not delivery_id or not callable(method):
-        return
-    try:
-        await _maybe_await(method(delivery_id=delivery_id, status=status))
-    except Exception as exc:
-        logger.debug("Patreon webhook delivery ledger update failed: %s", type(exc).__name__)
-
-
 @router.post(
     _WEBHOOK_PATH,
     status_code=200,
@@ -874,8 +412,7 @@ async def _mark_delivery(delivery_row: Mapping[str, Any] | None, status: str) ->
         401: {"description": "`X-Patreon-Signature` is missing or does not match the raw body."},
         429: {"description": "Too many signature failures from this client; see `Retry-After`."},
         500: {"description": (
-            "The verified delivery could not be recorded (safe to redeliver) or failed after it was "
-            "recorded (a source-of-truth resync is queued instead)."
+            "No durable outcome was confirmed. Retry the delivery."
         )},
         503: {"description": "Patreon webhooks are disabled or no webhook secret is configured."},
     },
@@ -894,26 +431,17 @@ async def _mark_delivery(delivery_row: Mapping[str, Any] | None, status: str) ->
     },
 )
 async def receive_patreon_webhook(request: Request) -> JSONResponse:
-    """Receive a signed Patreon webhook delivery and apply it to Patreon entitlement snapshots.
+    """Schedule reconciliation of a signed Patreon member notification.
 
-    Webhooks are an entitlement fast path only; they never require or create a local session.
-
-    **Auth:** no bearer token or cookie. Each delivery must carry `X-Patreon-Signature`, the hex
-    HMAC-MD5 of the exact raw request body keyed with the configured Patreon webhook secret.
-    `X-Patreon-Event` names the event (for example `members:pledge:update`); by default only the
-    `members:*` and `members:pledge:*` create/update/delete events are processed.
-
-    **Request:** the raw JSON event body as delivered by Patreon.
-
-    **Responses:** bodies are generic and never echo provider data.
-    - `200` `{"success": true, "status": "accepted"}` for every verified delivery. That includes
-      events outside the allow-list (recorded as ignored), duplicate deliveries (not reprocessed),
-      and payloads that trigger a source-of-truth resync instead of a direct update (partial or
-      invalid payloads, unknown members or tiers, deletes, out-of-order events, downgrades).
-    - `401` missing or invalid signature; `429` too many signature failures (`Retry-After`).
-    - `503` webhooks disabled or no webhook secret configured.
-    - `500` the delivery could not be recorded (safe to redeliver), or processing failed after it
-      was recorded (a source-of-truth resync is queued instead).
+    The exact raw bytes must match the HMAC-MD5 in `X-Patreon-Signature`.
+    The event in `X-Patreon-Event` selects supported member and pledge events.
+    No bearer, cookie or session is used. A verified delivery returns `200`
+    only after persisting a job, merging it with an existing job, recording
+    an ignored event, or finding an already committed duplicate. A pending
+    update can leave a historical tier visible until the worker reconciles.
+    A paused worker delays publication. Unconfirmed storage returns `500`
+    for redelivery. Invalid signatures receive `401` or `429` and an unavailable
+    receiver returns `503`.
     """
 
     raw_body = await request.body()
@@ -935,147 +463,49 @@ async def receive_patreon_webhook(request: Request) -> JSONResponse:
     ):
         return await _signature_failure_response(request=request, event_type=event_type)
 
-    if not _event_allowed(config, event_type):
-        # Signature is valid, so recording an ignored delivery is safe.  Do not
-        # parse or trust unsupported payloads for entitlement mutation.
-        delivery_hash = compute_patreon_delivery_hash(
-            event_type=event_type,
-            raw_body=raw_body,
-            member_reference="unsupported",
-            pepper=_config_secret(config, "webhook_delivery_hash_pepper"),
-        )
-        try:
-            await _record_delivery_ledger(
-                event_type=event_type,
-                raw_body=raw_body,
-                member_hash=None,
-                campaign_hash=None,
-                delivery_hash=delivery_hash,
-                status="ignored",
-                reason="unsupported_event",
-            )
-        except Exception as exc:
-            logger.debug("Patreon unsupported webhook delivery ledger write failed: %s", type(exc).__name__)
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_RECEIVED,
-            event="webhook_ignored",
-            outcome="unsupported_event",
-            request=request,
-            status_code=200,
-            reason="unsupported_event",
-            details={"event_type": event_type, "allowed_event": False},
-        )
-        return _webhook_json_response(status_code=200)
-
-    payload = _parse_json_after_verification(raw_body)
-    member = _payload_member(payload)
+    allowed = _event_allowed(config, event_type)
+    member = _payload_member(_parse_json_after_verification(raw_body)) if allowed else None
     raw_member_id = _string_field(member, "id")
     raw_campaign_id = _relationship_id(member, "campaign")
     raw_user_id = _relationship_id(member, "user")
+    campaigns = getattr(config, "campaign_ids", ())
+    if raw_campaign_id and campaigns and raw_campaign_id not in campaigns:
+        allowed = False
 
     id_secret = _config_secret(config, "id_hmac_secret", "provider_sub_pepper")
-    member_hash = _hash_identifier_or_none(raw_id=raw_member_id, kind="member", secret=id_secret)
-    campaign_hash = _hash_identifier_or_none(raw_id=raw_campaign_id, kind="campaign", secret=id_secret)
-    delivery_hash = _delivery_hash_material(
-        event_type=event_type,
-        raw_body=raw_body,
-        raw_member_id=raw_member_id,
-        raw_campaign_id=raw_campaign_id,
-        member_hash=member_hash,
-        campaign_hash=campaign_hash,
-        config=config,
+    provider_secret = _config_secret(config, "provider_sub_pepper")
+    if allowed and (not id_secret or not provider_secret):
+        return _webhook_json_response(status_code=503, message=_GENERIC_UNAVAILABLE_MESSAGE)
+    try:
+        member_hash = _hash_identifier_or_none(raw_id=raw_member_id, kind="member", secret=id_secret)
+        campaign_hash = _hash_identifier_or_none(raw_id=raw_campaign_id, kind="campaign", secret=id_secret)
+        subject_hash = _hash_identifier_or_none(raw_id=raw_user_id, kind="user", secret=provider_secret)
+        delivery_hash = _delivery_hash_material(
+            event_type=event_type, raw_body=raw_body, raw_member_id=raw_member_id,
+            raw_campaign_id=raw_campaign_id, member_hash=member_hash, campaign_hash=campaign_hash, config=config,
+        )
+        row = await _maybe_await(db_patreon.accept_patreon_webhook(
+            delivery_id=f"pwhd-{uuid4().hex}", delivery_hash=delivery_hash,
+            event_type=event_type, member_id_hash=member_hash, campaign_id_hash=campaign_hash,
+            raw_body_sha256=raw_body_sha256(raw_body), provider_sub_hash=subject_hash, allowed=allowed,
+            retention_days=getattr(config, "webhook_delivery_retention_days", 90),
+            max_attempts=getattr(config, "sync_max_attempts", constants.DEFAULT_PATREON_SYNC_MAX_ATTEMPTS),
+        ))
+        outcome = row["delivery_status"]
+        if outcome not in {"processed", "ignored", "replay"}:
+            raise ValueError("Incomplete Patreon receipt")
+    except Exception:
+        logger.warning("Patreon webhook reconciliation was not committed")
+        return _webhook_json_response(status_code=500, message=_GENERIC_RETRY_MESSAGE)
+
+    duplicate = outcome == "replay"
+    await record_patreon_webhook_activity(
+        ActivityType.PATREON_WEBHOOK_REPLAY_IGNORED if duplicate else ActivityType.PATREON_WEBHOOK_RECEIVED,
+        event="webhook_replay_ignored" if duplicate else "webhook_received",
+        outcome=outcome, request=request, reason=row.get("reason") or outcome,
+        details={"event_type": event_type, "allowed_event": allowed, "duplicate": duplicate,
+                 "resync_enqueued": outcome == "processed"},
     )
-
-    try:
-        delivery_row = await _record_delivery_ledger(
-            event_type=event_type,
-            raw_body=raw_body,
-            member_hash=member_hash,
-            campaign_hash=campaign_hash,
-            delivery_hash=delivery_hash,
-            status="received",
-            reason="verified",
-        )
-    except Exception:
-        logger.warning("Patreon webhook delivery could not be recorded; returning retryable response")
-        return _webhook_json_response(status_code=500, message=_GENERIC_RETRY_MESSAGE)
-
-    if _delivery_is_duplicate(delivery_row):
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_REPLAY_IGNORED,
-            event="webhook_replay_ignored",
-            outcome="duplicate",
-            request=request,
-            status_code=200,
-            reason="duplicate_delivery",
-            details={"event_type": event_type, "duplicate": True},
-        )
-        return _webhook_json_response(status_code=200)
-
-    if payload is None or member is None:
-        resync_enqueued = await _enqueue_member_source_of_truth_resync(
-            raw_member_id=raw_member_id,
-            campaign_db_id=_campaign_db_id_from_hash(campaign_hash),
-            member_hash=member_hash,
-            user_id=None,
-            config=config,
-            reason="invalid_or_missing_member_payload",
-        )
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_RECEIVED,
-            event="webhook_resync_required",
-            outcome="invalid_payload",
-            request=request,
-            status_code=200,
-            reason="invalid_or_missing_member_payload",
-            details={"event_type": event_type, "is_complete": False, "resync_enqueued": resync_enqueued},
-        )
-        await _mark_delivery(delivery_row, "processed" if resync_enqueued else "ignored")
-        return _webhook_json_response(status_code=200)
-
-    try:
-        outcome = await _process_verified_member_payload(
-            request=request,
-            event_type=event_type,
-            payload=payload,
-            member=member,
-            config=config,
-            raw_member_id=raw_member_id,
-            raw_campaign_id=raw_campaign_id,
-            raw_user_id=raw_user_id,
-            member_hash=member_hash,
-            campaign_hash=campaign_hash,
-        )
-    except Exception:
-        logger.warning("Patreon webhook processing failed after verification")
-        resync_enqueued = await _enqueue_member_source_of_truth_resync(
-            raw_member_id=raw_member_id,
-            campaign_db_id=_campaign_db_id_from_hash(campaign_hash),
-            member_hash=member_hash,
-            user_id=None,
-            config=config,
-            reason="processing_failed_after_delivery_ledger",
-        )
-        # With a resync queued the entitlement is corrected from the source of truth,
-        # so the delivery is acknowledged: repeated non-2xx answers make Patreon pause
-        # the whole webhook. Only when nothing could be queued is Patreon asked to
-        # redeliver (the ledger lets a failed delivery be processed again).
-        status_code = 200 if resync_enqueued else 500
-        await record_patreon_webhook_activity(
-            ActivityType.PATREON_WEBHOOK_RECEIVED,
-            event="webhook_processing_failed",
-            outcome="resync_enqueued" if resync_enqueued else "resync_unavailable",
-            request=request,
-            status_code=status_code,
-            reason="processing_failed_after_delivery_ledger",
-            details={"event_type": event_type, "resync_enqueued": resync_enqueued},
-        )
-        await _mark_delivery(delivery_row, "failed")
-        if resync_enqueued:
-            return _webhook_json_response(status_code=200)
-        return _webhook_json_response(status_code=500, message=_GENERIC_RETRY_MESSAGE)
-
-    await _mark_delivery(delivery_row, outcome)
     return _webhook_json_response(status_code=200)
 
 

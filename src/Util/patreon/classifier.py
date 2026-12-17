@@ -84,6 +84,7 @@ class MemberObservation:
     grace_period_until: str | None = None
     has_campaign_relationship: bool = False
     has_tiers_relationship: bool = False
+    free_membership: bool = False
 
     @property
     def complete_for_classification(self) -> bool:
@@ -117,6 +118,8 @@ class PatreonClassificationResult:
     observed_mapped_tiers: int = 0
     observed_unmapped_tiers: int = 0
     observed_ignored_campaigns: int = 0
+    # Internal index in the supplied member list, deliberately outside SAFE_ENTITLEMENT_FIELDS.
+    selected_member_index: int | None = field(default=None, repr=False)
 
     def to_safe_dict(self) -> dict[str, Any]:
         """Return only fields allowed for S2S/client-visible projection."""
@@ -259,6 +262,7 @@ def classify_patreon_entitlement(
         return PatreonClassificationResult(
             external_source=constants.PATREON_PROVIDER_NAME,
             status=constants.PATREON_ENTITLEMENT_STATUS_ACTIVE,
+            selected_member_index=observations.index(selected_observation),
             plan_code=selected.plan_code,
             tier_code=selected.tier_code,
             tier_name=selected.tier_name,
@@ -309,9 +313,12 @@ def classify_patreon_entitlement(
     # to free/former.  This path is intentionally unreachable for partial
     # webhook/delete payloads because those return earlier via preservation.
     current_was_paid = _snapshot_has_paid_plan(current)
+    free_index = next((i for i, item in enumerate(observations) if item.free_membership), None)
     return PatreonClassificationResult(
         external_source=constants.PATREON_PROVIDER_NAME,
-        status=constants.PATREON_ENTITLEMENT_STATUS_FORMER,
+        status=(constants.PATREON_ENTITLEMENT_STATUS_FREE if free_index is not None
+                else constants.PATREON_ENTITLEMENT_STATUS_FORMER),
+        selected_member_index=free_index,
         plan_code="free",
         tier_code=None,
         tier_name=None,
@@ -521,6 +528,9 @@ def _observation_from_member(member: Mapping[str, Any]) -> MemberObservation:
         grace_period_until=grace_period_until,
         has_campaign_relationship=has_campaign,
         has_tiers_relationship=has_tiers,
+        free_membership=("patron_status" in attributes and patron_status is None
+                         and type(attributes.get("currently_entitled_amount_cents")) is int
+                         and attributes.get("currently_entitled_amount_cents") == 0),
     )
 
 
@@ -619,6 +629,7 @@ def _select_highest_priority(
             item[0].tier_code,
             item[0].tier_name or "",
             item[1].next_renewal_at or "",
+            item[1].campaign_key or "",
         ),
     )
 

@@ -47,7 +47,8 @@ OPENAPI_TAGS: List[Dict[str, str]] = [
     {
         "name": "Patreon Link",
         "description": (
-            "Link a Patreon account to an existing local user as entitlement proof. "
+            "One link and one normalized tier per local user across projects. "
+            "Each project decides benefits from the holder's current status. "
             "Patreon never signs a user in: these routes require an access token (request, "
             "confirm, and unlink also a recent authentication) and never issue sessions, "
             "cookies, or API keys."
@@ -145,7 +146,7 @@ OPENAPI_TAGS: List[Dict[str, str]] = [
     },
     {
         "name": "Patreon Webhooks",
-        "description": "Raw Patreon webhook intake, verified against the Patreon signature header.",
+        "description": "Signed notifications request durable reconciliation. The worker verifies the current tier.",
     },
     {
         "name": "Admin - Email Templates",
@@ -187,7 +188,7 @@ OPENAPI_TAGS: List[Dict[str, str]] = [
 # ReDoc sidebar grouping. Every tag above must appear in exactly one group,
 # because ReDoc hides tags that belong to no group.
 OPENAPI_TAG_GROUPS: List[Dict[str, Any]] = [
-    {"name": "Sign-in", "tags": ["Authentication", "OAuth", "MCP connections", "Patreon Link"]},
+    {"name": "Sign-in", "tags": ["Authentication", "OAuth", "MCP connections"]},
     {
         "name": "Users and Access",
         "tags": [
@@ -203,7 +204,7 @@ OPENAPI_TAG_GROUPS: List[Dict[str, Any]] = [
         ],
     },
     {"name": "Billing", "tags": ["Admin - Billing", "Billing Internal", "Stripe Webhooks"]},
-    {"name": "Integrations", "tags": ["Admin - OAuth", "MCP administration", "Admin - Patreon", "Patreon Internal", "Patreon Webhooks"]},
+    {"name": "Integrations", "tags": ["Admin - OAuth", "MCP administration", "Patreon Link", "Admin - Patreon", "Patreon Internal", "Patreon Webhooks"]},
     {"name": "Email", "tags": ["Admin - Email Templates", "Internal Email", "Email Webhooks"]},
     {
         "name": "Operations",

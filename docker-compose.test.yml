@@ -159,15 +159,6 @@ services:
       RUN_PATREON_LOCAL_E2E: "false"
       RUN_PATREON_E2E: "false"
       BILLING_ENABLED: "false"
-      BILLING_S2S_ENABLED: "false"
-      BILLING_CHECKOUT_ENABLED: "false"
-      BILLING_PORTAL_ENABLED: "false"
-      BILLING_SYNC_ENABLED: "false"
-      STRIPE_BILLING_ENABLED: "false"
-      STRIPE_WEBHOOKS_ENABLED: "false"
-      STRIPE_CHECKOUT_ENABLED: "false"
-      STRIPE_PORTAL_ENABLED: "false"
-      STRIPE_SYNC_ENABLED: "false"
       RUN_STRIPE_E2E: "false"
     working_dir: /workspace
     volumes:

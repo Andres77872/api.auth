@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Dict, List, Literal, Mapping, Optional
 
-from fastapi import APIRouter, Body, Depends, Path, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util import auth_constants as constants
@@ -84,7 +84,10 @@ _SECRET_ENV_NAME_FRAGMENTS = (
 
 
 # OpenAPI notes shared by every route below (descriptions only).
-_ROOT_ONLY_403 = {403: {"description": "The caller is not a root user."}}
+_ROOT_AUTH_ERRORS = {
+    401: {"description": "A valid access session is required."},
+    403: {"description": "The caller is not a root user."},
+}
 _LIMIT_DESCRIPTION = "Page size (1-500)."
 _OFFSET_DESCRIPTION = "Number of rows to skip."
 _USER_HASH_PATH = Path(
@@ -172,7 +175,7 @@ def _admin_list_response(model: Any) -> Dict[str, Any]:
     return _sanitize_patreon_admin_value(model.model_dump_safe(mode="json"))
 
 
-@router.get("/status", responses=_ROOT_ONLY_403)
+@router.get("/status", responses=_ROOT_AUTH_ERRORS)
 @log_and_handle_errors(
     operation_name="get_admin_patreon_status",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -189,8 +192,11 @@ async def get_admin_patreon_status(
 
     **Responses:** `200` with overall `status` (`healthy`, `degraded`, `disabled` or `unknown`),
     `generated_at`, and component groups `readiness`, `creator_token`, `webhooks`, `snapshots`,
-    `tier_map`, `proof_delivery`, `s2s`, `worker` (sync-worker heartbeat) and `sync_queue`, plus
-    flat `metrics`. Provider secrets, raw Patreon identifiers, payloads and error text are never
+    `tier_map`, `proof_delivery`, `s2s`, `worker` (process heartbeat), `sync_queue` (oldest ready
+    work and expired leases), `database_clock` and `reconciliation`, plus flat `metrics`.
+    `last_complete_at` advances only after a full successful scan of every configured campaign.
+    `today_utc` counts resolution and publication failures, incomplete reads, discarded changes
+    and lost claims since 00:00 UTC. Provider secrets, raw Patreon identifiers, payloads and error text are never
     included. `403` for non-root callers.
     """
 
@@ -206,7 +212,10 @@ async def get_admin_patreon_status(
     }
 
 
-@router.get("/entitlements", responses=_ROOT_ONLY_403)
+@router.get("/entitlements", responses={
+    **_ROOT_AUTH_ERRORS,
+    503: {"description": "Patreon status temporarily unavailable."},
+})
 @log_and_handle_errors(
     operation_name="list_admin_patreon_entitlements",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -236,7 +245,8 @@ async def list_admin_patreon_entitlements(
 ) -> Dict[str, Any]:
     """List users' current Patreon entitlement snapshots, paginated and sanitized.
 
-    Only users that have a stored entitlement snapshot are listed.
+    Active users with a current or closed Patreon account are listed. Linked
+    accounts awaiting their first classification are included as pending.
 
     **Auth:** root only — access token (`Authorization: Bearer <access JWT>` or `access_token`
     cookie) of a root user.
@@ -248,30 +258,33 @@ async def list_admin_patreon_entitlements(
     """
 
     _require_root(log_context)
-    rows, total = db_patreon.list_patreon_entitlements_admin(
-        status=status,
-        plan_code=plan_code,
-        link_status=link_status if isinstance(link_status, str) else None,
-        search=search.strip() or None if isinstance(search, str) else None,
-        limit=limit,
-        offset=offset,
-    )
-    items = [
-        PatreonAdminEntitlementItem(
-            user_hash=str(row.get("user_hash") or ""),
-            display_name=row.get("display_name"),
-            status=str(row.get("entitlement_status") or "free"),
-            link_status=str(row.get("link_status") or "none"),
-            plan_code=str(row.get("plan_code") or "free"),
-            tier_code=row.get("tier_code"),
-            tier_name=row.get("tier_name"),
-            next_renewal_at=row.get("next_renewal_at"),
-            last_synced_at=row.get("last_synced_at"),
-            stale_after=row.get("stale_after"),
-            updated_at=row.get("updated_at"),
+    try:
+        rows, total = db_patreon.list_patreon_entitlements_admin(
+            status=status,
+            plan_code=plan_code,
+            link_status=link_status if isinstance(link_status, str) else None,
+            search=search.strip() or None if isinstance(search, str) else None,
+            limit=limit,
+            offset=offset,
         )
-        for row in rows
-    ]
+        items = []
+        for row in rows:
+            link, state = patreon_sync.require_entitlement_state(row)
+            items.append(PatreonAdminEntitlementItem(
+                user_hash=row["user_hash"],
+                display_name=row.get("display_name"),
+                status=state,
+                link_status=link,
+                plan_code=row["plan_code"],
+                tier_code=row.get("tier_code"),
+                tier_name=row.get("tier_name"),
+                next_renewal_at=row.get("next_renewal_at"),
+                last_synced_at=row.get("last_synced_at"),
+                stale_after=row.get("stale_after"),
+                updated_at=row.get("updated_at"),
+            ))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Patreon status temporarily unavailable") from None
     return _admin_list_response(
         PatreonAdminEntitlementsListResponse(items=items, pagination=_pagination(limit, offset, total))
     )
@@ -279,7 +292,11 @@ async def list_admin_patreon_entitlements(
 
 @router.get(
     "/entitlements/{user_hash}",
-    responses={**_ROOT_ONLY_403, 404: {"description": "No active user has this `user_hash`."}},
+    responses={
+        **_ROOT_AUTH_ERRORS,
+        404: {"description": "No active user has this `user_hash`."},
+        503: {"description": "Patreon status temporarily unavailable."},
+    },
 )
 @log_and_handle_errors(
     operation_name="get_admin_patreon_entitlement",
@@ -307,14 +324,19 @@ async def get_admin_patreon_entitlement(
     safe_hash = str(user_hash or "").strip()
     if not safe_hash:
         raise ValidationError(message="user_hash is required", error_code=ErrorCode.INVALID_INPUT)
-    row = db_patreon.get_entitlement_by_user_hash(safe_hash)
-    if not row:
+    try:
+        row = db_patreon.get_entitlement_by_user_hash(safe_hash)
+        response = None if row is None else patreon_sync.db_entitlement_row_to_s2s_response(
+            row, user_hash=safe_hash, now=_utc_now(),
+        )
+    except Exception:
+        raise HTTPException(status_code=503, detail="Patreon status temporarily unavailable") from None
+    if response is None:
         raise NotFoundError(message="Patreon entitlement not found")
-    response = patreon_sync.db_entitlement_row_to_s2s_response(row, user_hash=safe_hash, now=_utc_now())
     return _sanitize_patreon_admin_value(response.model_dump_safe(mode="json"))
 
 
-@router.get("/entitlements/{user_hash}/history", responses=_ROOT_ONLY_403)
+@router.get("/entitlements/{user_hash}/history", responses=_ROOT_AUTH_ERRORS)
 @log_and_handle_errors(
     operation_name="get_admin_patreon_entitlement_history",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -366,7 +388,7 @@ async def get_admin_patreon_entitlement_history(
     return _sanitize_patreon_admin_value(response.model_dump_safe(mode="json"))
 
 
-@router.get("/tier-map", responses=_ROOT_ONLY_403)
+@router.get("/tier-map", responses=_ROOT_AUTH_ERRORS)
 @log_and_handle_errors(
     operation_name="list_admin_patreon_tier_map",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -423,7 +445,7 @@ async def list_admin_patreon_tier_map(
     )
 
 
-@router.get("/sync-jobs", responses=_ROOT_ONLY_403)
+@router.get("/sync-jobs", responses=_ROOT_AUTH_ERRORS)
 @log_and_handle_errors(
     operation_name="list_admin_patreon_sync_jobs",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -474,7 +496,7 @@ async def list_admin_patreon_sync_jobs(
     )
 
 
-@router.get("/webhooks", responses=_ROOT_ONLY_403)
+@router.get("/webhooks", responses=_ROOT_AUTH_ERRORS)
 @log_and_handle_errors(
     operation_name="list_admin_patreon_webhooks",
     activity_type=ActivityType.ADMIN_ACTION,
@@ -496,8 +518,9 @@ async def list_admin_patreon_webhooks(
 ) -> Dict[str, Any]:
     """List recorded Patreon webhook deliveries, paginated, without payloads.
 
-    Only deliveries whose signature verified are recorded; rejected signatures show up in the
-    status endpoint's webhook counters instead.
+    Only verified deliveries are recorded. For current deliveries, `processed`
+    means reconciliation was queued or merged. The worker publishes the actual
+    level after a fresh read. Rejected signatures appear in the status counters.
 
     **Auth:** root only — access token (`Authorization: Bearer <access JWT>` or `access_token`
     cookie) of a root user.
@@ -527,7 +550,7 @@ async def list_admin_patreon_webhooks(
 @router.post(
     "/resync",
     responses={
-        **_ROOT_ONLY_403,
+        **_ROOT_AUTH_ERRORS,
         404: {"description": "`scope` is `user` and no user has this `user_hash`."},
         429: {"description": "Resync enqueue rate limit exceeded; see `Retry-After`."},
     },
@@ -567,7 +590,7 @@ async def enqueue_admin_patreon_resync(
       `message` says so. Queued jobs run only while the Patreon sync worker process is running.
     - `200` `accepted: false`, `status: disabled` when Patreon sync is turned off; nothing is queued.
     - `200` `accepted: false`, `status: not_linked` for `scope: user` when the user has no linked
-      Patreon membership; nothing is queued.
+      Patreon account. A linked account without a matching membership can still be recovered.
     - `400` `scope: user` without `user_hash`, a `reason` over 128 characters, or a `user_hash`
       over 255; `404` unknown `user_hash`; `429` enqueue rate limit exceeded (`Retry-After`
       header); `403` for non-root callers.
@@ -623,18 +646,20 @@ async def enqueue_admin_patreon_resync(
         user = get_user_by_hash(safe_hash)
         if not user:
             raise NotFoundError(message="User not found")
-        # A resync reads Patreon for the user's linked membership; without one there
-        # is nothing to read, and the worker would page through every campaign.
-        if not db_patreon.list_active_patreon_memberships(user_id=user.id):
+        # A damaged projection or a missing membership can be repaired from
+        # the active account. Capture that exact link before queueing.
+        targets = db_patreon.get_patreon_scan_targets(user_id=user.id)
+        if not targets:
             response = PatreonResyncAcceptedResponse(
                 accepted=False,
                 status="not_linked",
                 user_hash=safe_hash,
-                message="This user has no linked Patreon membership to resync.",
+                message="This user has no linked Patreon account to resync.",
             )
             return _sanitize_patreon_admin_value(response.model_dump_safe(mode="json"))
         accepted = patreon_sync.enqueue_member_resync(
             user_id=user.id,
+            expected_external_account_id=targets[0]["external_account_id"],
             user_hash=safe_hash,
             job_type=patreon_sync.JOB_TYPE_USER_MEMBER,
             job_id=job_id,

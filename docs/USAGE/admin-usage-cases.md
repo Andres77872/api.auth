@@ -584,13 +584,14 @@ curl -s "$BASE_URL/admin/dashboard/stats" \
   -H "Authorization: Bearer $ROOT_TOKEN"
 
 # 3. Failed password logins in the last day
-curl -s "$BASE_URL/admin/activity?days=1&activity_type_filter=user_login&search=AUTH_1001&limit=100" \
+curl -s "$BASE_URL/admin/activity?days=1&activity_type_filter=user_login_failed&search=AUTH_1001&limit=100" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-Components reporting `disabled` in step 1 are expected when that integration is off. The
-`user_login` activity type is shared with platform login, validate, refresh and switch-project;
-`search=AUTH_1001` narrows it to failed password logins, whose `details` carry the error code.
+Components reporting `disabled` in step 1 are expected when that integration is off. Failed
+password and platform sign-ins are `user_login_failed` rows; `search=AUTH_1001` narrows them to
+wrong credentials, whose `details` carry the error code. A `user_login` row is a successful
+sign-in.
 
 ### Incident lockout
 

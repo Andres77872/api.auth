@@ -183,6 +183,17 @@ def test_campaign_members_request_uses_expected_url_headers_query_and_timeout():
     assert _timeout_total(call.get("timeout")) == 7.5
 
 
+def _page_member(number):
+    return {
+        "id": f"member-page-{number}", "type": "member", "attributes": {"patron_status": "active_patron"},
+        "relationships": {
+            "campaign": {"data": {"type": "campaign", "id": "campaign-mw-alpha"}},
+            "user": {"data": {"type": "user", "id": f"user-{number}"}},
+            "currently_entitled_tiers": {"data": []},
+        },
+    }
+
+
 def test_campaign_members_paginates_until_no_next_link():
     module = _future_client_module()
     next_url = (
@@ -193,12 +204,12 @@ def test_campaign_members_paginates_until_no_next_link():
         [
             FakeAiohttpResponse(
                 payload={
-                    "data": [{"id": "member-page-1", "type": "member"}],
+                    "data": [_page_member(1)],
                     "links": {"next": next_url},
                 }
             ),
             FakeAiohttpResponse(
-                payload={"data": [{"id": "member-page-2", "type": "member"}], "links": {}}
+                payload={"data": [_page_member(2)], "links": {}}
             ),
         ]
     )

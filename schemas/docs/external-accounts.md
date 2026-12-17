@@ -104,12 +104,14 @@ Provider-keyed procedures (unchanged signatures; used by Patreon and by environm
 | Procedure | Purpose |
 | --- | --- |
 | `sp_get_user_by_external_account` | Resolve active provider-sub link to active local consumer only. |
-| `sp_link_external_account` | Link Google or Patreon to an existing active consumer; refuses provider-sub conflicts. |
-| `sp_unlink_external_account` | Soft-unlink active Google or Patreon account. |
+| `sp_link_external_account` | Link Google to an existing active consumer. Patreon requires `sp_patreon_proof_consume_v3`. |
+| `sp_unlink_external_account` | Soft-unlink Google or delegate Patreon to `sp_patreon_unlink_account` for global closure. |
 | `sp_touch_external_account_last_seen` | Update last-seen/masked snapshots after returning linked Google login or safe Patreon observation. |
 | `sp_create_consumer_user_from_external_account` | Google-only consumer auto-create path with optional pending local email, optional group membership, and external link transactionally. |
 
 Namespace-keyed procedures in `schemas/stored_procedures/19_oauth_connections.sql` (used when configuration comes from the database): `sp_get_user_by_external_identity`, `sp_link_external_identity`, `sp_unlink_external_identity`, `sp_touch_external_identity_last_seen`, `sp_list_external_accounts_for_user`, `sp_create_consumer_user_from_external_identity`.
+
+The namespace-based link, unlink and account creation procedures reject the reserved Patreon provider and namespace. Use the [Patreon proof and closure flow](../../docs/USAGE/patreon-link/request-flow.md) for this account.
 
 Wrappers in `src/Util/db/db_external_accounts.py` accept only application-computed HMACs and masked snapshots; they do not accept raw Google token material or per-user Patreon token material.
 
@@ -150,7 +152,8 @@ Patreon linking:
 
 - requires an existing authenticated local consumer and recent local reauth,
 - requires provider identity HMAC authority plus the selected proof boundary,
-- grants only normalized entitlement state after proof/classification succeeds,
+- commits the account, pending level and one recovery job with consumption,
+- publishes the highest-priority known level only after verifying campaign data,
 - never issues local sessions and never stores per-user Patreon tokens,
 - preserves link/snapshot/history rows for audit and dispute investigation.
 

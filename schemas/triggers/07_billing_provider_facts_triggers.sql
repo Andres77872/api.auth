@@ -71,6 +71,7 @@ BEGIN
         SET NEW.portal_enabled = FALSE;
         SET NEW.provisioning_enabled = FALSE;
         SET NEW.webhooks_enabled = FALSE;
+        SET NEW.sync_enabled = FALSE;
     END IF;
 END//
 
@@ -102,6 +103,7 @@ BEGIN
         SET NEW.portal_enabled = FALSE;
         SET NEW.provisioning_enabled = FALSE;
         SET NEW.webhooks_enabled = FALSE;
+        SET NEW.sync_enabled = FALSE;
     END IF;
 END//
 

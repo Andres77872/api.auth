@@ -379,6 +379,24 @@ def get_user_by_credentials(username: str, password: str) -> Optional[User]:
     )
 
 
+def update_last_login(user_id: str) -> None:
+    """Stamp ``users.last_login`` with the database clock after a sign-in issued a session.
+
+    Raises:
+        DatabaseError: On database operation errors
+    """
+    def _update():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.callproc('sp_update_last_login', [user_id])
+            # Drain the CALL status so the thread's persistent connection stays usable.
+            while cur.nextset():
+                pass
+            con.commit()
+
+    handle_db_operation(_update, error_context=f"update_last_login(user_id={user_id})")
+
+
 def get_user_by_id(user_id: str) -> Optional[User]:
     """
     Get user by user ID (enhanced with user type).

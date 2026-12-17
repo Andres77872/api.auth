@@ -26,6 +26,18 @@ SQL_FILES = (
     ROOT / "schemas/triggers/07_billing_provider_facts_triggers.sql",
 )
 LOCK_NAME = "magic_auth.billing_scope_upgrade"
+# Columns the canonical definitions read. This script changes no table, and MySQL rejects a
+# trigger that names a missing column halfway through non-transactional DDL, so a database
+# without one is refused before anything runs: `scripts/schema_sync.py --apply` adds them.
+REQUIRED_COLUMNS = (("billing_groups", "sync_enabled"),)
+
+
+class MissingColumnsError(ValueError):
+    """The database lacks columns the canonical billing definitions read."""
+
+    def __init__(self, columns):
+        super().__init__("Run scripts/schema_sync.py --apply first")
+        self.columns = list(columns)
 
 
 def _identifier(value):
@@ -66,6 +78,18 @@ def load_plan():
     if dropped != set(objects):
         raise ValueError("Every dropped billing definition must have a replacement")
     return statements, objects
+
+
+def missing_columns(connection):
+    missing = []
+    with connection.cursor() as cursor:
+        for table, column in REQUIRED_COLUMNS:
+            cursor.execute("""SELECT COUNT(*) AS total FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s""", (table, column))
+            if not int(cursor.fetchone()["total"]):
+                missing.append(f"{table}.{column}")
+    connection.rollback()
+    return missing
 
 
 def inventory(connection):
@@ -166,6 +190,9 @@ def main(argv=None):
             lock_held = cursor.fetchone()["acquired"] == 1
             if not lock_held:
                 raise ValueError("Another billing migration holds the database lock")
+        missing = missing_columns(connection)
+        if missing:
+            raise MissingColumnsError(missing)
         before = inventory(connection)
         before_audit = audit(connection)
         report = {"target": {"host": config["host"], "database": config["database"]},
@@ -195,6 +222,9 @@ def main(argv=None):
         return 0
     except Exception as exc:
         error = {"error_type": type(exc).__name__, "keep_processing_stopped": args.apply}
+        if isinstance(exc, MissingColumnsError):
+            # Nothing ran: column names are not sensitive, and they say what to run first.
+            error.update(missing_columns=exc.columns, run_first="scripts/schema_sync.py --apply")
         if exc.args and isinstance(exc.args[0], int):
             error["database_error_code"] = exc.args[0]
         if backup_created:

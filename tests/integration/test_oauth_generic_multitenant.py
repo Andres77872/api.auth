@@ -195,6 +195,8 @@ async def test_full_login_through_a_non_google_provider_with_auto_provisioning(c
     assert "access_token" in callback.cookies
     assert adapter.exchanged == [("oac-a", "alice")]
 
+    db["update_last_login"].assert_called_once_with("usr-new")
+
     kwargs = db["create_consumer_user_from_external_account"].call_args.kwargs
     assert kwargs["provider"] == "fakeidp" and kwargs["identity_namespace"] == "fakeidp"
     assert kwargs["user_group_id"] == "grp-a", "the provisioning group is the BINDING's group"
@@ -305,6 +307,7 @@ async def test_existing_user_from_another_project_is_denied_by_default_and_enrol
         db["get_user_accessible_projects"].return_value = []  # known user, but no access to project A
         denied = await _login(db)
         assert denied.status_code == 403 and not db["assign_user_to_group"].called
+        assert not db["update_last_login"].called, "a refused sign-in leaves last_login alone"
 
     current = source.bindings[PROJECT_A]
     source.bindings[PROJECT_A] = ResolvedConnection(
@@ -318,6 +321,7 @@ async def test_existing_user_from_another_project_is_denied_by_default_and_enrol
         enrolled = await _login(db)
         assert enrolled.status_code == 200, enrolled.text
         db["assign_user_to_group"].assert_called_once_with("usr-known-elsewhere", "grp-a", None)
+        db["update_last_login"].assert_called_once_with("usr-known-elsewhere")
 
 
 # ─────────────────────────────────────── legacy bridge never trusts caller-asserted scope

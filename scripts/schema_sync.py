@@ -63,8 +63,20 @@ PATCH_FILES = (
     "triggers/09_group_scope_triggers.sql",
 )
 
+# Shared with the targeted Patreon upgrade. Existing observations start at
+# version zero. An older queued job must never guess a new account identity.
+PATREON_COLUMN_PATCHES = (
+    ("patreon_entitlements_current.observation_version",
+     "ALTER TABLE patreon_entitlements_current ADD COLUMN observation_version BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+    ("patreon_sync_jobs.expected_external_account_id",
+     "ALTER TABLE patreon_sync_jobs ADD COLUMN expected_external_account_id VARCHAR(64) NULL"),
+    ("patreon_sync_jobs.claim_version",
+     "ALTER TABLE patreon_sync_jobs ADD COLUMN claim_version BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+)
+
 # Additive column catch-up for existing DBs (MySQL has no ADD COLUMN IF NOT EXISTS).
 COLUMN_PATCHES = (
+    *PATREON_COLUMN_PATCHES,
     ("mcp_oauth_resources.profiles", "ALTER TABLE mcp_oauth_resources ADD COLUMN profiles JSON NULL"),
     ("mcp_oauth_resources.non_revoking_edits",
      "ALTER TABLE mcp_oauth_resources ADD COLUMN non_revoking_edits BIGINT UNSIGNED NULL"),
@@ -103,6 +115,11 @@ COLUMN_PATCHES = (
     (
         "billing_groups.catalog_sync_error_redacted",
         "ALTER TABLE billing_groups ADD COLUMN catalog_sync_error_redacted TEXT NULL",
+    ),
+    # Per-group sync capability. Off by default: the code before it ignores the column.
+    (
+        "billing_groups.sync_enabled",
+        "ALTER TABLE billing_groups ADD COLUMN sync_enabled BOOLEAN NOT NULL DEFAULT FALSE AFTER webhooks_enabled",
     ),
     # Namespace-keyed external identities (docs/USAGE/oauth). Additive: the HMAC input and
     # the pepper are untouched, so every existing link keeps resolving.
@@ -505,6 +522,9 @@ def _apply_column_patches(cursor, *, dry_run: bool, mcp_only: bool = False) -> l
         table, column = label.split(".", 1)
         if mcp_only and not table.startswith("mcp_oauth_"):
             continue
+        if table.startswith("patreon_") and not _table_exists(cursor, table):
+            # The canonical table file will include these columns on first install.
+            continue
         if (table in {"mcp_oauth_resources", "mcp_oauth_clients", "user_email_link_tokens"}
                 and not _table_exists(cursor, table)):
             # Older installations may predate OAuth or email activation. Tables 16 and 09
@@ -808,6 +828,9 @@ def _verify_markers(cursor) -> list[str]:
         failures.append("missing email template revision guard in sp_email_template_save_and_activate")
     if _column_type(cursor, "user_project_api_keys", "root_owner_authorized") != "tinyint(1)":
         failures.append("missing or invalid user_project_api_keys.root_owner_authorized")
+    # The group reads and the sync job claim read it; without it every billing sync stops.
+    if _column_type(cursor, "billing_groups", "sync_enabled") != "tinyint(1)":
+        failures.append("missing or invalid billing_groups.sync_enabled")
     # The drift report compares names only; procedures that read a missing column still
     # install, and every login then fails at runtime.
     for (table, column), expected in GENERATION_COLUMNS.items():
@@ -905,6 +928,12 @@ def _verify_markers(cursor) -> list[str]:
     )
     if int(cursor.fetchone()["count"]) < 16:
         failures.append("Patreon activity catalog range is incomplete")
+
+    for label, _ in PATREON_COLUMN_PATCHES:
+        table, column = label.split(".")
+        expected = "varchar(64)" if column == "expected_external_account_id" else "bigint unsigned"
+        if _column_type(cursor, table, column) != expected:
+            failures.append(f"invalid or missing Patreon column {label}")
 
     for _, patch_table, index_name, action, _ in INDEX_PATCHES:
         if not patch_table.startswith("patreon_"):

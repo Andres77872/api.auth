@@ -1,7 +1,7 @@
 """Dedicated internal Patreon entitlement S2S routes.
 
 Patreon is entitlement/link proof only.  This router is a server-to-server
-boundary for Magic Worlds projection and never accepts browser cookies as
+boundary for trusted services and never accepts browser cookies as
 authority, never loads local user-session context, and never issues local auth
 credentials.
 
@@ -453,9 +453,10 @@ def _s2s_response_from_row(row: Any, *, user_hash: str) -> PatreonEntitlementS2S
     else:
         item = _plain_mapping(row)
     if not item:
-        return None
+        raise ValueError("Invalid Patreon read result")
 
     if "entitlement" in item:
+        patreon_sync.require_entitlement_state(_plain_mapping(item.get("entitlement")))
         entitlement = _safe_entitlement_from_payload(item.get("entitlement"))
         return PatreonEntitlementS2SResponse(
             success=True,
@@ -588,7 +589,7 @@ _S2S_429 = {"description": "Rate limited; see `Retry-After`."}
     status_code=200,
     responses={
         401: _S2S_401,
-        404: {"description": "The entitlement could not be read (generic failure body)."},
+        503: {"description": "The entitlement could not be read (generic failure body)."},
         429: _S2S_429,
     },
     openapi_extra={"security": [{"PatreonS2SBearer": []}]},
@@ -597,6 +598,11 @@ async def get_internal_patreon_entitlement(
     user_hash: Annotated[str, Path(max_length=255, description=_S2S_USER_HASH_DESCRIPTION)], request: Request
 ) -> JSONResponse:
     """Return a user's normalized Patreon entitlement to a trusted backend (service-to-service).
+
+    Verify the caller's session and intended project before selecting `user_hash`.
+    This bearer has global access. The response uses the same account-wide link
+    and freshness rules as the holder route. Historical tiers in `pending` or
+    `stale` do not establish current paid access.
 
     Patreon is entitlement/link proof only: this read never issues user tokens or sessions and
     never accepts them as authority.
@@ -612,7 +618,7 @@ async def get_internal_patreon_entitlement(
       without Patreon data, and unknown or inactive user hashes, get a `free` projection
       (`status: free`, `plan_code: free`, `link_status: none`) instead of an error.
     - `401` bearer missing or wrong, or feature off; `429` rate limited per user hash, calling
-      client and IP (`Retry-After`); `404` the entitlement could not be read. Error bodies are
+      client and IP (`Retry-After`); `503` the entitlement could not be read. Error bodies are
       generic (`{"success": false, "message": ...}`).
     """
 
@@ -661,9 +667,9 @@ async def get_internal_patreon_entitlement(
             "s2s_entitlement_denied",
             outcome="degraded",
             request=request,
-            status_code=404,
+            status_code=503,
         )
-        return _generic_error_response(status_code=404)
+        return _generic_error_response(status_code=503)
 
 
 @router.post(
@@ -701,9 +707,10 @@ async def enqueue_internal_patreon_resync(
     **Responses:** `202` with `accepted` and `status`:
     - `accepted: true`, `status: queued`, `correlation_id` — a job keyed to this local user was
       queued. The Patreon sync worker scans the configured campaigns for the member linked to the
-      user and updates the entitlement; it runs only while the worker process is running.
+      user and updates the entitlement. Confirm a newer observation before relying
+      on a change. If the worker is stopped the request stays queued.
     - `accepted: false`, `status: disabled` — Patreon sync is turned off; nothing is queued.
-    - `accepted: false`, `status: degraded` — unknown or inactive user, or the job could not be queued.
+    - `accepted: false`, `status: degraded` — unknown, inactive or unlinked user, or the job could not be queued.
 
     `401` bearer missing or wrong, or feature off. `429` rate limited (`Retry-After`): the S2S
     request limit answers with a generic body, the resync enqueue limit with `accepted: false`,

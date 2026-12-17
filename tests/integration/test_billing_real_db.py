@@ -92,6 +92,90 @@ def test_group_get_and_list_return_capabilities_webhook_presence_and_catalog_syn
         assert not any("ciphertext" in key or key.endswith("_hmac") for key in row), "reads return presence flags only"
 
 
+def test_group_sync_capability_is_its_own_flag_and_only_runs_with_active_credentials(group):
+    """`sync_enabled` is set alone, kept off by the trigger, and the older capability call leaves it."""
+
+    from src.routes.admin_billing import _group_info
+
+    def _sync_everywhere() -> tuple[Any, Any, Any]:
+        detail = db_billing.get_billing_group_by_hash(billing_group_hash=group["hash"])
+        rows, _ = db_billing.list_billing_groups(search=group["hash"], limit=10, offset=0)
+        operational = db_billing.get_billing_group_operational_credentials(id=group["id"])
+        return _group_info(detail).sync_enabled, _group_info(rows[0]).sync_enabled, bool(operational["sync_enabled"])
+
+    with _real_db():
+        assert _sync_everywhere() == (False, False, False), "a new group runs no jobs"
+        refused = db_billing.set_billing_group_sync_enabled(id=group["id"], sync_enabled=True)
+        assert not refused["sync_enabled"], "no active credentials: the trigger keeps sync off"
+
+        db_billing.set_billing_group_credentials(
+            id=group["id"], stripe_account_label="acct", stripe_account_fingerprint="acctfp000001",
+            stripe_secret_key_ciphertext=b"ct-secret", stripe_secret_key_hmac=secrets.token_bytes(32),
+            stripe_secret_key_fingerprint="skfp00000001", stripe_webhook_secret_ciphertext=None,
+            stripe_webhook_secret_hmac=None, stripe_webhook_secret_fingerprint=None,
+            stripe_portal_configuration_id_ciphertext=None, credential_key_id="k1",
+        )
+        assert db_billing.set_billing_group_sync_enabled(id=group["id"], sync_enabled=True)["sync_enabled"]
+        assert _sync_everywhere() == (True, True, True)
+
+        kept = db_billing.set_billing_group_capabilities(
+            id=group["id"], checkout_enabled=None, portal_enabled=None, provisioning_enabled=None, webhooks_enabled=True,
+        )
+        assert kept["sync_enabled"] and kept["webhooks_enabled"], "the four-flag call does not touch sync"
+        assert db_billing.set_billing_group_sync_enabled(id=group["id"], sync_enabled=None)["sync_enabled"], "None keeps it"
+
+        db_billing.update_billing_group(id=group["id"], name=None, description=None, status="suspended")
+        assert _sync_everywhere() == (False, False, False), "a suspended group runs no jobs"
+        db_billing.update_billing_group(id=group["id"], name=None, description=None, status="active")
+        assert _sync_everywhere() == (False, False, False), "reactivating does not turn sync back on by itself"
+
+
+def test_sync_job_claim_leaves_the_jobs_of_a_group_with_sync_off_waiting(group, real_db_conn):
+    """Turning a group's sync off pauses its jobs: unclaimed, attempts untouched, run once it is on."""
+
+    from src.Util.billing import sync as billing_sync
+
+    job_id = f"bsj-{secrets.token_hex(12)}"
+    worker_id = f"claim-test-{secrets.token_hex(4)}"
+
+    def _claimed_ids() -> set[str]:
+        with _real_db():
+            return {job.job_id for job in billing_sync.claim_sync_jobs(worker_id=worker_id, limit=1000, lease_seconds=60)}
+
+    def _job() -> tuple[str, int]:
+        real_db_conn.rollback()
+        with real_db_conn.cursor() as cursor:
+            cursor.execute("SELECT status, attempts FROM billing_sync_jobs WHERE id = %s", (job_id,))
+            row = cursor.fetchone()
+        return row["status"], row["attempts"]
+
+    with _real_db():
+        db_billing.set_billing_group_credentials(
+            id=group["id"], stripe_account_label="acct", stripe_account_fingerprint="acctfp000001",
+            stripe_secret_key_ciphertext=b"ct-secret", stripe_secret_key_hmac=secrets.token_bytes(32),
+            stripe_secret_key_fingerprint="skfp00000001", stripe_webhook_secret_ciphertext=None,
+            stripe_webhook_secret_hmac=None, stripe_webhook_secret_fingerprint=None,
+            stripe_portal_configuration_id_ciphertext=None, credential_key_id="k1",
+        )
+        billing_sync.enqueue_sync_job(
+            provider="stripe", job_type="webhook_resync", job_id=job_id, billing_group_id=group["id"],
+            dedupe_key_hmac=secrets.token_bytes(32), priority=0, source="manual",
+            sanitized_metadata={"reason": "claim_test", "billing_group_id": group["id"]},
+        )
+    try:
+        assert job_id not in _claimed_ids()
+        assert _job() == ("pending", 0), "a paused job spends no attempt"
+
+        with _real_db():
+            db_billing.set_billing_group_sync_enabled(id=group["id"], sync_enabled=True)
+        assert job_id in _claimed_ids()
+        assert _job() == ("running", 1)
+    finally:
+        with real_db_conn.cursor() as cursor:
+            cursor.execute("DELETE FROM billing_sync_jobs WHERE id = %s", (job_id,))
+        real_db_conn.commit()
+
+
 @pytest.fixture
 def purchase(real_factory, group):
     chain = real_factory.create_full_chain()
@@ -154,7 +238,6 @@ async def _billing_client():
 @pytest.mark.asyncio
 async def test_s2s_purchase_status_route_reads_the_recorded_purchase(purchase, monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     headers = {"Authorization": f"Bearer {S2S_TOKEN}", "User-Agent": "billing-real-db-test"}
     path = f"/internal/users/{purchase['user_hash']}/billing/purchases/{purchase['ref']}"

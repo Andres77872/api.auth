@@ -280,7 +280,7 @@ def _admin_email_row(row: dict[str, Any]) -> dict[str, Any]:
 @router.get("/profile", response_model=UserProfileResponse)
 @log_and_handle_errors(
     operation_name="get_user_profile",
-    activity_type=ActivityType.USER_LOGIN,
+    activity_type=None,  # Read-only, no activity logging needed
     log_success=False
 )
 async def get_user_profile(
@@ -442,7 +442,7 @@ async def update_user_profile(
 @router.get("/access-summary", response_model=AccessSummaryResponse)
 @log_and_handle_errors(
     operation_name="get_access_summary",
-    activity_type=ActivityType.USER_LOGIN,
+    activity_type=None,  # Read-only, no activity logging needed
     log_success=False
 )
 async def get_user_access_summary(

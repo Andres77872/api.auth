@@ -11,8 +11,7 @@
       const path = location.pathname
       history.replaceState(null, "", path)
       const reset = path === "/auth/password/reset"
-      const action = reset ? "Restablecer contraseña" :
-        path === "/auth/email/verify" ? "Activar correo" : "Confirmar vínculo con Patreon"
+      const action = reset ? "Restablecer contraseña" : "Activar correo"
 
       document.addEventListener("DOMContentLoaded", () => {
         const form = document.querySelector("form")

@@ -5,12 +5,8 @@ server-side Patreon campaign/member reads using the creator-owned bearer token.
 It deliberately does not read environment variables or real secrets at import
 time; callers must inject the access token/config explicitly.
 
-Context7/aiohttp notes used for this implementation:
-- ``aiohttp.ClientSession`` accepts default ``headers`` and ``timeout``.
-- ``aiohttp.ClientTimeout`` is the supported timeout object for explicit total
-  and connect timeouts.
-- Requests are used as ``async with session.get(...) as response`` and response
-  bodies are read via ``await response.json()`` / ``await response.text()``.
+Provider requests share a creator budget and do not follow redirects.
+Read bounded decompressed chunks before parsing untrusted JSON responses.
 """
 
 from __future__ import annotations
@@ -18,16 +14,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
+import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping, MutableMapping, Sequence
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
+from email.utils import parsedate_to_datetime
+from typing import Any, AsyncIterator, Mapping, Sequence
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
 from src.Util import auth_constants as constants
 from src.Util.email.security import decrypt_render_payload, encrypt_render_payload
+from src.Util.patreon import documents
+from src.Util.patreon.outbound import BudgetUnavailable, CreatorBudget
 from src.Util.patreon.security import redact_patreon_mapping, sanitize_patreon_log_value
 
 
@@ -75,7 +77,7 @@ class PatreonCreatorTokenRefreshResult:
     token_state_status: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class PatreonAPIError(RuntimeError):
     """Redacted Patreon provider error.
 
@@ -226,17 +228,28 @@ def _coerce_retry_after(value: Any) -> int | None:
     if value is None or value == "":
         return None
     try:
-        retry_after = int(float(str(value).strip()))
-    except (TypeError, ValueError):
+        retry_after = math.ceil(float(str(value).strip()))
+    except (TypeError, ValueError, OverflowError):
         return None
     return max(1, retry_after)
 
 
 def _retry_after_from_payload(payload: Mapping[str, Any] | None, headers: Mapping[str, Any]) -> int | None:
+    # Honor the longer pause if an intermediary also supplied Retry-After.
+    hints = []
+    header = headers.get("Retry-After") or headers.get("retry-after")
+    delay = _coerce_retry_after(header)
+    if delay is None and isinstance(header, str):
+        try:
+            delay = max(1, math.ceil((parsedate_to_datetime(header) - _utc_now()).total_seconds()))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    if delay is not None:
+        hints.append(delay)
     if isinstance(payload, Mapping):
         direct = _coerce_retry_after(payload.get(constants.PATREON_RETRY_AFTER_SECONDS_FIELD))
         if direct is not None:
-            return direct
+            hints.append(direct)
         errors = payload.get("errors")
         if isinstance(errors, list):
             for error in errors:
@@ -248,8 +261,8 @@ def _retry_after_from_payload(payload: Mapping[str, Any] | None, headers: Mappin
                     or error.get("backoff_seconds")
                 )
                 if retry_after is not None:
-                    return retry_after
-    return _coerce_retry_after(headers.get("Retry-After") or headers.get("retry-after"))
+                    hints.append(retry_after)
+    return max(hints, default=None)
 
 
 def _utc_now() -> datetime:
@@ -296,80 +309,104 @@ def _token_fingerprint(token_value: str | None) -> str | None:
     return hashlib.sha256(token_value.encode("utf-8")).hexdigest()[:12]
 
 
-def _next_cursor_from_link(next_link: str | None) -> str | None:
-    if not next_link:
-        return None
-    query = parse_qs(urlsplit(str(next_link)).query)
-    values = query.get("page[cursor]") or query.get("page%5Bcursor%5D")
-    if not values:
-        return None
-    cursor = str(values[0]).strip()
-    return cursor or None
-
-
-def _next_cursor_from_meta(payload: Mapping[str, Any]) -> str | None:
-    """Patreon's documented cursor: ``meta.pagination.cursors.next``."""
-
-    meta = payload.get("meta")
-    pagination = meta.get("pagination") if isinstance(meta, Mapping) else None
-    cursors = pagination.get("cursors") if isinstance(pagination, Mapping) else None
-    cursor = cursors.get("next") if isinstance(cursors, Mapping) else None
-    if isinstance(cursor, str) and cursor.strip():
-        return cursor.strip()
-    return None
-
-
-def _decrypt_provider_token(ciphertext: Any, *, key: str | bytes) -> str | None:
+def _decrypt_provider_token(ciphertext: Any, *, key: str | bytes, kind: str) -> str | None:
     if not ciphertext:
         return None
     try:
         payload = decrypt_render_payload(bytes(ciphertext), key=_provider_token_payload_key(key))
     except Exception:
         return None
-    value = payload.get("value") if isinstance(payload, Mapping) else None
-    text = str(value or "").strip()
-    return text or None
+    if (not isinstance(payload, Mapping) or payload.get("provider") != constants.PATREON_PROVIDER_NAME
+            or payload.get("token_kind") != kind or not isinstance(payload.get("value"), str)):
+        return None
+    return payload["value"].strip() or None
 
 
 def load_persisted_creator_tokens(config: Any, *, db_module: Any | None = None) -> tuple[str | None, str | None]:
     """Return the last refreshed (access, refresh) tokens when auto-refresh persists them.
 
     Patreon issues a new refresh token on every refresh, so after a restart the
-    bootstrap env values may already be rotated out. Any failure (feature off, no
-    row, wrong key, DB down) returns ``(None, None)`` and callers keep the env values.
+    bootstrap env values may already be rotated out. Only bootstrap before a
+    persisted pair exists. Unreadable state must not trigger a stale rotation.
     """
 
     if not bool(getattr(config, "creator_token_refresh_enabled", False)):
         return None, None
     key = getattr(config, "provider_token_encryption_key", None)
-    if not key:
-        return None, None
+    key_id = getattr(config, "provider_token_encryption_key_id", None)
+    if not key or not key_id:
+        raise PatreonClientConfigurationError("Creator token encryption settings are incomplete")
     try:
         if db_module is None:
             from src.Util.db import db_patreon as db_module  # local: keeps the client importable offline
         row = db_module.get_patreon_provider_token_state_encrypted() or {}
     except Exception:
+        raise PatreonClientConfigurationError("Creator token storage is unavailable") from None
+    access = row.get("access_token_ciphertext")
+    refresh = row.get("refresh_token_ciphertext")
+    if not row or (row.get("status") != "active" and not access and not refresh):
         return None, None
-    if str(row.get("status") or "") != "active":
-        return None, None
-    key_id = getattr(config, "provider_token_encryption_key_id", None)
-    if key_id and row.get("encryption_key_id") and row.get("encryption_key_id") != key_id:
-        return None, None
-    return (
-        _decrypt_provider_token(row.get("access_token_ciphertext"), key=key),
-        _decrypt_provider_token(row.get("refresh_token_ciphertext"), key=key),
-    )
+    if row.get("encryption_key_id") != key_id:
+        raise PatreonClientConfigurationError("Creator token encryption key version does not match")
+    current = _decrypt_provider_token(access, key=key, kind="creator_access")
+    renewal = _decrypt_provider_token(refresh, key=key, kind="creator_refresh")
+    if not current or not renewal:
+        raise PatreonClientConfigurationError("Invalid stored creator token pair")
+    return current, renewal
 
 
-def _next_link(payload: Mapping[str, Any]) -> str | None:
-    links = payload.get("links")
-    if isinstance(links, Mapping):
-        next_value = links.get("next")
-        if isinstance(next_value, Mapping):
-            next_value = next_value.get("href")
-        if isinstance(next_value, str) and next_value.strip():
-            return next_value.strip()
-    return None
+def _validate_document(payload: Any, **identity: Any) -> dict[str, Any]:
+    try:
+        return documents.document(payload, **identity)
+    except documents.InvalidDocument as exc:
+        raise PatreonAPIError(metadata={"reason": str(exc)}) from None
+
+
+async def iter_campaign_member_pages(
+    client: Any, campaign_id: str, *, max_pages: int | None = None,
+    deadline: float | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """One checked cursor walk for discovery, activation and reconciliation."""
+    configured = getattr(client, "max_pages_per_sync", 0) or constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC
+    limit = min(max_pages or configured, configured, documents.MAX_PAGES)
+    if deadline is None:
+        deadline = time.monotonic() + getattr(client, "scan_seconds", constants.DEFAULT_PATREON_API_SCAN_SECONDS)
+    cursor = None
+    seen_cursors: set[str] = set()
+    seen_members: set[bytes] = set()
+    seen_users: set[bytes] = set()
+    total = None
+    for _ in range(limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PatreonAPIError(timeout=True, metadata={"reason": "scan_deadline"})
+        try:
+            payload = await asyncio.wait_for(client.list_campaign_members(campaign_id, page_cursor=cursor), remaining)
+        except asyncio.TimeoutError:
+            raise PatreonAPIError(timeout=True, metadata={"reason": "scan_deadline"}) from None
+        base = getattr(client, "base_url", constants.DEFAULT_PATREON_API_BASE_URL)
+        url = f"{base}/campaigns/{quote(campaign_id, safe='')}/members"
+        page = _validate_document(payload, campaign_id=campaign_id, request_url=url)
+        try:
+            documents.unique_identities(page, seen_members, seen_users)
+        except documents.InvalidDocument as exc:
+            raise PatreonAPIError(metadata={"reason": str(exc)}) from None
+        pagination = page.get("meta", {}).get("pagination", {})
+        if "total" in pagination:
+            count = pagination["total"]
+            if type(count) is not int or count < 0 or (total is not None and total != count):
+                raise PatreonAPIError(metadata={"reason": "inconsistent_total"})
+            total = count
+        cursor = page["next_cursor"]
+        if cursor is not None and cursor in seen_cursors:
+            raise PatreonAPIError(metadata={"reason": "pagination_loop"})
+        if cursor is None and total is not None and total != len(seen_members):
+            raise PatreonAPIError(metadata={"reason": "incomplete_total"})
+        yield page
+        if cursor is None:
+            return
+        seen_cursors.add(cursor)
+    raise PatreonAPIError(metadata={"reason": "page_cap_exceeded"})
 
 
 class PatreonClient:
@@ -394,12 +431,15 @@ class PatreonClient:
         connect_timeout_seconds: float | int | None = None,
         page_size: int | None = None,
         max_pages_per_sync: int | None = None,
+        scan_seconds: int = constants.DEFAULT_PATREON_API_SCAN_SECONDS,
         creator_token_refresh_enabled: bool = False,
         token_refresh_enabled: bool | None = None,
         token_encryption_key: str | bytes | None = None,
         token_encryption_key_id: str | None = None,
         db_module: Any | None = None,
         session: Any | None = None,
+        budget: CreatorBudget | None = None,
+        token_config: Any | None = None,
     ) -> None:
         self._access_token = _as_text(access_token, name="Patreon creator access token")
         self._refresh_token = str(refresh_token).strip() if refresh_token else None
@@ -420,6 +460,7 @@ class PatreonClient:
             default=constants.DEFAULT_PATREON_API_PAGE_SIZE,
             maximum=constants.MAX_PATREON_API_PAGE_SIZE,
         )
+        self.scan_seconds = scan_seconds
         self.max_pages_per_sync = int(
             constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC
             if max_pages_per_sync is None
@@ -431,6 +472,10 @@ class PatreonClient:
         self._token_encryption_key = token_encryption_key
         self._token_encryption_key_id = str(token_encryption_key_id).strip() if token_encryption_key_id else None
         self._db_module = db_module
+        self._budget = budget
+        if session is None and budget is None:
+            self._budget = CreatorBudget(self._client_id or self._access_token)
+        self._token_config = token_config
         self._session = session
         self._owns_session = session is None
 
@@ -444,6 +489,9 @@ class PatreonClient:
 
         persisted_access, persisted_refresh = load_persisted_creator_tokens(config)
         return cls(
+            budget=CreatorBudget(getattr(config, "client_id", None) or getattr(config, "provider_sub_pepper", None)
+                                 or getattr(config, "creator_access_token", None) or "missing"),
+            token_config=config,
             access_token=persisted_access or getattr(config, "creator_access_token", None),
             refresh_token=persisted_refresh or getattr(config, "creator_refresh_token", None),
             client_id=getattr(config, "client_id", None),
@@ -455,6 +503,7 @@ class PatreonClient:
             connect_timeout_seconds=getattr(config, "api_connect_timeout_seconds", None),
             page_size=getattr(config, "api_page_size", None),
             max_pages_per_sync=getattr(config, "api_max_pages_per_sync", None),
+            scan_seconds=getattr(config, "api_scan_seconds", constants.DEFAULT_PATREON_API_SCAN_SECONDS),
             creator_token_refresh_enabled=bool(getattr(config, "creator_token_refresh_enabled", False)),
             token_encryption_key=getattr(config, "provider_token_encryption_key", None),
             token_encryption_key_id=getattr(config, "provider_token_encryption_key_id", None),
@@ -511,41 +560,43 @@ class PatreonClient:
         params.pop("page[count]", None)  # single-resource read: no pagination
         return f"{self.base_url}/members/{member_path}?{urlencode(params, safe=',')}"
 
-    def _absolutize_next_url(self, next_url: str) -> str:
-        if urlsplit(next_url).scheme:
-            return next_url
-        split = urlsplit(self.base_url)
-        origin = f"{split.scheme}://{split.netloc}"
-        return urljoin(origin, next_url)
-
     async def _read_json_payload(self, response: Any) -> tuple[dict[str, Any], str]:
-        text = ""
-        payload: dict[str, Any] = {}
+        """Limit decompressed bytes before parsing. Never log provider content."""
         try:
-            parsed = await response.json()
-            if isinstance(parsed, MutableMapping):
-                payload = dict(parsed)
+            if isinstance(response, aiohttp.ClientResponse):
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    if len(body) + len(chunk) > documents.PAGE_BYTES:
+                        raise PatreonAPIError(metadata={"reason": "oversized_response"})
+                    body.extend(chunk)
+                parsed = json.loads(body)
             else:
-                payload = {"data": parsed}
-        except Exception:
-            try:
-                text = await response.text()
-            except Exception:
-                text = ""
-        if not text:
-            try:
-                text = await response.text()
-            except Exception:
-                text = ""
-        return payload, text
+                parsed = await response.json()
+        except (ValueError, UnicodeError, aiohttp.ContentTypeError):
+            parsed = None
+        return (dict(parsed) if isinstance(parsed, Mapping) else {}), ""
+
+    def _reserve(self, *, refresh: bool = False) -> None:
+        if self._budget is None:
+            return
+        try:
+            self._budget.reserve(refresh=refresh)
+        except BudgetUnavailable as exc:
+            raise PatreonRateLimitError(status_code=429, retry_after_seconds=exc.retry_after_seconds) from None
+        if self._token_config and self.creator_token_refresh_enabled:
+            # Another process may have rotated the token since this worker started.
+            access, renewal = load_persisted_creator_tokens(self._token_config, db_module=self._db_module)
+            if access and renewal:
+                self._access_token, self._refresh_token = access, renewal
 
     async def _request_json(self, url: str, *, operation: str) -> dict[str, Any]:
+        self._reserve()
         session = await self._ensure_session()
         try:
-            async with session.get(url, headers=self._request_headers(), timeout=self.timeout) as response:
+            async with session.get(url, headers=self._request_headers(), timeout=self.timeout, allow_redirects=False) as response:
                 payload, text = await self._read_json_payload(response)
                 status = int(getattr(response, "status", 0) or 0)
-                if status >= 400:
+                if status != 200:
                     raise self._provider_error(
                         status_code=status,
                         payload=payload,
@@ -565,7 +616,7 @@ class PatreonClient:
         except aiohttp.ClientError as exc:
             logger.debug(
                 "Patreon creator API client error: %s",
-                sanitize_patreon_log_value(str(exc)),
+                type(exc).__name__,
             )
             raise PatreonAPIError(
                 message=REDACTED_PROVIDER_ERROR,
@@ -582,6 +633,8 @@ class PatreonClient:
         response_text: str = "",
     ) -> PatreonAPIError:
         retry_after = _retry_after_from_payload(payload, headers)
+        if self._budget:
+            self._budget.failed(status_code, retry_after, refresh=operation == "creator_token_refresh")
         metadata = _safe_metadata(
             operation=operation,
             status_code=status_code,
@@ -639,6 +692,7 @@ class PatreonClient:
             async with session.post(
                 self.oauth_token_url,
                 data=self._refresh_form_data(),
+                allow_redirects=False,
                 headers=self._token_refresh_headers(),
                 timeout=self.timeout,
             ) as response:
@@ -654,7 +708,7 @@ class PatreonClient:
         except PatreonAPIError:
             raise
         except aiohttp.ClientError as exc:
-            logger.debug("Patreon creator token refresh client error: %s", sanitize_patreon_log_value(str(exc)))
+            logger.debug("Patreon creator token refresh client error: %s", type(exc).__name__)
             raise PatreonAPIError(
                 message=REDACTED_TOKEN_REFRESH_ERROR,
                 degraded=True,
@@ -751,6 +805,25 @@ class PatreonClient:
         if not self.creator_token_refresh_enabled:
             return PatreonCreatorTokenRefreshResult(status="disabled", token_state_status="disabled")
 
+        if self._budget is None:
+            return await self._rotate_creator_token(db_module)
+        try:
+            owner = self._budget.begin_refresh(self.timeout_seconds)
+        except BudgetUnavailable as exc:
+            raise PatreonRateLimitError(status_code=429, retry_after_seconds=exc.retry_after_seconds) from None
+        saved = attempted = False
+        try:
+            self._reserve(refresh=True)
+            attempted = True
+            result = await self._rotate_creator_token(db_module)
+            saved = result.persisted
+            return result
+        finally:
+            self._budget.finish_refresh(owner, persisted=saved, attempted=attempted)
+
+    async def _rotate_creator_token(self, db_module: Any | None) -> PatreonCreatorTokenRefreshResult:
+        if not self._token_encryption_key or not self._token_encryption_key_id:
+            raise PatreonClientConfigurationError("Encrypted creator token storage is required before rotation")
         owns_refresh_session = False
         refresh_session = None
         try:
@@ -761,7 +834,7 @@ class PatreonClient:
                 owns_refresh_session = True
 
             payload, status_code, headers, text = await self._post_token_refresh(refresh_session)
-            if status_code >= 400:
+            if status_code != 200:
                 error = self._provider_error(
                     status_code=status_code,
                     payload=payload,
@@ -824,69 +897,27 @@ class PatreonClient:
             self._campaign_members_url(campaign_id, page_cursor=page_cursor),
             operation="campaign_members",
         )
-        payload = dict(payload)
-        payload.setdefault(
-            "next_cursor",
-            _next_cursor_from_meta(payload) or _next_cursor_from_link(_next_link(payload)),
-        )
-        return payload
+        return _validate_document(payload, campaign_id=campaign_id, request_url=self._campaign_members_url(campaign_id))
 
     async def fetch_campaign_members(self, campaign_id: str) -> dict[str, Any]:
-        """Paginate a campaign member sweep until Patreon stops returning ``next``."""
-
-        first_url = self._campaign_members_url(campaign_id)
-        next_url: str | None = first_url
-        seen_urls: set[str] = set()
-        page_count = 0
-        members: list[Any] = []
-        included: list[Any] = []
-        last_payload: dict[str, Any] = {}
-
-        while next_url:
-            if next_url in seen_urls:
-                raise PatreonAPIError(
-                    message=REDACTED_PROVIDER_ERROR,
-                    metadata=_safe_metadata(operation="campaign_members", reason="pagination_loop"),
-                )
-            seen_urls.add(next_url)
-            page_count += 1
-            if self.max_pages_per_sync > 0 and page_count > self.max_pages_per_sync:
-                raise PatreonAPIError(
-                    message=REDACTED_PROVIDER_ERROR,
-                    metadata=_safe_metadata(operation="campaign_members", reason="page_cap_exceeded"),
-                )
-            payload = await self._request_json(next_url, operation="campaign_members")
-            last_payload = payload
-            page_data = payload.get("data")
-            if isinstance(page_data, list):
-                members.extend(page_data)
-            elif page_data is not None:
-                members.append(page_data)
-            page_included = payload.get("included")
-            if isinstance(page_included, list):
-                included.extend(page_included)
-            raw_next = _next_link(payload)
-            if raw_next:
-                next_url = self._absolutize_next_url(raw_next)
-            else:
-                meta_cursor = _next_cursor_from_meta(payload)
-                next_url = self._campaign_members_url(campaign_id, page_cursor=meta_cursor) if meta_cursor else None
-
-        result: dict[str, Any] = {
-            "data": members,
-            "links": dict(last_payload.get("links") or {}),
-            "page_count": page_count,
-        }
-        if included:
-            result["included"] = included
+        """Bounded list compatibility helper. Normal reads stream validated pages."""
+        result: dict[str, Any] = {"data": [], "links": {}, "page_count": 0}
+        size = 0
+        async for page in iter_campaign_member_pages(self, campaign_id):
+            size += len(json.dumps(page).encode())
+            if size > documents.MATERIALIZED_BYTES:
+                raise PatreonAPIError(metadata={"reason": "materialization_limit"})
+            result["data"].extend(page["data"])
+            if page.get("included"):
+                result.setdefault("included", []).extend(page["included"])
+            result["links"] = page.get("links", {})
+            result["page_count"] += 1
         return result
 
-
     async def get_member(self, member_id: str) -> dict[str, Any]:
-        """Read one Patreon member by provider member identifier."""
-
-        return await self._request_json(self._member_url(member_id), operation="member")
-
+        """Read exactly one member and bind it to the requested identity."""
+        payload = await self._request_json(self._member_url(member_id), operation="member")
+        return _validate_document(payload, member_id=member_id)
 
     async def get_member_by_id(self, member_id: str) -> dict[str, Any]:
         return await self.get_member(member_id)
@@ -902,4 +933,5 @@ __all__ = [
     "build_member_query_params",
     "build_member_query_string",
     "load_persisted_creator_tokens",
+    "iter_campaign_member_pages",
 ]

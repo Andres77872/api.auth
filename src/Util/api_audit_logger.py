@@ -106,6 +106,7 @@ class APIAuditLogger:
     # Endpoints to exclude from audit logging (high-frequency, low-value)
     EXCLUDED_PATHS = [
         '/ping',
+        '/system/ping',  # Docker HEALTHCHECK every 30 s and the dashboard landing's status poll
         '/health',
         '/metrics',
         '/docs',
@@ -117,6 +118,10 @@ class APIAuditLogger:
     ]
 
     REDACTED_VALUE = '***FILTERED***'
+
+    # Methods that change state. Admin reads are still audited; they are just not security events,
+    # so an operator browsing the dashboard does not bury the real signals.
+    WRITE_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
     
     @staticmethod
     def should_log_request(path: str, method: str) -> bool:
@@ -451,8 +456,10 @@ class APIAuditLogger:
         if status_code == 403:
             return True
         
+        is_write = method_upper in APIAuditLogger.WRITE_METHODS
+
         # Admin actions
-        if '/admin/' in path and user_type in ['root', 'admin']:
+        if is_write and '/admin/' in path and user_type in ['root', 'admin']:
             return True
         
         # DELETE operations
@@ -460,7 +467,7 @@ class APIAuditLogger:
             return True
         
         # User type or permission changes
-        if any(keyword in path for keyword in ['/user-type', '/permissions', '/roles']):
+        if is_write and any(keyword in path for keyword in ['/user-type', '/permissions', '/roles']):
             return True
         
         # Authenticated password change and password-reset links

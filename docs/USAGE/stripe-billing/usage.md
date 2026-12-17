@@ -19,18 +19,14 @@ The examples use these shell variables:
    `BILLING_PROVIDER_REF_ENCRYPTION_KEY`, `BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID`, and
    `BILLING_RETURN_URL_ALLOWLIST` ([secrets and keys](reference.md#secrets-and-keys)). With the
    allowlist empty, Checkout and Portal refuse every request with `503`.
-2. Turn on the flags you need. Checkout with webhooks needs:
+2. Turn billing on:
 
    ```env
    BILLING_ENABLED=true
-   BILLING_S2S_ENABLED=true
-   BILLING_CHECKOUT_ENABLED=true
-   STRIPE_BILLING_ENABLED=true
-   STRIPE_CHECKOUT_ENABLED=true
-   STRIPE_WEBHOOKS_ENABLED=true
    ```
 
-   Portal adds `BILLING_PORTAL_ENABLED` and `STRIPE_PORTAL_ENABLED`.
+   It is the only server switch. Checkout, Portal, provisioning, webhooks, and sync are turned
+   on per billing group, in the steps below.
 3. Seed the provider registry once. Creating a group fails with `503` `EXT_8200` until this runs:
 
    ```bash
@@ -107,7 +103,7 @@ A project attached to another group returns `409`; detach it there first with
      -d '{"provisioning_enabled": true}'
    ```
 
-   A `400` lists what is missing in `details.missing`.
+   On a `400`, `GET /admin/billing/$GROUP_HASH` lists what is missing in `readiness.missing`.
 2. Create a subscription plan. `features` is a JSON object sent as a string:
 
    ```bash
@@ -194,8 +190,10 @@ provisioning is allowed. To withdraw an item, archive it with
      -d '{"secret_key": "<stripe-secret-key>", "webhook_secret": "<stripe-webhook-signing-secret>"}'
    ```
 
-4. Enable the capability: `PUT .../capabilities` with `{"webhooks_enabled": true}`. Until then
-   the endpoint answers `503` and Stripe retries.
+4. Enable the capabilities: `PUT .../capabilities` with
+   `{"webhooks_enabled": true, "sync_enabled": true}`. Until webhooks are on the endpoint
+   answers `503` and Stripe retries. Sync lets the worker repair an event whose subscription
+   could not be read from Stripe or written; while it is off such an event is answered `500`.
 
 ## Enable Checkout and Portal
 
@@ -207,9 +205,10 @@ curl -X PUT "$BASE_URL/admin/billing/$GROUP_HASH/capabilities" \
 ```
 
 Checkout needs at least one active, provisioned catalog item; Portal needs a stored portal
-configuration id. `GET /admin/billing/{group_hash}` lists anything still missing under
-`readiness.missing`. Suspending or archiving the group turns every capability off; enable them
-again after reactivating it.
+configuration id. Both need a non-empty `BILLING_RETURN_URL_ALLOWLIST`.
+`GET /admin/billing/{group_hash}` lists anything still missing under `readiness.missing`.
+Suspending or archiving the group turns every capability off; enable them again after
+reactivating it.
 
 ## Read the catalog from a consuming service
 
@@ -295,7 +294,7 @@ curl -X POST "$BASE_URL/internal/users/$USER_HASH/billing/resync" \
   -d '{"project_hash": "'"$PROJECT_HASH"'", "reason": "support_ticket", "force": true}'
 ```
 
-`202` with `status` `queued` and a `correlation_id`, or `disabled` while `BILLING_SYNC_ENABLED`
-is off. When the billing sync worker runs the job, it reads the user's subscriptions from Stripe
-and writes the current one, so a later status read reflects Stripe. It does not resync
-purchases ([sync worker](architecture.md#sync-worker)).
+`202` with `status` `queued` and a `correlation_id`, or `disabled` while the project's billing
+group has `sync_enabled` off. When the billing sync worker runs the job, it reads the user's
+subscriptions from Stripe and writes the current one, so a later status read reflects Stripe.
+It does not resync purchases ([sync worker](architecture.md#sync-worker)).

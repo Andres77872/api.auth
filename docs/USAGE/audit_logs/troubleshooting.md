@@ -20,8 +20,9 @@ does not establish ownership.
 
 **Cause:** one of:
 
-- The path is excluded: `/ping`, `/health`, `/metrics`, `/docs`, `/redoc`, `/openapi.json`,
-  `/auth/validate`, `/webhooks/email` (and their sub-paths), or the method is `OPTIONS`.
+- The path is excluded: `/ping`, `/system/ping`, `/health`, `/metrics`, `/docs`, `/redoc`,
+  `/openapi.json`, `/documentation`, `/auth/validate`, `/webhooks/email` (and their sub-paths), or
+  the method is `OPTIONS`.
 - It is older than `days` (default `30`).
 - The filter uses a user or project hash instead of the internal ID.
 - Writing the audit row failed; the failure is only in the application log.
@@ -63,6 +64,26 @@ middleware resolved route templates.
 
 **Fix:** remove the type filter and use `search`, then pick the exact type from the results.
 
+### `user_login` rows that are not sign-ins
+
+**Cause:** rows written before `project_switched` and `project_switch_failed` existed. Until then
+`POST /auth/switch-project` was logged as `user_login`, successful or not, and `GET /auth/validate`,
+`GET /users/profile` and `GET /users/access-summary` wrote a `user_login` row with
+`"success": false` when they failed. Their `details.operation` is `switch_project`,
+`validate_session`, `get_user_profile` or `get_access_summary`.
+
+**Fix:** read `details.operation`. Only `user_login` (`POST /auth/login`) and
+`platform_user_login` (`POST /auth/platform/login`) are sign-ins, and only with `"success": true`;
+older failed sign-ins are `user_login` rows with `"success": false`. To list the old project
+switches:
+
+```bash
+curl "http://localhost:8000/admin/activity?activity_type_filter=user_login&search=switch_project&days=90" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+New rows of those routes use the types in [Sign-in and session types](reference.md#sign-in-and-session-types).
+
 ### Activity detail returns 400 or 404
 
 Copy the full ID from the feed. The detail endpoint accepts application IDs (`act-<32 hex>`)
@@ -78,11 +99,12 @@ caller. See [Trace a permission or user-type change](scenarios.md#trace-a-permis
 
 ### Security events are full of admin reads
 
-**Cause:** any `/admin/` request by a root or admin user is flagged, including reading the audit
-logs.
+**Cause:** rows written before admin reads stopped being flagged still have
+`security_event = true`. New `GET` requests under `/admin/` are audited but not flagged.
 
-**Fix:** filter the `api_audit` events on `response_status` or `endpoint_path` on the client, or
-use `GET /admin/audit/logs?security_event=true` with `endpoint_path` and `status_code` filters.
+**Fix:** they leave the feed as they fall out of the `days` window. Until then, filter the
+`api_audit` events on `http_method` or `endpoint_path` on the client, or use
+`GET /admin/audit/logs?security_event=true` with `endpoint_path` and `status_code` filters.
 
 ### Fewer security events than `limit`
 

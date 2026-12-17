@@ -1,10 +1,10 @@
-"""Optional local E2E RED proof for Patreon link email-loop delivery.
+"""Optional local E2E test for Patreon link email-loop delivery.
 
 Trace: `.dev/sdd/changes/patreon-account-link/tasks.md` task `1.13`.
 
 This test is intentionally skipped unless `RUN_PATREON_LOCAL_E2E=1` is set.
 When opted in, it exercises a fake Patreon API plus local Mailpit-compatible
-SMTP/HTTP capture and fails until the future Patreon link routes exist.
+SMTP/HTTP capture against the application routes.
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ TOKEN_RE = re.compile(r"(?P<token>[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{24,})")
 FORBIDDEN_RESPONSE_FIELDS = {
     "access_token",
     "refresh_token",
-    "access_token",
     "api_key",
     "patreon_user_id",
     "patreon_member_id",
@@ -77,7 +76,8 @@ class _FakePatreonAPIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path.startswith("/api/oauth2/v2/campaigns/") and parsed.path.endswith("/members"):
             self.server.calls.append({"method": "GET", "path": parsed.path, "query": parsed.query})
-            self._json(200, self.server.member_payload)
+            campaign = parsed.path.split("/")[-2]
+            self._json(self.server.member_status, self.server.campaigns.get(campaign, self.server.member_payload))
             return
         self._json(404, {"errors": [{"code": "not_found"}]})
 
@@ -91,6 +91,8 @@ class _FakePatreonAPIServer(ThreadingHTTPServer):
     def __init__(self, member_payload: dict[str, Any]) -> None:
         super().__init__(("127.0.0.1", 0), _FakePatreonAPIHandler)
         self.member_payload = member_payload
+        self.campaigns: dict[str, dict[str, Any]] = {}
+        self.member_status = 200
         self.calls: list[dict[str, str]] = []
         self._thread: threading.Thread | None = None
 
@@ -223,7 +225,9 @@ async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(cl
     assert proof_token in proof_message["HTML"] and proof_token in proof_message["Text"]
     confirm = await client.post(LINK_CONFIRM_PATH, json={"token": proof_token}, headers=auth_headers)
     _assert_future_route_exists(confirm, LINK_CONFIRM_PATH)
-    assert confirm.status_code in {200, 202}
+    assert confirm.status_code == 200
+    assert confirm.json()["link_status"] == "linked"
+    assert confirm.json()["entitlement"]["tier_code"] == "artisan"
     _assert_no_session_or_raw_provider_leak(confirm, context="proof confirm")
 
     status = await client.get(LINK_STATUS_PATH, headers=auth_headers)

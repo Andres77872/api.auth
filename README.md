@@ -71,13 +71,14 @@ Set `PUBLIC_API_BASE_URL` to the HTTPS origin of api.auth to enable the OAuth is
 - Resync jobs queued by webhooks and the S2S resync route are processed by `src/workers/billing_sync_worker.py`, which the Docker entrypoint starts (see Docker below).
 
 ### 🟠 Patreon Entitlements
+- A consumer links once across projects. After validating the session and its project, read `GET /auth/patreon/link/status` with the holder's token. Check the link separately from the fresh, active tier. Each application decides its benefits. See the [integration guide](docs/USAGE/patreon-link/README.md).
 - Patreon is entitlement/link proof only; it does not issue local sessions, JWTs, refresh tokens, cookies, or API keys.
 - Authenticated link lifecycle: request proof, confirm proof, read status, and unlink. Request, confirm, and unlink also require a recent authentication.
 - ROOT-only Patreon admin status, entitlement, tier-map, sync-job, webhook, and resync APIs.
 - S2S entitlement read/resync routes for trusted consumers, authenticated only by the dedicated `PATREON_S2S_BEARER_TOKEN`.
 - Webhook intake at `/webhooks/patreon`, verified with `X-Patreon-Signature` over the raw body.
-- The Patreon sync worker drains webhook- and admin-triggered resync jobs; the Docker entrypoint starts it.
-- Every Patreon feature flag defaults to off; disabled surfaces answer with neutral or disabled responses.
+- Verified webhooks durably request reconciliation. The worker checks all configured campaigns before publishing a tier. Use the [runbook](docs/RUNBOOKS/patreon-link.md) to verify coverage, upgrade existing installations and recover stalled work.
+- Feature switches default to off. The holder can still check or remove an existing link while new linking is disabled.
 
 ### 🛡️ Security and Operations
 - UUID-style public identifiers such as `usr-{UUID4}` and `proj-{UUID4}`.
@@ -106,6 +107,8 @@ python -m uvicorn src.main:app --reload --proxy-headers --forwarded-allow-ips "$
 # 5. Smoke test
 curl -H "User-Agent: local-smoke/1.0" http://localhost:8000/system/ping
 ```
+
+For day-to-day development, `scripts/run_dev.sh` runs the whole stack from `.env` with the production process set and server flags: the API with `--reload` on `127.0.0.1:5000`, the email, Patreon and billing workers, and an HTTPS listener on `https://auth-dev.localhost:8443` when `.dev/mcp-local` holds the local certificate. Email is captured by a local Mailpit container (inbox on `http://127.0.0.1:8025`). When `DB_HOST` is not a loopback address, the database is shared with a deployment, so the Patreon and billing workers stay off unless you pass `--shared-workers`. Run `scripts/run_dev.sh --check` to print the resolved configuration and feature readiness without starting anything, and `--help` for the other options.
 
 `src/__init__.py` loads the project `.env` before runtime imports; variables already exported in the environment take precedence. Use `scripts/recreate_database.py` only when you intentionally want to drop and rebuild `magic_auth`; it is destructive and asks for confirmation.
 
@@ -318,7 +321,7 @@ docker run --env-file .env -p 8000:8000 api-auth
 
 The container entrypoint ([scripts/docker-entrypoint.sh](scripts/docker-entrypoint.sh)) starts the API server, the email outbox worker, the Patreon sync worker, and the billing sync worker. Set `PATREON_SYNC_WORKER_ENABLED=0` or `BILLING_SYNC_WORKER_ENABLED=0` if that worker should not start in the container, for example when it runs as its own deployment.
 
-The billing sync worker processes queued billing resync jobs and runs billing retention purges only while billing sync is enabled (`BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED`); otherwise it only writes its heartbeat. Its heartbeat id defaults to `container-<HOSTNAME>-billing` (override with `BILLING_WORKER_ID`).
+The billing sync worker processes queued billing resync jobs while `BILLING_ENABLED` is on, and only for billing groups whose `sync_enabled` capability is on (set per group in the dashboard or with `PUT /admin/billing/{group_hash}/capabilities`); the jobs of other groups wait until their sync is turned on. It runs the billing retention purge either way. Its heartbeat id defaults to `container-<HOSTNAME>-billing` (override with `BILLING_WORKER_ID`).
 
 For routine host-side tests, use the serial batch runner:
 

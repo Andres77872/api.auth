@@ -300,8 +300,8 @@ async def test_s2s_entitlement_requires_dedicated_bearer_and_rejects_cookie_only
 
     cookie_only = await client.get(
         path,
-        cookies={"access_token": "local-session-cookie-must-not-authorize-s2s"},
-        headers={"User-Agent": "patreon-s2s-red-contract-test"},
+        headers={"User-Agent": "patreon-s2s-red-contract-test",
+                 "Cookie": "access_token=local-session-cookie-must-not-authorize-s2s"},
     )
     assert cookie_only.status_code in {401, 403}, "browser cookies must never authorize the internal S2S endpoint"
     _assert_generic_denial(cookie_only, context="cookie-only denial")
@@ -309,6 +309,31 @@ async def test_s2s_entitlement_requires_dedicated_bearer_and_rejects_cookie_only
     wrong_bearer = await client.get(path, headers=_auth_headers("wrong-patreon-s2s-token-not-real"))
     assert wrong_bearer.status_code in {401, 403}, "invalid S2S bearer must be denied generically"
     _assert_generic_denial(wrong_bearer, context="wrong bearer denial")
+
+
+@pytest.mark.asyncio
+async def test_s2s_storage_error_is_temporary_and_generic(client, monkeypatch):
+    monkeypatch.setenv("PATREON_S2S_ENTITLEMENT_ENABLED", "true")
+    monkeypatch.setenv("PATREON_S2S_BEARER_TOKEN", S2S_TOKEN)
+    with _patched_entitlement_result(None) as read:
+        read.side_effect = RuntimeError("private-error-details")
+        response = await client.get(_path("usr_contract_unknown_missing_001"), headers=_auth_headers())
+    assert response.status_code == 503
+    assert response.json()["success"] is False
+    assert "private-error-details" not in response.text
+    _assert_generic_denial(response, context="unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", [{"entitlement": {}}, {"link_status": "linked"},
+                                   {"link_status": "none", "entitlement_status": "active"}])
+async def test_malformed_s2s_row_remains_indeterminate(client, monkeypatch, row):
+    monkeypatch.setenv("PATREON_S2S_ENTITLEMENT_ENABLED", "true")
+    monkeypatch.setenv("PATREON_S2S_BEARER_TOKEN", S2S_TOKEN)
+    with _patched_entitlement_result(row):
+        response = await client.get(_path("usr_contract_unknown_missing_001"), headers=_auth_headers())
+    assert response.status_code == 503
+    _assert_generic_denial(response, context="malformed read")
 
 
 @pytest.mark.asyncio

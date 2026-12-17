@@ -153,69 +153,23 @@ def _optional_patch_targets(targets: tuple[str, ...], value: Any):
 
 
 class WebhookCapture:
+    """One atomic database call must own both idempotency and queueing."""
     def __init__(self):
         self.deliveries = []
-        self.classifications = []
         self.resyncs = []
-        self.membership_observations = []
-        self.current_updates = []
-
-        self.db = MagicMock(name="fake_db_patreon_webhooks")
-        self.db.record_patreon_webhook_delivery.side_effect = self._record_delivery
-        self.db.get_patreon_link_by_provider_sub_hash.side_effect = self._resolve_link
-        self.db.get_entitlement_by_user_hash.side_effect = self._current_snapshot
-        self.db.observe_patreon_membership.side_effect = self._observe_membership
-        self.db.upsert_patreon_entitlement_snapshot.side_effect = self._update_current
-        self.db.mark_webhook_delivery_processed.return_value = {"status": "processed"}
-        self.db.enqueue_patreon_sync_job.side_effect = self._enqueue_resync
-        self.db.enqueue_resync.side_effect = self._enqueue_resync
-        self.db.upsert_entitlement_snapshot.side_effect = self._update_current
-        self.db.update_current_entitlement.side_effect = self._update_current
-
-        self.classifier = MagicMock(name="fake_patreon_classifier", side_effect=self._classify)
-        self.resync = MagicMock(name="fake_patreon_resync", side_effect=self._enqueue_resync)
-        self.rate_limiter = MagicMock(name="fake_patreon_webhook_rate_limiter")
+        self.db = MagicMock(spec=["accept_patreon_webhook"])
+        self.db.accept_patreon_webhook.side_effect = self._record_delivery
+        self.rate_limiter = MagicMock()
         self.rate_limiter.check_webhook_signature_failure.return_value = None
-        self.activity_log = MagicMock(name="fake_patreon_webhook_activity_log", return_value=True)
+        self.activity_log = MagicMock(return_value=True)
 
-    def _record_delivery(self, *args, **kwargs):
-        delivery_hash = kwargs.get("delivery_hash") or kwargs.get("raw_body_sha256") or f"delivery-{len(self.deliveries)}"
-        duplicate = any(item.get("delivery_hash") == delivery_hash for item in self.deliveries)
-        record = {"delivery_hash": delivery_hash, "duplicate": duplicate, "kwargs": kwargs}
-        self.deliveries.append(record)
-        return {"status": "duplicate" if duplicate else "accepted", "duplicate": duplicate}
-
-    def _classify(self, *args, **kwargs):
-        self.classifications.append({"args_count": len(args), "kwargs": kwargs})
-        return {"status": "active", "plan_code": "magic_worlds_plus", "tier_code": "artisan"}
-
-    def _enqueue_resync(self, *args, **kwargs):
-        self.resyncs.append({"args_count": len(args), "kwargs": kwargs})
-        return {"status": "queued"}
-
-    def _update_current(self, *args, **kwargs):
-        self.current_updates.append({"args_count": len(args), "kwargs": kwargs})
-        return {"status": "updated"}
-
-    def _observe_membership(self, *args, **kwargs):
-        self.membership_observations.append({"args_count": len(args), "kwargs": kwargs})
-        return {"status": "observed"}
-
-    def _resolve_link(self, *args, **kwargs):
-        return {
-            "user_id": "usr-webhook-linked-001",
-            "id": "usr-webhook-linked-001",
-            "user_hash": "usr-webhook-hash-001",
-            "external_account_id": "uea-patreon-webhook-001",
-        }
-
-    def _current_snapshot(self, *args, **kwargs):
-        return {
-            "user_hash": "usr-webhook-hash-001",
-            "status": "free",
-            "plan_code": "free",
-            "link_status": "linked",
-        }
+    def _record_delivery(self, **kwargs):
+        if any(item["delivery_hash"] == kwargs["delivery_hash"] for item in self.deliveries):
+            return {"delivery_status": "replay"}
+        self.deliveries.append(kwargs)
+        if kwargs["allowed"]:
+            self.resyncs.append(kwargs)
+        return {"delivery_status": "processed" if kwargs["allowed"] else "ignored"}
 
 
 def _webhook_config() -> SimpleNamespace:
@@ -245,19 +199,6 @@ def _patched_webhook_seams(capture: WebhookCapture):
             "src.Util.db.db_patreon",
         ),
         capture.db,
-    ), _optional_patch_targets(
-        (
-            "src.routes.patreon_webhooks.classify_patreon_member",
-            "src.Util.patreon.classifier.classify_patreon_member",
-        ),
-        capture.classifier,
-    ), _optional_patch_targets(
-        (
-            "src.routes.patreon_webhooks.enqueue_member_resync",
-            "src.routes.patreon_webhooks.enqueue_resync",
-            "src.Util.patreon.sync.enqueue_member_resync",
-        ),
-        capture.resync,
     ), _optional_patch_targets(
         ("src.routes.patreon_webhooks.rate_limiter",),
         capture.rate_limiter,
@@ -289,8 +230,6 @@ async def test_missing_malformed_or_invalid_signature_is_rejected_before_process
     _assert_webhook_route_exists(response)
     assert response.status_code == 401
     assert capture.deliveries == []
-    assert capture.classifications == []
-    assert capture.current_updates == []
     _assert_no_session_or_raw_provider_leaks(response, context="invalid signature response")
 
 
@@ -336,8 +275,7 @@ async def test_unsupported_event_is_ignored_safely_after_signature_verification(
 
     _assert_webhook_route_exists(response)
     assert response.status_code == 200
-    assert capture.current_updates == []
-    assert capture.classifications == []
+    assert len(capture.deliveries) == 1 and not capture.resyncs
     _assert_no_session_or_raw_provider_leaks(response, context="unsupported event response")
 
 
@@ -355,7 +293,8 @@ async def test_duplicate_delivery_is_idempotent_and_does_not_repeat_side_effects
     _assert_webhook_route_exists(second)
     assert first.status_code == 200
     assert second.status_code == 200
-    assert len(capture.current_updates) <= 1, "replayed Patreon webhook must not repeat entitlement side effects"
+    assert len(capture.resyncs) == 1
+    assert capture.resyncs[0]["provider_sub_hash"] is not None
     replay_rows = [
         call
         for call in capture.activity_log.call_args_list
@@ -366,63 +305,32 @@ async def test_duplicate_delivery_is_idempotent_and_does_not_repeat_side_effects
 
 
 @pytest.mark.asyncio
-async def test_processing_failure_after_delivery_ledger_enqueues_source_of_truth_resync(client):
+@pytest.mark.parametrize("failure", [RuntimeError("private failure"), None, {"delivery_status": "received"}])
+async def test_unconfirmed_transaction_requests_redelivery(client, failure):
     capture = WebhookCapture()
-    raw_body = _raw_fixture("member_update_active")
-    headers = _signed_headers("member_update_active")
-
-    async def fail_after_ledger(*args, **kwargs):
-        raise RuntimeError("simulated post-ledger processing failure")
-
-    with _patched_webhook_seams(capture), _optional_patch_targets(
-        ("src.routes.patreon_webhooks._process_verified_member_payload",),
-        fail_after_ledger,
-    ):
-        first = await _post_webhook(client, raw_body, headers)
-        replay = await _post_webhook(client, raw_body, headers)
-
-    _assert_webhook_route_exists(first)
-    _assert_webhook_route_exists(replay)
-    # A queued source-of-truth resync corrects the entitlement, so the delivery is
-    # acknowledged: repeated non-2xx answers make Patreon pause the whole webhook.
-    assert first.status_code == 200
-    assert replay.status_code == 200
-    assert len(capture.deliveries) == 2
-    assert capture.deliveries[1]["duplicate"] is True
-    assert capture.resyncs, "post-ledger processing failure must schedule source-of-truth resync"
-    assert any(
-        item["kwargs"].get("sanitized_metadata", {}).get("reason") == "processing_failed_after_delivery_ledger"
-        for item in capture.resyncs
-    )
-    assert capture.current_updates == []
-    _assert_no_session_or_raw_provider_leaks(first, context="post-ledger failure response")
-    _assert_no_session_or_raw_provider_leaks(replay, context="post-ledger replay response")
+    raw = _raw_fixture("member_delete_partial")
+    headers = _signed_headers("member_delete_partial")
+    receive = capture.db.accept_patreon_webhook
+    receive.side_effect = [failure, {"delivery_status": "processed"}, {"delivery_status": "replay"}]
+    with _patched_webhook_seams(capture):
+        first = await _post_webhook(client, raw, headers)
+        second = await _post_webhook(client, raw, headers)
+        duplicate = await _post_webhook(client, raw, headers)
+    assert [r.status_code for r in (first, second, duplicate)] == [500, 200, 200]
+    assert len({call.kwargs["delivery_hash"] for call in receive.call_args_list}) == 1
+    assert "private failure" not in first.text
+    _assert_no_session_or_raw_provider_leaks(first, context="uncommitted")
 
 
 @pytest.mark.asyncio
-async def test_processing_failure_without_resync_asks_patreon_to_redeliver(client):
+async def test_local_hash_failure_cannot_mark_a_delivery_ignored_or_guess_an_owner(client):
     capture = WebhookCapture()
-    raw_body = _raw_fixture("member_update_active")
-    headers = _signed_headers("member_update_active")
-
-    async def fail_after_ledger(*args, **kwargs):
-        raise RuntimeError("simulated post-ledger processing failure")
-
-    async def resync_unavailable(**kwargs):
-        return False
-
-    with _patched_webhook_seams(capture), _optional_patch_targets(
-        ("src.routes.patreon_webhooks._process_verified_member_payload",),
-        fail_after_ledger,
-    ), _optional_patch_targets(
-        ("src.routes.patreon_webhooks._enqueue_member_source_of_truth_resync",),
-        resync_unavailable,
+    with _patched_webhook_seams(capture), patch(
+        "src.routes.patreon_webhooks.hash_patreon_identifier", side_effect=ValueError("hash offline"),
     ):
-        response = await _post_webhook(client, raw_body, headers)
-
-    _assert_webhook_route_exists(response)
-    assert response.status_code == 500
-    _assert_no_session_or_raw_provider_leaks(response, context="unrecoverable failure response")
+        response = await _post_webhook(client, _raw_fixture("member_update_active"), _signed_headers("member_update_active"))
+    assert response.status_code == 500 and "hash offline" not in response.text
+    capture.db.accept_patreon_webhook.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -431,16 +339,11 @@ async def test_partial_payload_enqueues_resync_without_destructive_downgrade(cli
     raw_body = _raw_fixture("member_delete_partial")
     headers = _signed_headers("member_delete_partial")
 
-    forbidden_downgrade = MagicMock(side_effect=AssertionError("partial webhook must not destructively downgrade current entitlement"))
-    capture.db.update_current_entitlement.side_effect = forbidden_downgrade
-    capture.db.upsert_entitlement_snapshot.side_effect = forbidden_downgrade
-
     with _patched_webhook_seams(capture):
         response = await _post_webhook(client, raw_body, headers)
 
     _assert_webhook_route_exists(response)
     assert response.status_code == 200
-    assert capture.current_updates == []
     assert capture.resyncs, "partial payload must enqueue source-of-truth resync instead of downgrading"
     _assert_no_session_or_raw_provider_leaks(response, context="partial webhook response")
 
@@ -450,18 +353,11 @@ async def test_unknown_tier_or_out_of_order_payload_does_not_grant_paid_entitlem
     capture = WebhookCapture()
     raw_body = _raw_fixture("pledge_update_unknown_tier")
     headers = _signed_headers("pledge_update_unknown_tier")
-    capture.classifier.side_effect = lambda *args, **kwargs: {
-        "status": "pending",
-        "plan_code": "free",
-        "tier_code": None,
-        "reason": "tier_map_miss",
-    }
-
     with _patched_webhook_seams(capture):
         response = await _post_webhook(client, raw_body, headers)
 
     _assert_webhook_route_exists(response)
     assert response.status_code == 200
-    for update in capture.current_updates:
-        assert "magic_worlds_plus" not in repr(update), "unknown tier webhook must not grant paid entitlement directly"
+    assert len(capture.resyncs) == 1
+    assert not {"plan_code", "tier_code", "entitlement"} & set(capture.resyncs[0])
     _assert_no_session_or_raw_provider_leaks(response, context="unknown tier webhook response")

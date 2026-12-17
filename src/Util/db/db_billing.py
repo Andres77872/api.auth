@@ -826,6 +826,20 @@ def set_billing_group_capabilities(*, id: str, checkout_enabled: bool | None, po
     )
 
 
+def set_billing_group_sync_enabled(*, id: str, sync_enabled: bool | None) -> dict[str, Any] | None:
+    """Turn the group's sync capability on or off; ``None`` keeps it.
+
+    The trigger keeps it off while the group or its credentials are not ``active``.
+    """
+
+    return _callproc_one(
+        "sp_billing_group_set_sync_enabled",
+        [id, sync_enabled],
+        context=f"set_billing_group_sync_enabled(id={id})",
+        commit=True,
+    )
+
+
 def set_billing_group_credentials(
     *,
     id: str,
@@ -1248,6 +1262,7 @@ __all__ = [
     "resolve_user_project",
     "run_retention_purge",
     "set_billing_group_capabilities",
+    "set_billing_group_sync_enabled",
     "set_billing_group_credentials",
     "set_catalog_item_active",
     "set_catalog_item_failed",

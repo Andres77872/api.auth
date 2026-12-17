@@ -121,7 +121,6 @@ def _assert_no_session_or_raw_provider_leaks(response: httpx.Response, *, contex
     ],
 )
 async def test_invalid_signature_is_rejected_before_delivery_or_mutation(monkeypatch, filename: str, headers: dict[str, str] | None):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     request_headers = {"Content-Type": "application/json", "User-Agent": "stripe-invalid-signature-test"}
     if headers is None:
@@ -138,7 +137,6 @@ async def test_invalid_signature_is_rejected_before_delivery_or_mutation(monkeyp
 
 @pytest.mark.asyncio
 async def test_valid_unsupported_event_is_accepted_as_noop_without_mutation(monkeypatch):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     async with _webhook_client() as client:
         response = await client.post(WEBHOOK_PATH, content=_raw_fixture("unsupported_customer_updated.json"), headers=_headers("unsupported_customer_updated.json"))
@@ -151,8 +149,6 @@ async def test_valid_unsupported_event_is_accepted_as_noop_without_mutation(monk
 @pytest.mark.asyncio
 async def test_duplicate_webhook_replay_is_idempotent_and_does_not_repeat_side_effects(monkeypatch):
     from tests.integration.test_stripe_webhook_delivery_ledger import FakeDeliveryLedger
-
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     route_module = _future_route_module()
     ledger = FakeDeliveryLedger()
@@ -182,10 +178,7 @@ async def test_duplicate_webhook_replay_is_idempotent_and_does_not_repeat_side_e
 @pytest.mark.asyncio
 async def test_failed_invoice_stores_the_state_stripe_returns_with_encrypted_refs_and_no_job(monkeypatch, stored_group_credentials):
     """`invoice.payment_failed` used to be stored as `past_due`, incomplete, with a job to learn the real state."""
-
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")
     route_module = _future_route_module()
     monkeypatch.setenv("BILLING_ID_HMAC_SECRET", "fixture-only-billing-hmac-key")
     monkeypatch.setenv("BILLING_PROVIDER_REF_ENCRYPTION_KEY", "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
@@ -242,8 +235,6 @@ def _stale_signature(route_module, raw_body: bytes, *, age_seconds: int = 3600) 
 @pytest.mark.asyncio
 async def test_debug_mode_alone_does_not_disable_the_signature_timestamp_check(monkeypatch):
     """A replayed delivery signed an hour ago is outside Stripe's tolerance. Timestamp tolerance applies in every process, including pytest and debug servers."""
-
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     monkeypatch.setenv("DEBUG_MODE", "true")
     route_module = _future_route_module()

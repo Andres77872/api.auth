@@ -73,6 +73,7 @@ REQUIRED_PROCEDURES = (
     "sp_billing_group_create",
     "sp_billing_group_update",
     "sp_billing_group_set_capabilities",
+    "sp_billing_group_set_sync_enabled",
     "sp_billing_group_set_credentials",
     "sp_billing_group_get_operational_credentials",
     "sp_billing_group_get_by_hash",

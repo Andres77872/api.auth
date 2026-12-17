@@ -14,6 +14,7 @@ from src.Util.api_audit_logger import APIAuditLogger, generate_audit_id, generat
 class TestShouldLogRequest:
     @pytest.mark.parametrize("path", [
         "/ping",
+        "/system/ping",
         "/health",
         "/metrics",
         "/docs",
@@ -22,6 +23,11 @@ class TestShouldLogRequest:
     ])
     def test_excluded_paths_return_false(self, path):
         assert APIAuditLogger.should_log_request(path, "GET") is False
+
+    @pytest.mark.parametrize("path", ["/system/health", "/system/info", "/system/pings"])
+    def test_other_system_routes_are_still_logged(self, path):
+        """Only the liveness probe is excluded, not the rest of /system."""
+        assert APIAuditLogger.should_log_request(path, "GET") is True
 
     @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
     def test_auth_validate_is_excluded_for_every_method(self, method):
@@ -265,6 +271,25 @@ class TestIsSecurityEvent:
     def test_admin_action_by_consumer_not_security(self):
         # Consumer accessing admin path is not flagged as security event (they'd get 403)
         assert APIAuditLogger.is_security_event("/admin/users", "GET", 200, "consumer") is False
+
+    @pytest.mark.parametrize("user_type", ["root", "admin"])
+    @pytest.mark.parametrize("path", ["/admin/users", "/admin/audit/logs", "/admin/health"])
+    def test_admin_reads_are_not_security_events(self, path, user_type):
+        """Browsing the dashboard must not fill the security-events feed."""
+        assert APIAuditLogger.is_security_event(path, "GET", 200, user_type) is False
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    def test_admin_writes_are_security_events(self, method):
+        assert APIAuditLogger.is_security_event("/admin/users", method, 200, "root") is True
+
+    def test_refused_admin_read_is_security_event(self):
+        assert APIAuditLogger.is_security_event("/admin/users", "GET", 403, "admin") is True
+
+    @pytest.mark.parametrize(
+        "path", ["/user-type/usr-abc", "/permissions/perm-abc", "/roles/role-abc"]
+    )
+    def test_user_type_permission_and_role_reads_are_not_security_events(self, path):
+        assert APIAuditLogger.is_security_event(path, "GET", 200, "root") is False
 
 
 # ─── generate_tags ──────────────────────────────────────────────────────────

@@ -32,9 +32,9 @@ The Magic Auth database implements a sophisticated **multi-project authenticatio
 - **Hierarchical Groups**: Both user groups and project groups support parent-child hierarchies
 - **Global Role System**: Roles with permission groups containing individual permissions
 - **Scoped Permissions**: Grant or deny permissions at project-group level with priority
-- **Comprehensive Auditing**: Full activity logging with 100 activity types in the canonical SQL seed
+- **Comprehensive Auditing**: Full activity logging with 102 activity types in the canonical SQL seed
 - **Error Tracking**: Dedicated error logging with statistics and alerting
-- **Performance Optimized**: 77 explicit indexes, permission caching, and 18 SQL views
+- **Performance Optimized**: 77 explicit indexes, permission caching, and 19 SQL views
 
 ---
 
@@ -188,7 +188,7 @@ for provisioning and backup requirements.
 |-------|-------------|
 | `api_audit_log` | Complete API request/response logging |
 | `activity_logs` | User and system activity tracking |
-| `activity_catalog` | 100 seeded activity type definitions |
+| `activity_catalog` | 102 seeded activity type definitions |
 | `permission_audit_log` | Permission change audit trail |
 | `role_assignment_history` | Role/permission assignment history |
 
@@ -243,7 +243,7 @@ for provisioning and backup requirements.
 | Procedure | Description |
 |-----------|-------------|
 | `sp_user_login` | Authenticate user by username or email |
-| `sp_update_last_login` | Update user's last login timestamp |
+| `sp_update_last_login` | Stamp the user's last sign-in time after a successful login |
 | `sp_get_user_by_id` | Get user by internal ID |
 | `sp_get_user_by_hash` | Get user by public hash |
 | `sp_get_user_type` | Get user's type (root/admin/consumer) |
@@ -494,13 +494,27 @@ definition. Additional authoritative procedure families are:
 |------|-----------:|--------|
 | `13_api_keys.sql` | 9 | API-key lifecycle and validation |
 | `15_external_accounts.sql` | 5 | External identity linking |
-| `16_patreon_entitlements.sql` | 21 | Patreon link/entitlement facts |
+| `16_patreon_entitlements.sql` | 27 | Patreon account links, verified observations, effective levels and recovery |
 | `17_billing_provider_facts.sql` | 24 | Provider-neutral billing facts |
-| `18_billing_groups.sql` | 28 | Billing groups, catalog, credentials, and session-plan resolution |
+| `18_billing_groups.sql` | 29 | Billing groups, catalog, credentials, and session-plan resolution |
 
 ---
 
 ## Views Reference
+
+### Patreon
+
+`v_patreon_effective_entitlements` resolves one current or last closed Patreon
+account per active user with account history. The holder, internal read,
+admin pagination and health counts share its freshness and membership rules.
+
+One observation version protects each owner's classification across all
+campaigns. `sp_patreon_entitlement_snapshot_upsert_v3` publishes the selected
+membership and other evidence in the same transaction. The webhook receipt
+and queue operation also commit together. An expected account, a claim
+version and an unexpired lease prevent obsolete worker writes.
+For an existing installation, use the
+[targeted upgrade and recovery procedure](../../docs/RUNBOOKS/patreon-link.md#existing-installations-with-the-original-patreon-schema).
 
 ### Access & Authorization Views
 
@@ -549,7 +563,6 @@ definition. Additional authoritative procedure families are:
 | `tr_validate_user_group_hierarchy_update` | `user_groups` | Prevent circular references (UPDATE) |
 | `tr_validate_project_group_hierarchy` | `project_groups` | Prevent circular references (INSERT) |
 | `tr_validate_project_group_hierarchy_update` | `project_groups` | Prevent circular references (UPDATE) |
-| `tr_users_updated_at` | `users` | Auto-update timestamp |
 | `tr_projects_updated_at` | `projects` | Auto-update timestamp |
 | `tr_user_groups_updated_at` | `user_groups` | Auto-update timestamp |
 | `tr_project_groups_updated_at` | `project_groups` | Auto-update timestamp |
@@ -560,12 +573,13 @@ definition. Additional authoritative procedure families are:
 | `tr_validate_bulk_operation_counts` | `bulk_operations_log` | Validate counts |
 | `tr_validate_bulk_operation_completion` | `bulk_operations_log` | Validate completion time |
 
-### Activity Logging Triggers - Core Entities (`01_activity_logging_triggers.sql`) - 21 Triggers
+### Activity Logging Triggers - Core Entities (`01_activity_logging_triggers.sql`) - 22 Triggers
 
 | Trigger | Table | Event | Activity Type |
 |---------|-------|-------|---------------|
 | `trg_after_user_insert` | `users` | INSERT | `user_registration` |
-| `trg_after_user_update` | `users` | UPDATE | `user_update/type_changed/status_change` |
+| `tr_users_updated_at` | `users` | BEFORE UPDATE | None; sets `updated_at` unless only `last_login` changed |
+| `trg_after_user_update` | `users` | UPDATE | `user_update/type_changed/status_change`; nothing when only `last_login` changed |
 | `trg_after_user_delete` | `users` | DELETE | `user_deleted` |
 | `trg_after_project_insert` | `projects` | INSERT | `project_creation` |
 | `trg_after_project_update` | `projects` | UPDATE | `project_update/archived/unarchived/ownership_transferred` |
@@ -730,9 +744,14 @@ stores an Argon2id hash, and leaves existing active root accounts untouched. See
 
 ### Activity Catalog
 
-The canonical activity catalog seeds core, email, Patreon and provider-independent
-`oauth_*` activities. Retired Google-specific routes do not emit activities; historical
-rows remain available for audit retention.
+The canonical activity catalog seeds core, email, Patreon, provider-independent
+`oauth_*` and project-switch (`act-cat-128`, `act-cat-129`) activities. Retired
+Google-specific routes do not emit activities; their rows (`act-cat-064` through
+`act-cat-074`) stay inactive for audit retention, so those IDs are never reused.
+
+`scripts/schema_sync.py` re-applies only the Patreon and `oauth_*` catalog blocks. An
+existing database gets the project-switch rows only when that block is applied; until
+then those activities are stored with `info` severity and no catalog entry.
 
 Runtime code also reserves billing IDs `act-cat-091` through `act-cat-106`, but
 the canonical SQL bootstrap does not currently seed those 16 rows. Treat this
@@ -749,9 +768,9 @@ as a known schema/runtime gap before enabling billing activity persistence.
 - **Indexes**: 77 explicit `CREATE INDEX` / `CREATE UNIQUE INDEX` statements
 - **Stored Procedures**: 338
 - **Functions**: 1
-- **Views**: 18
+- **Views**: 19
 - **Triggers**: 148 total, including 19 group-scope coordination triggers
-- **Activity Types**: 100 seeded (including 21 provider-agnostic `oauth_*` rows, `act-cat-107` to `act-cat-127`); 16 billing IDs reserved in runtime but not yet seeded
+- **Activity Types**: 102 seeded (including 21 provider-agnostic `oauth_*` rows, `act-cat-107` to `act-cat-127`, and the 2 project-switch rows `act-cat-128` and `act-cat-129`); 16 billing IDs reserved in runtime but not yet seeded
 
 ---
 

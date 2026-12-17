@@ -463,7 +463,7 @@ def test_schema_inventory_matches_canonical_sql():
         "Indexes": 77,
         "Stored Procedures": 338,
         "Functions": 1,
-        "Views": 18,
+        "Views": 19,
         "Triggers": 148,
     }
 
@@ -476,8 +476,8 @@ def test_schema_inventory_matches_canonical_sql():
     activity_seed = (
         ROOT / "schemas" / "tables" / "08_activity_logging_tables.sql"
     ).read_text(encoding="utf-8")
-    assert len(set(re.findall(r"act-cat-\d{3}", activity_seed))) == 100
-    assert "100 seeded" in schema_index
+    assert len(set(re.findall(r"act-cat-\d{3}", activity_seed))) == 102
+    assert "102 seeded" in schema_index
     assert "16 billing IDs reserved in runtime but not yet seeded" in schema_index
 
 
@@ -498,14 +498,14 @@ def test_documented_activity_type_count_matches_runtime_enum():
         and len(node.targets) == 1
         and isinstance(node.targets[0], ast.Name)
     )
-    assert count == 101
+    assert count == 104
 
     for relative in (
         "docs/USAGE/audit_logs/reference.md",
         "docs/USAGE/audit_logs/usage.md",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
-        assert "101" in text
+        assert "104" in text
 
 
 def test_first_root_bootstrap_uses_operator_password_and_argon2():

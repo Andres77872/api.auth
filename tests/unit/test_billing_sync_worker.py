@@ -37,8 +37,8 @@ async def test_worker_uses_billing_group_client_for_stripe_sync(monkeypatch):
 
     worker = billing_sync_worker.BillingSyncWorker(
         worker_id="test-worker",
-        config=SimpleNamespace(sync_enabled=True, decryption_keys_by_id={"key-1": "secret"}),
-        stripe_config=SimpleNamespace(sync_enabled=True, api_version="2026-05-27.dahlia"),
+        config=SimpleNamespace(billing_enabled=True, decryption_keys_by_id={"key-1": "secret"}),
+        stripe_config=SimpleNamespace(billing_enabled=True, api_version="2026-05-27.dahlia"),
         db=SimpleNamespace(),
     )
     job = billing_sync.ClaimedBillingSyncJob(
@@ -100,7 +100,7 @@ SUBSCRIPTION_METADATA = {
 
 
 def _config():
-    return dataclasses.replace(load_billing_config(), sync_enabled=True)
+    return dataclasses.replace(load_billing_config(), billing_enabled=True)
 
 
 def _encrypted(raw_id: str, config) -> tuple[bytes, str]:
@@ -154,6 +154,11 @@ class _FakeStripe:
 
 class _FakeDb:
     def __init__(self, *, context: dict[str, Any] | None = None, lookup: dict[str, Any] | None = None, fail_writes: bool = False):
+        # The billing group's own sync capability, as `sp_billing_group_get_operational_credentials` reads it.
+        self.group_sync_enabled: Any = 1
+        self.group_lookups: list[str] = []
+        self.retention_purges = 0
+        self.claimed: list[dict[str, Any]] = []
         self.context = context or {}
         self.lookup = lookup
         self.fail_writes = fail_writes
@@ -164,6 +169,19 @@ class _FakeDb:
         self.observed: list[dict[str, Any]] = []
         self.purchases: list[dict[str, Any]] = []
         self.completed: list[dict[str, Any]] = []
+
+    def get_billing_group_operational_credentials(self, *, id: str):
+        self.group_lookups.append(id)
+        if isinstance(self.group_sync_enabled, Exception):
+            raise self.group_sync_enabled
+        return {"id": id, "status": "active", "credential_status": "active", "sync_enabled": self.group_sync_enabled}
+
+    def claim_sync_jobs(self, **_kwargs):
+        return list(self.claimed)
+
+    def run_retention_purge(self, **_kwargs):
+        self.retention_purges += 1
+        return {"webhook_delivery_rows_purged_after_90d": 0, "raw_payload_quarantine_rows_purged_after_max_30d": 0}
 
     def get_sync_context(self, **kwargs):
         self.context_calls.append(kwargs)
@@ -195,7 +213,7 @@ def _build_worker(*, client, db, config):
         db=db,
         redis=SimpleNamespace(),
         config=config,
-        stripe_config=SimpleNamespace(sync_enabled=True, api_version="2026-05-27.dahlia"),
+        stripe_config=SimpleNamespace(billing_enabled=True, api_version="2026-05-27.dahlia"),
     )
 
 
@@ -495,3 +513,131 @@ def test_current_subscription_prefers_live_over_ended_then_newest():
     assert stripe_sync.select_current_subscription(subscriptions)["id"] == "d"
     assert stripe_sync.select_current_subscription([{"id": "x", "status": "canceled", "created": 1}])["id"] == "x"
     assert stripe_sync.select_current_subscription([]) is None
+
+
+# --------------------------------------------------------------------------- per-group sync
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [0, None, False])
+async def test_job_of_a_group_with_sync_off_waits_without_asking_stripe(monkeypatch, flag):
+    """Sync is the group's own capability: turned off after the claim, the job is put back, not dropped."""
+
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    db.group_sync_enabled = flag
+    worker, invalidated = _worker(monkeypatch, client=client, db=db, config=config)
+
+    item = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert (item.status, item.reason) == ("disabled", "group_sync_disabled")
+    assert db.group_lookups == ["bg-1"]
+    assert client.calls == [] and db.observed == [] and invalidated == []
+    assert db.completed == [
+        {"job_id": "bsync-1", "status": "retry", "retry_after_seconds": 300, "last_error_redacted": "group_sync_disabled"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_group_lookup_puts_the_job_back_without_asking_stripe(monkeypatch):
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    db.group_sync_enabled = RuntimeError("db down")
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+
+    item = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert item.reason == "group_sync_disabled"
+    assert client.calls == [] and db.observed == []
+    assert [(job["status"], job["last_error_redacted"]) for job in db.completed] == [("retry", "group_sync_disabled")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [{"route": "billing_resync"}, {"route": "billing_resync", "billing_group_id": "bg-deleted"}],
+    ids=["no_group_anywhere", "group_deleted"],
+)
+async def test_job_without_a_billing_group_fails_without_asking_stripe(monkeypatch, metadata):
+    """No group means no credentials and no sync switch: the job could never run.
+
+    Deleting a group sets its jobs' column to NULL while their metadata still names it.
+    """
+
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+    row = _job_row("subscription", subscription_id="bsubrow-1", billing_group_id=None, sanitized_metadata=metadata)
+
+    item = await worker._process_claimed_job(row)
+
+    assert (item.status, item.reason) == ("failed", "billing_group_missing")
+    assert client.calls == [] and db.observed == [] and db.group_lookups == []
+    assert [(job["status"], job["last_error_redacted"]) for job in db.completed] == [("failed", "billing_group_missing")]
+
+
+@pytest.mark.asyncio
+async def test_job_claimed_while_billing_is_off_waits_without_asking_stripe(monkeypatch):
+    config = dataclasses.replace(_config(), billing_enabled=False)
+    db, client = _subscription_job_fixture(config, status="active")
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+
+    item = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert (item.status, item.reason) == ("disabled", "billing_disabled")
+    assert client.calls == [] and db.observed == [] and db.group_lookups == []
+    assert [(job["status"], job["retry_after_seconds"]) for job in db.completed] == [("retry", 300)]
+
+
+@pytest.mark.asyncio
+async def test_group_sync_turned_on_takes_effect_on_the_next_job_without_a_restart(monkeypatch):
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    db.group_sync_enabled = 0
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+    first = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    db.group_sync_enabled = 1
+    second = await worker._process_claimed_job(_job_row("subscription", subscription_id="bsubrow-1"))
+
+    assert first.reason == "group_sync_disabled"
+    assert second.status == "completed", second
+    assert len(db.observed) == 1
+
+
+@pytest.mark.asyncio
+async def test_with_billing_off_no_job_is_claimed_but_retention_still_runs(monkeypatch):
+    """`BILLING_ENABLED` stops provider work; expired local rows are still purged."""
+
+    config = dataclasses.replace(load_billing_config(), billing_enabled=False)
+    db = _FakeDb()
+    db.claimed = [_job_row("subscription", subscription_id="bsubrow-1")]
+    worker = _build_worker(client=_FakeStripe(), db=db, config=config)
+    heartbeats: list[dict[str, Any]] = []
+    monkeypatch.setattr(worker, "_record_heartbeat", lambda **kwargs: _record(heartbeats, kwargs))
+
+    result = await worker.run_once()
+
+    assert [(item.status, item.reason) for item in result.results][0] == ("disabled", "billing_disabled")
+    assert db.retention_purges == 1
+    assert db.completed == [] and db.group_lookups == []
+    assert any(item.job_type == "retention" and item.status == "completed" for item in heartbeats[0]["results"])
+
+
+@pytest.mark.asyncio
+async def test_with_billing_on_jobs_run_and_retention_runs_too(monkeypatch):
+    config = _config()
+    db, client = _subscription_job_fixture(config, status="active")
+    db.claimed = [_job_row("subscription", subscription_id="bsubrow-1")]
+    worker, _ = _worker(monkeypatch, client=client, db=db, config=config)
+    monkeypatch.setattr(worker, "_record_heartbeat", lambda **kwargs: _record([], kwargs))
+
+    result = await worker.run_once()
+
+    assert [item.status for item in result.results] == ["completed", "completed"]
+    assert result.results[1].job_type == "retention"
+    assert db.retention_purges == 1 and len(db.observed) == 1
+
+
+async def _record(sink: list[dict[str, Any]], kwargs: dict[str, Any]) -> None:
+    sink.append(kwargs)

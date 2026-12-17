@@ -632,7 +632,7 @@ class OAuthPipeline:
             await self._deny(request, resolved, record, key, "project_access_denied", user_id=user_id)
             return oauth_error_response(ErrorCode.OAUTH_PROJECT_ACCESS_DENIED, status_code=403, correlation_id=correlation_id)
 
-        from src.Util.session_issue import project_is_auth_accessible, set_token_pair_cookies
+        from src.Util.session_issue import project_is_auth_accessible, record_sign_in, set_token_pair_cookies
 
         if not project_is_auth_accessible(target_project):
             await self._deny(request, resolved, record, key, "project_inactive_or_archived", user_id=user_id)
@@ -654,6 +654,7 @@ class OAuthPipeline:
             remember_me=bool(record.remember_me),
         )
         (self.deps.set_cookies or set_token_pair_cookies)(response, token_pair)
+        record_sign_in(user_id, db)
         await self.deps.emit(
             EVENT_LOGIN_SUCCEEDED,
             resolved=resolved,

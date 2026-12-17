@@ -14,10 +14,14 @@ a root or admin token in `$ADMIN_TOKEN`.
    ```
 
 2. Repeat with `severity=warning`.
-3. Every `/admin/` request by a root or admin user is flagged too, so look past those and focus on:
+3. Every change a root or admin user makes under `/admin/` is flagged too. Focus on:
    - repeated `403` responses from one `client_ip`;
    - `401` responses on `/auth/` paths from unfamiliar addresses;
    - `DELETE` requests you do not expect;
+   - `user_login_failed` activity events (`warning`) that repeat for one username or address;
+   - `project_switch_failed` activity events (`warning`): a session was refused another project
+     (no recent sign-in, no access, a bad refresh token, or an unknown, inactive or archived
+     project);
    - activity events such as `password_reset_consumed`, `admin_password_reset_requested`,
      `password_changed` and `email_message_complained` (all `critical`).
 4. If `summary.total` equals `limit`, some events were cut. Query each source on its own with
@@ -33,13 +37,16 @@ a root or admin token in `$ADMIN_TOKEN`.
    ```
 
 2. Group the results by `client_ip` and look for many failures followed by a success.
-3. Failed logins also write `user_login` activity rows with `"success": false` and the attempted
-   username in `details` (the `user_id` is empty). Search for one username:
+3. Failed logins also write `user_login_failed` activity rows with `"success": false` and the
+   attempted username in `details` (the `user_id` is empty). Their severity is `warning`, so they
+   also appear in security events. Search for one username:
 
    ```bash
-   curl "http://localhost:8000/admin/activity?activity_type_filter=user_login&search=alice&days=7" \
+   curl "http://localhost:8000/admin/activity?activity_type_filter=user_login_failed&search=alice&days=7" \
      -H "Authorization: Bearer $ADMIN_TOKEN"
    ```
+
+   Rows written before this type was used are `user_login` rows with `"success": false`.
 
 `error_code` is empty on these audit rows, so use the status code, not the error code, to tell
 failures apart.

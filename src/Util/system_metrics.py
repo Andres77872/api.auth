@@ -14,13 +14,14 @@ from typing import Dict, Any
 import psutil
 
 from src.Util import auth_constants as constants
-from src.Util.billing.config import load_billing_config, validate_billing_readiness
+from src.Util.billing.config import ignored_billing_flags_present, load_billing_config, validate_billing_readiness
 from src.Util.billing.redaction import sanitize_billing_sensitive_text
 from src.Util.db import count_users, count_projects, count_active_sessions
 from src.Util.db_config import get_connection, redis_client
 from src.Util.auth_constants import EMAIL_WORKER_WAKE_PREFIX
 from src.Util.email.config import load_email_config, validate_email_readiness
 from src.Util.patreon.config import load_patreon_config, validate_patreon_readiness
+from src.Util.patreon import progress as patreon_progress
 from src.Util.stripe.config import load_stripe_config, validate_stripe_runtime_readiness
 
 
@@ -636,28 +637,25 @@ class SystemMetrics:
         try:
             config = load_patreon_config()
             redis_counts = SystemMetrics._redis_count_for_prefix(constants.PATREON_WEBHOOK_SIGNATURE_FAILURE_RATE_PREFIX)
-            ledger_count = 0
-            retry_count = 0
-            try:
-                row = SystemMetrics._fetch_one_metric_row(
-                    """
-                    SELECT
-                        SUM(CASE WHEN signature_valid = 0 THEN 1 ELSE 0 END) AS signature_failures,
-                        SUM(CASE WHEN status = 'failed' OR retry_after_at IS NOT NULL THEN 1 ELSE 0 END) AS retrying_deliveries
-                    FROM patreon_webhook_deliveries
-                    WHERE received_at >= DATE_SUB(NOW(), INTERVAL %s SECOND)
-                    """,
-                    (max(1, int(config.webhook_signature_failure_alert_window_seconds)),),
-                ) or {}
-                ledger_count = SystemMetrics._safe_int(row.get("signature_failures"), 0)
-                retry_count = SystemMetrics._safe_int(row.get("retrying_deliveries"), 0)
-            except Exception:
-                ledger_count = 0
-                retry_count = 0
+            row = SystemMetrics._fetch_one_metric_row(
+                """
+                SELECT SUM(signature_valid=0 AND received_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s SECOND))
+                           AS signature_failures,
+                    SUM(signature_valid=1 AND (status='failed' OR retry_after_at IS NOT NULL)) AS retrying_deliveries,
+                    SUM(signature_valid=1 AND status IN ('received','processing')) AS unfinished_deliveries
+                FROM patreon_webhook_deliveries
+                """,
+                (max(1, int(config.webhook_signature_failure_alert_window_seconds)),),
+            ) or {}
+            ledger_count = SystemMetrics._safe_int(row.get("signature_failures"), 0)
+            retry_count = SystemMetrics._safe_int(row.get("retrying_deliveries"), 0)
+            unfinished = SystemMetrics._safe_int(row.get("unfinished_deliveries"), 0)
             signature_failure_count = max(SystemMetrics._safe_int(redis_counts.get("event_count"), 0), ledger_count)
             degraded = signature_failure_count >= max(1, int(config.webhook_signature_failure_alert_limit))
             return {
-                "status": "degraded" if degraded else ("disabled" if not config.webhooks_enabled else "healthy"),
+                "status": "degraded" if degraded or unfinished or retry_count else (
+                    "disabled" if not config.webhooks_enabled else "healthy"
+                ),
                 "enabled": bool(config.webhooks_enabled),
                 "signature_failure_count": signature_failure_count,
                 "signature_failure_bucket_count": redis_counts.get("bucket_count", 0),
@@ -668,7 +666,9 @@ class SystemMetrics:
                     4,
                 ),
                 "paused": degraded,
+                "webhook_id_configured": bool(getattr(config, "webhook_id", None)),
                 "retrying_deliveries": retry_count,
+                "unfinished_deliveries": unfinished,
                 "retry_after_seconds": redis_counts.get("max_ttl_seconds"),
                 "last_check": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
@@ -693,13 +693,15 @@ class SystemMetrics:
                 SELECT
                     COUNT(*) AS current_snapshot_count,
                     SUM(CASE WHEN link_status = 'linked' THEN 1 ELSE 0 END) AS linked_count,
+                    SUM(missing_projection) AS linked_without_projection_count,
+                    SUM(CASE WHEN link_status = 'linked' AND entitlement_status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
                     SUM(CASE WHEN link_status = 'linked' AND entitlement_status = 'active' THEN 1 ELSE 0 END) AS active_paid_count,
-                    SUM(CASE WHEN link_status = 'linked' AND stale_after IS NOT NULL AND stale_after < UTC_TIMESTAMP() THEN 1 ELSE 0 END) AS stale_snapshot_count,
-                    MAX(CASE WHEN link_status = 'linked' AND stale_after IS NOT NULL AND stale_after < UTC_TIMESTAMP()
+                    SUM(CASE WHEN link_status = 'linked' AND entitlement_status = 'stale' THEN 1 ELSE 0 END) AS stale_snapshot_count,
+                    MAX(CASE WHEN link_status = 'linked' AND entitlement_status = 'stale'
                         THEN TIMESTAMPDIFF(SECOND, stale_after, UTC_TIMESTAMP()) ELSE 0 END) AS max_stale_age_seconds,
                     MAX(CASE WHEN link_status = 'linked' AND last_synced_at IS NOT NULL
                         THEN TIMESTAMPDIFF(SECOND, last_synced_at, UTC_TIMESTAMP()) ELSE NULL END) AS oldest_snapshot_age_seconds
-                FROM patreon_entitlements_current
+                FROM v_patreon_effective_entitlements
                 """
             ) or {}
             tier_row = SystemMetrics._fetch_one_metric_row(
@@ -711,10 +713,31 @@ class SystemMetrics:
                 """
             ) or {}
             stale_count = SystemMetrics._safe_int(row.get("stale_snapshot_count"), 0)
+            missing_count = SystemMetrics._safe_int(row.get("linked_without_projection_count"), 0)
+            # Expiry is an intentional read-time downgrade. Count inconsistent
+            # ownership, invalid active projections and leaked closed terms.
+            divergence = SystemMetrics._fetch_one_metric_row(
+                """
+                SELECT COUNT(*) AS divergent_count
+                FROM patreon_entitlements_current c
+                LEFT JOIN v_patreon_effective_entitlements e ON e.user_id=c.user_id
+                WHERE (c.link_status='linked' AND (e.user_id IS NULL OR e.link_status<>'linked'
+                            OR e.missing_projection=1))
+                   OR (c.entitlement_status='active' AND
+                       (e.user_id IS NULL OR e.entitlement_status NOT IN ('active','stale')))
+                   OR (c.link_status IN ('unlinked','revoked') AND
+                       (c.tier_code IS NOT NULL OR c.tier_name IS NOT NULL
+                        OR c.next_renewal_at IS NOT NULL OR c.grace_period_until IS NOT NULL))
+                """
+            ) or {}
+            divergent_count = SystemMetrics._safe_int(divergence.get("divergent_count"), 0)
             return {
-                "status": "degraded" if stale_count else "healthy",
+                "status": "degraded" if stale_count or missing_count or divergent_count else "healthy",
+                "divergent_count": divergent_count,
                 "current_snapshot_count": SystemMetrics._safe_int(row.get("current_snapshot_count"), 0),
                 "linked_count": SystemMetrics._safe_int(row.get("linked_count"), 0),
+                "linked_without_projection_count": missing_count,
+                "pending_count": SystemMetrics._safe_int(row.get("pending_count"), 0),
                 "active_paid_count": SystemMetrics._safe_int(row.get("active_paid_count"), 0),
                 "stale_snapshot_count": stale_count,
                 "max_stale_age_seconds": SystemMetrics._safe_int(row.get("max_stale_age_seconds"), 0),
@@ -852,6 +875,14 @@ class SystemMetrics:
             }
 
     @staticmethod
+    def get_patreon_reconciliation_metrics() -> Dict[str, Any]:
+        """Report complete coverage independently from worker liveness."""
+        try:
+            return patreon_progress.read(redis_client, load_patreon_config())
+        except Exception as exc:
+            return {"status": "unknown", "error": SystemMetrics._patreon_error_code(exc)}
+
+    @staticmethod
     def get_patreon_sync_queue_metrics() -> Dict[str, Any]:
         """Return aggregate sync queue retry/paused/retention status."""
 
@@ -862,6 +893,13 @@ class SystemMetrics:
                     SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_jobs,
                     SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_jobs,
                     SUM(CASE WHEN status = 'retry' THEN 1 ELSE 0 END) AS retry_jobs,
+                    SUM(status='running' AND (lease_until IS NULL OR lease_until<=UTC_TIMESTAMP())) AS expired_leases,
+                    SUM(status IN ('pending','retry') AND attempts>=max_attempts) AS exhausted_jobs,
+                    SUM(status IN ('pending','retry') AND attempts<max_attempts
+                        AND not_before<=UTC_TIMESTAMP()) AS ready_jobs,
+                    MAX(CASE WHEN status IN ('pending','retry') AND attempts<max_attempts
+                        AND not_before<=UTC_TIMESTAMP() THEN
+                        TIMESTAMPDIFF(SECOND, not_before, UTC_TIMESTAMP()) END) AS oldest_ready_age_seconds,
                     SUM(CASE WHEN status = 'failed'
                              AND COALESCE(completed_at, updated_at, created_at) >= DATE_SUB(NOW(), INTERVAL %s HOUR)
                         THEN 1 ELSE 0 END) AS failed_jobs,
@@ -873,8 +911,14 @@ class SystemMetrics:
             ) or {}
             retry_jobs = SystemMetrics._safe_int(row.get("retry_jobs"), 0)
             failed_jobs = SystemMetrics._safe_int(row.get("failed_jobs"), 0)
+            expired = SystemMetrics._safe_int(row.get("expired_leases"), 0)
+            exhausted = SystemMetrics._safe_int(row.get("exhausted_jobs"), 0)
             return {
-                "status": "degraded" if failed_jobs else ("retrying" if retry_jobs else "healthy"),
+                "status": "degraded" if failed_jobs or expired or exhausted else ("retrying" if retry_jobs else "healthy"),
+                "ready_jobs": SystemMetrics._safe_int(row.get("ready_jobs"), 0),
+                "oldest_ready_age_seconds": row.get("oldest_ready_age_seconds"),
+                "expired_leases": expired,
+                "exhausted_jobs": exhausted,
                 "pending_jobs": SystemMetrics._safe_int(row.get("pending_jobs"), 0),
                 "running_jobs": SystemMetrics._safe_int(row.get("running_jobs"), 0),
                 "retry_jobs": retry_jobs,
@@ -906,6 +950,7 @@ class SystemMetrics:
         proof_delivery = SystemMetrics.get_patreon_proof_delivery_health()
         s2s = SystemMetrics.get_patreon_s2s_health()
         worker = SystemMetrics.get_patreon_worker_metrics()
+        reconciliation = SystemMetrics.get_patreon_reconciliation_metrics()
         sync_queue = SystemMetrics.get_patreon_sync_queue_metrics()
 
         tier_map_misses = SystemMetrics._safe_int(snapshots.get("tier_map_misses_24h"), 0)
@@ -934,6 +979,7 @@ class SystemMetrics:
             proof_delivery.get("status"),
             s2s.get("status"),
             worker.get("status"),
+            reconciliation.get("status"),
             sync_queue.get("status"),
             db_timezone.get("status"),
         ]
@@ -962,6 +1008,7 @@ class SystemMetrics:
             "proof_delivery": proof_delivery,
             "s2s": s2s,
             "worker": worker,
+            "reconciliation": reconciliation,
             "sync_queue": sync_queue,
             "metrics": {
                 "patreon_ready": bool(readiness.get("ready")),
@@ -975,6 +1022,11 @@ class SystemMetrics:
                 "patreon_proof_delivery_failed_24h": proof_delivery.get("failed_24h", 0),
                 "patreon_s2s_ready": bool(s2s.get("ready")),
                 "patreon_sync_worker_heartbeat_age_seconds": worker.get("latest_heartbeat_age_seconds"),
+                "patreon_last_complete_age_seconds": reconciliation.get("last_complete_age_seconds"),
+                "patreon_oldest_ready_age_seconds": sync_queue.get("oldest_ready_age_seconds"),
+                "patreon_divergent_count": snapshots.get("divergent_count"),
+                **{f"patreon_{name}_today_utc": (reconciliation.get("today_utc") or {}).get(name)
+                   for name in patreon_progress.COUNTERS},
                 "patreon_retention_job_status": worker.get("retention_job_status") or sync_queue.get("last_retention_completed_at"),
             },
         }
@@ -1078,6 +1130,8 @@ class SystemMetrics:
                 "portal_ready": bool(readiness.portal_ready),
                 "sync_ready": bool(readiness.sync_ready),
                 "feature_flags": dict(billing_config.primary_feature_flags),
+                # Retired global switches still set in the environment: names only, ignored.
+                "ignored_flags": ignored_billing_flags_present(),
                 "retention": {
                     "webhook_delivery_retention_days": billing_config.webhook_delivery_retention_days,
                     "raw_payload_retention_days": billing_config.raw_payload_retention_days,
@@ -1132,11 +1186,7 @@ class SystemMetrics:
             if readiness.enabled and per_group is not None:
                 if per_group["groups_total"] > 0 and per_group["credentials_active"] == 0:
                     status, reason = "not_ready", "no_group_credentials_active"
-                elif (
-                    config.webhooks_enabled
-                    and per_group["webhook_secret_missing_active_groups"] > 0
-                    and status == "healthy"
-                ):
+                elif per_group["webhook_secret_missing_active_groups"] > 0 and status == "healthy":
                     status, reason = "degraded", "group_webhook_secret_missing"
 
             payload: Dict[str, Any] = {
@@ -1173,7 +1223,7 @@ class SystemMetrics:
 
         try:
             config = load_stripe_config()
-            if not config.webhooks_enabled:
+            if not config.billing_enabled:
                 return {
                     "status": "disabled",
                     "enabled": False,
@@ -1270,10 +1320,10 @@ class SystemMetrics:
                 signature_failures,
             )
             degraded = signature_failure_count >= max(1, failure_limit)
-            status = "degraded" if degraded else ("disabled" if not config.webhooks_enabled else "healthy")
+            status = "degraded" if degraded else ("disabled" if not config.billing_enabled else "healthy")
             return {
                 "status": status,
-                "enabled": bool(config.webhooks_enabled),
+                "enabled": bool(config.billing_enabled),
                 "signature_failure_count": signature_failure_count,
                 "signature_failure_bucket_count": redis_counts.get("bucket_count", 0),
                 "signature_failure_window_seconds": failure_window_seconds,
@@ -1348,9 +1398,8 @@ class SystemMetrics:
         """Return billing sync-worker heartbeat/counter visibility."""
 
         try:
-            billing_config = load_billing_config()
-            stripe_config = load_stripe_config()
-            sync_enabled = bool(billing_config.sync_enabled or stripe_config.sync_enabled)
+            # The worker runs jobs while BILLING_ENABLED is on; each group turns its own sync on.
+            sync_enabled = bool(load_billing_config().billing_enabled)
             if not sync_enabled:
                 return {
                     "status": "disabled",

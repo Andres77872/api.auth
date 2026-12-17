@@ -246,9 +246,9 @@ def _extract_bearer_token(request: Request) -> str | None:
 
 
 def _s2s_feature_ready(config: BillingConfig) -> bool:
+    # BILLING_ENABLED is the only switch: the S2S routes exist once a bearer is configured.
     return bool(
         config.billing_enabled
-        and config.s2s_enabled
         and config.s2s_bearer_token
         and config.id_hmac_secret
     )
@@ -616,17 +616,8 @@ def _group_feature_ready_response(
     stripe_config: Any,
     feature: str,
 ) -> JSONResponse | None:
-    if not billing_config.billing_enabled:
-        return _generic_error_response(status_code=503)
-    if feature == "checkout" and not billing_config.checkout_enabled:
-        return _generic_error_response(status_code=503)
-    if feature == "portal" and not billing_config.portal_enabled:
-        return _generic_error_response(status_code=503)
-    if not (getattr(stripe_config, "billing_enabled", False) and getattr(stripe_config, "stripe_billing_enabled", False)):
-        return _generic_error_response(status_code=503)
-    if feature == "checkout" and not getattr(stripe_config, "checkout_enabled", False):
-        return _generic_error_response(status_code=503)
-    if feature == "portal" and not getattr(stripe_config, "portal_enabled", False):
+    # BILLING_ENABLED is the only global switch; checkout and portal are the group's own flags.
+    if not (billing_config.billing_enabled and getattr(stripe_config, "billing_enabled", False)):
         return _generic_error_response(status_code=503)
     if not group:
         return _generic_error_response(status_code=422)
@@ -801,7 +792,7 @@ async def get_internal_billing_status(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Responses:** `200` with `billing`. No billing facts, an unknown user or project, a project
@@ -899,7 +890,7 @@ async def get_internal_project_catalog(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Responses:** `200` with `subscriptions`, `credit_packs`, and `billing_group_hash`. A
@@ -954,8 +945,7 @@ async def get_internal_project_catalog(
                 "active, no secret key, group checkout off)."
             ),
             503: (
-                "`{\"success\": false, ...}`: `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_CHECKOUT_ENABLED`, "
-                "`STRIPE_BILLING_ENABLED`, or `STRIPE_CHECKOUT_ENABLED` is off; or the group's Stripe account, customer, "
+                "`{\"success\": false, ...}`: `BILLING_RETURN_URL_ALLOWLIST` is empty; or the group's Stripe account, customer, "
                 "or session could not be used or created; or, with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, "
                 "the user's current subscription status could not be read. Stripe errors that carry their own HTTP "
                 "status are returned with that status."
@@ -982,7 +972,7 @@ async def create_internal_billing_checkout(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Request:** JSON. `intent_type` `subscription` requires `plan_code` and `tier_code`;
@@ -1192,8 +1182,7 @@ async def create_internal_billing_checkout(
                 "group portal off, no portal configuration); or the user has no Stripe customer in the group yet."
             ),
             503: (
-                "`{\"success\": false, ...}`: `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_PORTAL_ENABLED`, "
-                "`STRIPE_BILLING_ENABLED`, or `STRIPE_PORTAL_ENABLED` is off; or the Stripe call failed. Stripe "
+                "`{\"success\": false, ...}`: `BILLING_RETURN_URL_ALLOWLIST` is empty; or the Stripe call failed. Stripe "
                 "errors that carry their own HTTP status are returned with that status."
             ),
         }
@@ -1215,7 +1204,7 @@ async def create_internal_billing_portal(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Request:** JSON. `return_url` must use an origin in `BILLING_RETURN_URL_ALLOWLIST`; with
@@ -1322,7 +1311,7 @@ async def get_internal_billing_purchase_status(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Lookup:** the purchase must belong to `user_hash` and to `project_hash`, the project it
@@ -1392,13 +1381,14 @@ async def enqueue_internal_billing_resync(
 
     **Auth:** dedicated billing S2S bearer, `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>`;
     user access tokens, cookies, and API keys are not accepted. A non-empty `User-Agent` header
-    is also required. When `BILLING_ENABLED` or `BILLING_S2S_ENABLED` is off, or the bearer or
+    is also required. When `BILLING_ENABLED` is off, or the bearer or
     `BILLING_ID_HMAC_SECRET` is not configured, every call gets `401`.
 
     **Responses:** `202` in every accepted case; read `status`:
     - `queued` (`accepted` true, with `correlation_id`): the job is in the billing sync queue.
       Jobs are processed only by the billing sync worker, which runs as a separate process.
-    - `disabled` (`accepted` false): `BILLING_SYNC_ENABLED` is off; nothing is queued.
+    - `disabled` (`accepted` false): the project's billing group has its `sync_enabled`
+      capability off (or the project has no billing group); nothing is queued.
     - `degraded` (`accepted` false): the job could not be queued.
     """
 
@@ -1416,7 +1406,9 @@ async def enqueue_internal_billing_resync(
     if rate_limited is not None:
         return rate_limited
 
-    if not config.sync_enabled:
+    scope = await _resolve_scope(user_hash, project_hash)
+    # Sync is the group's own capability; the database keeps it off for an inactive group.
+    if not _bool_field(await _billing_group_operational_row(scope), "sync_enabled"):
         response = BillingResyncAcceptedResponse(
             success=True,
             accepted=False,
@@ -1429,7 +1421,6 @@ async def enqueue_internal_billing_resync(
         )
         return _safe_json_response_from_model(response, status_code=202)
 
-    scope = await _resolve_scope(user_hash, project_hash)
     job_id = _new_ref("bsync")
     accepted = False
     try:

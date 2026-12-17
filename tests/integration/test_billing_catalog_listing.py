@@ -96,7 +96,6 @@ def _assert_no_raw_leaks(payload: Any) -> None:
 @pytest.mark.asyncio
 async def test_catalog_listing_requires_bearer(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     async with _client() as client:
         no_auth = await client.get(CATALOG_PATH, headers={"User-Agent": "x"})
@@ -108,7 +107,6 @@ async def test_catalog_listing_requires_bearer(monkeypatch):
 @pytest.mark.asyncio
 async def test_catalog_listing_projects_group_catalog(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     route = _route_module()
     monkeypatch.setattr(route, "list_catalog_for_project", lambda **kwargs: list(_FIXTURE_ROWS))
@@ -140,7 +138,6 @@ async def test_catalog_listing_projects_group_catalog(monkeypatch):
 @pytest.mark.asyncio
 async def test_catalog_listing_empty_for_unmapped_project(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     route = _route_module()
     monkeypatch.setattr(route, "list_catalog_for_project", lambda **kwargs: [])

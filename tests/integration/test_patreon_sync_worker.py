@@ -86,6 +86,26 @@ class FakePatreonSyncStore:
     def list_enabled_campaigns(self) -> list[dict[str, Any]]:
         return self.list_enabled_patreon_campaigns()
 
+    def get_patreon_scan_targets(self, *, user_id=None):
+        from src.Util.patreon.security import hash_patreon_identifier
+        subject = _active_member()["relationships"]["user"]["data"]["id"]
+        return [{"external_account_id": "uea-1", "user_hash": "uh", "user_id": "u",
+                 "provider_sub_hash": hash_patreon_identifier(raw_id=subject, kind="user", pepper=_worker_config().provider_sub_pepper),
+                 "observation_version": 1}]
+
+    def get_entitlement_by_user_hash(self, user_hash):
+        return {"link_status": "linked", "entitlement_status": "pending"}
+
+    def renew_patreon_sync_job(self, **kwargs):
+        return True
+
+    def upsert_patreon_entitlement_snapshot(self, **kwargs):
+        self.observations.append(kwargs)
+        return {"snapshot_id": kwargs["snapshot_id"]}
+
+    def list_active_patreon_memberships(self, **kwargs):
+        return []
+
     def claim_patreon_sync_jobs(self, *, worker_id: str, limit: int, lease_seconds: int) -> list[dict[str, Any]]:
         claimed: list[dict[str, Any]] = []
         for job in self.jobs:
@@ -160,6 +180,9 @@ def _require_worker_class():
 def _worker_config() -> SimpleNamespace:
     return SimpleNamespace(
         sync_enabled=True,
+        sync_max_attempts=8,
+        provider_sub_pepper="test-only-patreon-provider-hash-key",
+        id_hmac_secret="test-only-patreon-member-hash-key",
         worker_batch_size=25,
         worker_lease_seconds=60,
         worker_poll_seconds=1,
@@ -210,6 +233,8 @@ async def _run_worker_once(worker: Any, **kwargs) -> Any:
 
 @pytest.mark.asyncio
 async def test_full_campaign_sweep_paginates_all_configured_campaigns_without_raw_id_leak(fake_redis):
+    beta = _active_member()
+    beta["relationships"]["campaign"]["data"]["id"] = "campaign-mw-beta"
     store = FakePatreonSyncStore(
         campaigns=[{"campaign_id": "campaign-mw-alpha"}, {"campaign_id": "campaign-mw-beta"}],
     )
@@ -217,7 +242,7 @@ async def test_full_campaign_sweep_paginates_all_configured_campaigns_without_ra
         campaign_pages={
             ("campaign-mw-alpha", None): {"data": [_active_member()], "next_cursor": "cursor-alpha-2"},
             ("campaign-mw-alpha", "cursor-alpha-2"): {"data": [_former_member()], "next_cursor": None},
-            ("campaign-mw-beta", None): {"data": [_active_member()], "next_cursor": None},
+            ("campaign-mw-beta", None): {"data": [beta], "next_cursor": None},
         }
     )
     worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
@@ -229,22 +254,40 @@ async def test_full_campaign_sweep_paginates_all_configured_campaigns_without_ra
         ("list_campaign_members", "campaign-mw-alpha", "cursor-alpha-2"),
         ("list_campaign_members", "campaign-mw-beta", None),
     ]
-    assert len(store.observations) == 3
+    assert len(store.observations) == 1  # One decision across both campaigns.
+    assert len(store.observations[0]["other_observations"]) == 1
     assert all("campaign-mw-" not in str(item).lower() for item in store.activities), "activities must not leak raw campaign IDs"
+
+
+@pytest.mark.asyncio
+async def test_legacy_targeted_job_cannot_adopt_a_new_link(fake_redis):
+    store = FakePatreonSyncStore(jobs=[{
+        "job_id": "old-job", "job_type": "user_member", "user_id": "u", "status": "pending",
+        "expected_external_account_id": None, "claim_version": 1,
+    }])
+    client = FakePatreonClient()
+    worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
+    result = await worker.process_queued_jobs()
+    assert result[0].status == "cancelled"
+    assert not client.calls and not store.current_entitlements
+    assert store.completed_jobs[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
 async def test_per_member_manual_resync_claims_one_job_and_completes_idempotently(fake_redis):
     member = _active_member()
     store = FakePatreonSyncStore(
-        jobs=[{"job_id": "sync-job-001", "kind": "manual_member", "member_id": member["id"], "status": "pending"}],
+        campaigns=[{"campaign_id": "campaign-mw-alpha"}],
+        jobs=[{"job_id": "sync-job-001", "kind": "manual_member", "user_id": "u", "status": "pending",
+               "expected_external_account_id": "uea-1", "claim_version": 1}],
     )
-    client = FakePatreonClient(member_results={member["id"]: {"data": [member]}})
+    client = FakePatreonClient(campaign_pages={("campaign-mw-alpha", None): {"data": [member]}})
     worker = _make_worker(fake_redis=fake_redis, client=client, store=store)
 
     await _run_worker_once(worker)
 
-    assert ("get_member", member["id"]) in client.calls
+    assert ("list_campaign_members", "campaign-mw-alpha", None) in client.calls
+    assert len(store.observations) == 1
     assert store.completed_jobs, "manual per-member resync must complete or safely finalize the claimed job"
     assert len(store.completed_jobs) == 1, "a retried manual job must not create duplicate completion side effects"
 

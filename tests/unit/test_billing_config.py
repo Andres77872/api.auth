@@ -13,8 +13,6 @@ from src.Util.billing.config import load_billing_config, validate_billing_readin
 
 _READY_ENV = {
     "BILLING_ENABLED": "true",
-    "BILLING_S2S_ENABLED": "true",
-    "BILLING_SYNC_ENABLED": "true",
     "BILLING_S2S_BEARER_TOKEN": "bearer",
     "BILLING_ID_HMAC_SECRET": "hmac-secret",
     "BILLING_PROVIDER_REF_ENCRYPTION_KEY": "key",
@@ -33,13 +31,64 @@ def test_a_leftover_raw_capture_flag_no_longer_changes_readiness():
     assert not [name for name in readiness.missing if "RAW_PAYLOAD" in name]
 
 
-def test_checkout_without_return_url_allowlist_is_not_ready():
-    config = load_billing_config(env={**_READY_ENV, "BILLING_CHECKOUT_ENABLED": "true"})
+def test_without_return_urls_billing_is_ready_but_checkout_and_portal_are_not():
+    """Checkout and portal are per-group capabilities; the admin API refuses to turn them on without return URLs."""
 
-    readiness = validate_billing_readiness(config)
+    readiness = validate_billing_readiness(load_billing_config(env=_READY_ENV))
 
-    assert readiness.ready is False
-    assert "BILLING_RETURN_URL_ALLOWLIST" in readiness.missing
+    assert readiness.ready is True and readiness.missing == []
+    assert (readiness.checkout_ready, readiness.portal_ready) == (False, False)
+    assert (readiness.s2s_ready, readiness.sync_ready) == (True, True)
+
+    allowed = validate_billing_readiness(
+        load_billing_config(env={**_READY_ENV, "BILLING_RETURN_URL_ALLOWLIST": "https://app.example.test"})
+    )
+    assert (allowed.checkout_ready, allowed.portal_ready) == (True, True)
+
+
+def test_s2s_is_ready_only_with_its_bearer():
+    env = {name: value for name, value in _READY_ENV.items() if name != "BILLING_S2S_BEARER_TOKEN"}
+
+    readiness = validate_billing_readiness(load_billing_config(env=env))
+
+    assert readiness.ready is True and readiness.s2s_ready is False
+
+
+@pytest.mark.parametrize(
+    "missing_name",
+    ["BILLING_ID_HMAC_SECRET", "BILLING_PROVIDER_REF_ENCRYPTION_KEY", "BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID"],
+)
+def test_billing_on_requires_what_every_group_needs(missing_name):
+    env = {name: value for name, value in _READY_ENV.items() if name != missing_name}
+
+    readiness = validate_billing_readiness(load_billing_config(env=env))
+
+    assert readiness.ready is False and readiness.missing == [missing_name]
+
+
+def test_billing_enabled_is_the_only_kill_switch():
+    assert constants.BILLING_KILL_SWITCH_ENV_NAMES == ("BILLING_ENABLED",)
+    assert load_billing_config(env={}).disabled is True
+    assert load_billing_config(env={"BILLING_ENABLED": "true"}).disabled is False
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_retired_capability_switches_change_nothing(value):
+    """Turning a capability on or off is the billing group's own flag; old switches in an env file are ignored."""
+
+    retired = {name: value for name in constants.BILLING_IGNORED_FLAG_ENV_NAMES}
+
+    assert load_billing_config(env={**_READY_ENV, **retired}) == load_billing_config(env=_READY_ENV)
+    assert load_billing_config(env=retired).disabled is True
+    on = validate_billing_readiness(load_billing_config(env={**_READY_ENV, **retired}))
+    assert (on.ready, on.missing, on.sync_ready) == (True, [], True)
+
+
+def test_retired_switches_left_in_the_environment_are_reported_by_name():
+    env = {"BILLING_ENABLED": "true", "STRIPE_WEBHOOKS_ENABLED": "false", "BILLING_SYNC_ENABLED": "true", "STRIPE_SYNC_ENABLED": ""}
+
+    assert billing_config.ignored_billing_flags_present(env) == ["BILLING_SYNC_ENABLED", "STRIPE_WEBHOOKS_ENABLED"]
+    assert billing_config.ignored_billing_flags_present({"BILLING_ENABLED": "true"}) == []
 
 
 @pytest.mark.parametrize(

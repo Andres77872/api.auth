@@ -69,7 +69,7 @@ project in the group. Purchases keep both the project and the group, and the pur
 matches on the project.
 
 Database triggers keep the invariants the routes rely on: group hash and provider cannot
-change, `active` credentials need a secret-key ciphertext and key id, and all four capability
+change, `active` credentials need a secret-key ciphertext and key id, and all five capability
 flags are forced off while the group or its credentials are not `active`.
 
 ## Secrets and Stripe ids
@@ -177,9 +177,9 @@ delivery ends `processed` with outcome `stale_observation_discarded`. Read times
 one-second resolution and come from the application clock, so replicas need synchronized
 clocks; two reads started in the same second are both applied, in the order they commit.
 
-A queued job counts as a repair only while `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is
-on, because the worker completes jobs without running them when sync is off. With sync off, a
-subscription event that cannot be read or written is answered `500`.
+While the billing group's `sync_enabled` capability is off, no job is queued for the group and
+its queued jobs wait unrun until it is turned back on. A subscription event that cannot be read
+or written is then answered `500`, so Stripe retries it.
 
 `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false` stops the webhook from calling Stripe. Every
 subscription event is then handed to a sync job (`subscription_read_disabled`), so the plan
@@ -231,9 +231,11 @@ the job completes with `stale_observation_discarded` and changes nothing. A subs
 fetches its subscription; a purchase job fetches its charge (or payment intent and its latest
 charge). A user-level job, which is what the S2S resync route queues, lists the user's Stripe
 customer's subscriptions and writes the current one (live over ended, newest first). A user
-with no Stripe customer has nothing to repair and the job completes. The worker runs jobs
-when `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on, and runs the retention purge on
-its interval only while it is processing jobs; use `--mode retention_only` otherwise.
+with no Stripe customer has nothing to repair and the job completes. The worker claims jobs
+while `BILLING_ENABLED` is on, and skips the jobs of billing groups whose `sync_enabled` is
+off: they wait, attempts untouched, and run once it is turned back on. A job without a billing
+group, for example because its group was deleted, fails with `billing_group_missing`. It runs
+the retention purge on its interval either way.
 
 ## Retention
 
@@ -254,8 +256,12 @@ The purge windows are fixed in SQL; the env values are only validated against th
 (`no_group_credentials_active`) when groups exist but none has active credentials, and
 `degraded` (`group_webhook_secret_missing`) when an active group with `webhooks_enabled` has no
 webhook secret. Stripe readiness requires `stripe==15.2.1` and `STRIPE_API_VERSION`
-`2026-05-27.dahlia`; the routes themselves do not consult readiness. Disabled billing never
-degrades the overall status.
+`2026-05-27.dahlia`; the routes themselves do not consult readiness. With `BILLING_ENABLED` on,
+`billing` readiness is `not_ready` until `BILLING_ID_HMAC_SECRET`,
+`BILLING_PROVIDER_REF_ENCRYPTION_KEY`, and `BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID` are set,
+and `billing.readiness.ignored_flags` names the retired switches still set
+([feature flags](reference.md#feature-flags)). Disabled billing never degrades the overall
+status.
 
 ## Design decisions
 

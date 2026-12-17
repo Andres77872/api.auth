@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patreon · Cuenta local</title>
+  <script nonce="__NONCE__">
+    (() => {
+      let proof = new URLSearchParams(location.search).get("token")
+      history.replaceState(null, "", location.pathname)
+      const base = "/auth/patreon/link"
+      document.addEventListener("DOMContentLoaded", () => {
+        const el = id => document.getElementById(id)
+        const notice = message => { el("notice").textContent = message }
+        const recent = "Vuelve a iniciar sesión con la misma cuenta en otra pestaña. Después, pulsa «Comprobar sesión»."
+        let owner = null
+        let busy = false
+
+        async function call(path, method = "GET", data) {
+          const options = {method, credentials: "same-origin", redirect: "error", cache: "no-store"}
+          if (data) {
+            options.headers = {"Content-Type": "application/json"}
+            options.body = JSON.stringify(data)
+          }
+          const response = await fetch(path, options)
+          if (response.status === 401) throw new Error("session")
+          if (response.status === 429) throw new Error("limit")
+          if (!response.ok) throw new Error("unavailable")
+          return {status: response.status, body: await response.json()}
+        }
+
+        async function session(mutation) {
+          const {body} = await call("/auth/validate?include_recent_auth=true")
+          if (!body.valid || !body.user?.user_hash) throw new Error("session")
+          if (mutation && body.user.user_hash !== owner) throw new Error("changed")
+          owner = body.user.user_hash
+          el("account").textContent = body.user.username || "Sesión activa"
+          return body.session?.recent_auth === true
+        }
+
+        async function refresh() {
+          el("actions").hidden = true
+          el("remove").hidden = true
+          el("account").textContent = "Comprobando sesión…"
+          el("state").textContent = "Por comprobar"
+          const fresh = await session(false)
+          const {body} = await call(base + "/status")
+          const info = body.entitlement
+          if (!body.success || !info || !info.link_status || body.link_status !== info.link_status)
+            throw new Error("unavailable")
+          const linked = body.link_status === "linked"
+          el("state").textContent = linked ? "Vinculado" : "Sin vínculo activo"
+          el("join").hidden = linked
+          el("leave").hidden = !linked
+          el("request").hidden = Boolean(proof)
+          el("manual").hidden = Boolean(proof)
+          el("manualEntry").hidden = !proof
+          el("code").required = !proof
+          el("actions").hidden = !fresh
+          if (!fresh) return notice(recent)
+          if (!linked) {
+            return notice(proof ? "Comprueba que esta es la cuenta que solicitó el código antes de confirmar." :
+              "Puedes confirmar con el código del correo o solicitar uno nuevo.")
+          }
+          if (info.status === "active" && info.tier_code) {
+            el("state").textContent = "Vinculado · " + (info.tier_name || info.tier_code)
+            notice("Cada proyecto decide los beneficios de este nivel.")
+          } else if (info.status === "stale") {
+            notice("No pudimos actualizar tu nivel. Compruébalo más tarde.")
+          } else if (info.status === "pending") {
+            notice("Tu nivel está pendiente de verificación.")
+          } else {
+            notice("No hay un nivel activo disponible.")
+          }
+        }
+
+        async function run(action) {
+          if (busy) return
+          busy = true
+          const buttons = document.querySelectorAll("button")
+          buttons.forEach(button => button.disabled = true)
+          try {
+            await action()
+          } catch (error) {
+            el("actions").hidden = true
+            el("state").textContent = "Por comprobar"
+            if (error.message === "session" || error.message === "changed") {
+              el("account").textContent = "Sesión pendiente"
+              notice(error.message === "session" ? recent :
+                "La cuenta cambió. Comprueba la sesión antes de continuar.")
+            } else if (error.message === "limit") {
+              notice("Demasiados intentos. Espera antes de volver a comprobar tu sesión.")
+            } else {
+              notice("No pudimos comprobar el resultado. Consulta tu estado antes de repetir la operación.")
+            }
+          } finally {
+            buttons.forEach(button => button.disabled = false)
+            busy = false
+          }
+        }
+
+        function onSubmit(id, action) {
+          el(id).addEventListener("submit", event => {
+            event.preventDefault()
+            run(async () => {
+              if (!await session(true)) throw new Error("session")
+              await action()
+            })
+          })
+        }
+        onSubmit("request", async () => {
+          await call(base + "/request", "POST", {
+            patreon_email_hint: el("email").value.trim(), explicit_user_intent: true
+          })
+          notice("Si encontramos una membresía para ese correo, recibirás un código de confirmación.")
+          el("code").focus()
+        })
+        onSubmit("confirm", async () => {
+          const token = proof || el("code").value.trim()
+          if (!token) return notice("Escribe el código completo del correo.")
+          const reply = await call(base + "/confirm", "POST", {token})
+          if (reply.status !== 200 || reply.body.link_status !== "linked") {
+            notice("No pudimos confirmar. Comprueba la cuenta y el código o solicita uno nuevo.")
+            return
+          }
+          proof = null
+          el("code").value = ""
+          await refresh()
+        })
+        el("manualEntry").onclick = () => {
+          proof = null
+          el("manualEntry").hidden = true
+          el("manual").hidden = el("request").hidden = false
+          el("code").required = true
+          el("code").focus()
+        }
+        el("warn").onclick = () => {
+          el("remove").hidden = false
+          el("cancel").focus()
+        }
+        el("cancel").onclick = () => {
+          el("remove").hidden = true
+          el("warn").focus()
+        }
+        onSubmit("remove", async () => {
+          const reply = await call(base, "DELETE")
+          if (reply.status !== 200 || reply.body.link_status !== "unlinked")
+            throw new Error("unavailable")
+          proof = null
+          el("code").value = ""
+          await refresh()
+        })
+        el("refresh").onclick = () => run(refresh)
+        run(refresh)
+      })
+    })()
+  </script>
+  <style nonce="__NONCE__">
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body { margin: 0; background: #f3f6f5; color: #142c35; font: 1rem/1.5 system-ui, sans-serif }
+    main { max-width: 32rem; margin: clamp(1rem, 8vh, 6rem) auto; padding: 1.4rem }
+    small { color: #216254; font-weight: 700; letter-spacing: .09em }
+    h1 { margin: .6rem 0 1.25rem; font-size: 2rem; letter-spacing: -.04em }
+    section { background: white; border: 1px solid #d5dfdc; border-radius: 1rem; padding: 1.25rem }
+    p { margin: .75rem 0; color: #435860 }
+    strong { display: block; overflow-wrap: anywhere }
+    #state { display: block; color: #105748; font-weight: 600 }
+    label { font-weight: 600; display: block }
+    form { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid #d5dfdc }
+    input, button { font: inherit; border-radius: .55rem; padding: .75rem 1rem; width: 100%; margin-top: .55rem }
+    input { border: 1px solid #667b84; background: white }
+    button { border: 0; color: white; background: #105748; font-weight: 650; cursor: pointer }
+    button.secondary { background: #e7f1ed; color: #124d41 }
+    button.warning { background: #953935 }
+    :focus-visible { outline: 3px solid #265ec7; outline-offset: 3px }
+    button:disabled { opacity: .7; cursor: progress }
+  </style>
+</head>
+<body>
+  <main>
+    <small>MI CUENTA · DESARROLLO LOCAL</small>
+    <h1>Patreon</h1>
+    <section aria-label="Vinculación de Patreon">
+      <strong id="account">Comprobando sesión…</strong>
+      <span id="state"></span>
+      <p role="status" id="notice"></p>
+      <noscript>Activa JavaScript para continuar.</noscript>
+      <div id="actions" hidden>
+        <div id="join" hidden>
+          <form id="request">
+            <label>Correo de Patreon<input type="email" id="email" autocomplete="email" required maxlength="320"></label>
+            <button>Solicitar código</button>
+          </form>
+          <form id="confirm">
+            <label id="manual" hidden>Código del correo<input id="code" autocomplete="off" autocapitalize="none"
+              spellcheck="false" maxlength="4096"></label>
+            <button>Confirmar vínculo</button>
+          </form>
+          <button type="button" id="manualEntry" class="secondary" hidden>Usar otro código</button>
+        </div>
+        <div id="leave" hidden>
+          <button type="button" id="warn" class="secondary">Desvincular Patreon</button>
+          <form id="remove" hidden>
+            <p>Desvincular afectará a todos los proyectos de esta cuenta. Tu membresía en Patreon seguirá igual.</p>
+            <button type="button" class="secondary" id="cancel">Cancelar</button>
+            <button class="warning">Confirmar desvinculación</button>
+          </form>
+        </div>
+      </div>
+      <button id="refresh" class="secondary" type="button">Comprobar sesión</button>
+    </section>
+  </main>
+</body>
+</html>

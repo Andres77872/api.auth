@@ -95,7 +95,8 @@ async def test_switch_project_valid(
     with patch("src.routes.auth.get_user_by_hash", return_value=user), \
           patch("src.routes.auth.get_project_by_hash", return_value=new_project), \
           patch("src.routes.auth.get_user_accessible_projects", return_value=[new_project]), \
-          patch("src.routes.auth.get_user_groups_in_project", return_value=[group]):
+          patch("src.routes.auth.get_user_groups_in_project", return_value=[group]), \
+          patch("src.Util.decorators.ActivityLogger") as activity_logger:
         response = await client.post(
             "/auth/switch-project",
             data={"project_hash": "prj-other-002", "refresh_token": pair.refresh_token},
@@ -112,6 +113,12 @@ async def test_switch_project_valid(
     assert data["project"]["project_hash"] == "prj-other-002"
     assert data["remember_me"] is True
     assert fake_redis.get(f"session:{old_access_jti}") is None
+    # A switch is logged as a switch, not as a sign-in.
+    activity_logger.log_activity.assert_called_once()
+    logged = activity_logger.log_activity.call_args.kwargs
+    assert logged["activity_type"] == "project_switched"
+    assert logged["details"]["operation"] == "switch_project"
+    assert logged["details"]["success"] is True
 
 
 @pytest.mark.asyncio
@@ -169,7 +176,8 @@ async def test_switch_project_not_found(
     with patch("src.routes.auth.get_user_by_hash", return_value=user), \
          patch("src.routes.auth.get_project_by_hash", side_effect=[current_project, None]), \
          patch("src.routes.auth.get_user_groups_in_project_by_hash", return_value=[group]), \
-         patch("src.routes.auth.get_user_accessible_projects", return_value=[current_project]):
+         patch("src.routes.auth.get_user_accessible_projects", return_value=[current_project]), \
+         patch("src.Util.decorators.ActivityLogger") as activity_logger:
         response = await client.post(
             "/auth/switch-project",
             data={"project_hash": "prj-nonexistent", "refresh_token": pair.refresh_token},
@@ -180,6 +188,11 @@ async def test_switch_project_not_found(
     assert response.status_code == 404
     data = response.json()
     assert data["status"] == "error"
+    activity_logger.log_activity.assert_called_once()
+    logged = activity_logger.log_activity.call_args.kwargs
+    assert logged["activity_type"] == "project_switch_failed"
+    assert logged["details"]["success"] is False
+    assert logged["details"]["error_code"] == "NF_4002"
 
 
 @pytest.mark.asyncio
@@ -206,7 +219,8 @@ async def test_switch_project_access_denied(
     with patch("src.routes.auth.get_user_by_hash", return_value=user), \
          patch("src.routes.auth.get_project_by_hash", side_effect=[current_project, other_project]), \
          patch("src.routes.auth.get_user_groups_in_project_by_hash", return_value=[group]), \
-         patch("src.routes.auth.get_user_accessible_projects", return_value=[]):
+         patch("src.routes.auth.get_user_accessible_projects", return_value=[]), \
+         patch("src.Util.decorators.ActivityLogger") as activity_logger:
         response = await client.post(
             "/auth/switch-project",
             data={"project_hash": "prj-other-002", "refresh_token": pair.refresh_token},
@@ -217,6 +231,11 @@ async def test_switch_project_access_denied(
     assert response.status_code == 403
     data = response.json()
     assert data["status"] == "error"
+    activity_logger.log_activity.assert_called_once()
+    logged = activity_logger.log_activity.call_args.kwargs
+    assert logged["activity_type"] == "project_switch_failed"
+    assert logged["details"]["success"] is False
+    assert logged["details"]["error_code"] == "AUTHZ_2003"
 
 
 @pytest.mark.asyncio

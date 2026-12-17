@@ -74,6 +74,7 @@ class PatreonConfig:
     api_connect_timeout_seconds: int = constants.DEFAULT_PATREON_API_CONNECT_TIMEOUT_SECONDS
     api_page_size: int = constants.DEFAULT_PATREON_API_PAGE_SIZE
     api_max_pages_per_sync: int = constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC
+    api_scan_seconds: int = constants.DEFAULT_PATREON_API_SCAN_SECONDS
     api_retry_max_attempts: int = constants.DEFAULT_PATREON_API_RETRY_MAX_ATTEMPTS
     api_retry_backoff_seconds: tuple[int, ...] = constants.DEFAULT_PATREON_API_RETRY_BACKOFF_SECONDS
     api_retry_jitter_seconds: int = constants.DEFAULT_PATREON_API_RETRY_JITTER_SECONDS
@@ -523,10 +524,15 @@ def load_patreon_config(*, env: Mapping[str, str] | None = None) -> PatreonConfi
             constants.DEFAULT_PATREON_API_CONNECT_TIMEOUT_SECONDS,
         ),
         api_page_size=api_page_size,
-        api_max_pages_per_sync=_int(
+        api_max_pages_per_sync=_bounded_int(
             values,
             constants.PATREON_API_MAX_PAGES_PER_SYNC_ENV,
             constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC,
+            maximum=500,
+        ) or constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC,
+        api_scan_seconds=_bounded_int(
+            values, constants.PATREON_API_SCAN_SECONDS_ENV, constants.DEFAULT_PATREON_API_SCAN_SECONDS,
+            minimum=1, maximum=3600,
         ),
         api_retry_max_attempts=_int(
             values,
@@ -573,15 +579,17 @@ def load_patreon_config(*, env: Mapping[str, str] | None = None) -> PatreonConfi
             constants.PATREON_SYNC_WORKER_BATCH_SIZE_ENV,
             constants.DEFAULT_PATREON_SYNC_WORKER_BATCH_SIZE,
         ),
-        sync_job_lease_seconds=_int(
+        sync_job_lease_seconds=_bounded_int(
             values,
             constants.PATREON_SYNC_JOB_LEASE_SECONDS_ENV,
             constants.DEFAULT_PATREON_SYNC_JOB_LEASE_SECONDS,
+            minimum=1, maximum=86400,
         ),
-        sync_max_attempts=_int(
+        sync_max_attempts=_bounded_int(
             values,
             constants.PATREON_SYNC_MAX_ATTEMPTS_ENV,
             constants.DEFAULT_PATREON_SYNC_MAX_ATTEMPTS,
+            minimum=1, maximum=100,
         ),
         sync_backoff_seconds=_int_tuple(
             values,

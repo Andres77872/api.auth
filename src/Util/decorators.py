@@ -54,6 +54,19 @@ async def _extract_project_hash_from_call(kwargs: Dict[str, Any]) -> Optional[st
     return candidate if isinstance(candidate, str) and candidate else None
 
 
+# A failed sign-in or project switch gets its own catalog type (severity `warning`), so the
+# activity log does not list it as done and the security-events feed, which reads warning and
+# critical activity rows, includes it. Both decorators apply this map to their failure rows.
+_FAILURE_ACTIVITY_TYPES = {
+    ActivityType.USER_LOGIN: ActivityType.USER_LOGIN_FAILED,
+    ActivityType.PROJECT_SWITCHED: ActivityType.PROJECT_SWITCH_FAILED,
+}
+
+
+def _failure_activity_type(activity_type: ActivityType) -> str:
+    return _FAILURE_ACTIVITY_TYPES.get(activity_type, activity_type).value
+
+
 # Parameter the decorators inject themselves; it is never a request input.
 INJECTED_LOG_CONTEXT_PARAMETER = "log_context"
 
@@ -303,7 +316,7 @@ def log_and_handle_errors(
                 if activity_type and log_context:
                     ActivityLogger.log_activity(
                         user_id=log_context.user_id,
-                        activity_type=activity_type.value,
+                        activity_type=_failure_activity_type(activity_type),
                         details={
                             "operation": operation_name,
                             "success": False,
@@ -346,7 +359,7 @@ def log_and_handle_errors(
                 if activity_type and log_context:
                     ActivityLogger.log_activity(
                         user_id=log_context.user_id,
-                        activity_type=activity_type.value,
+                        activity_type=_failure_activity_type(activity_type),
                         details={
                             "operation": operation_name,
                             "success": False,
@@ -537,7 +550,7 @@ def log_unauthenticated_operation(
 
                     ActivityLogger.log_activity(
                         user_id=None,
-                        activity_type=activity_type.value,
+                        activity_type=_failure_activity_type(activity_type),
                         details=details,
                         ip_address=kwargs.get('request').client.host if kwargs.get('request') and hasattr(kwargs.get('request'), 'client') else None,
                         user_agent=kwargs.get('request').headers.get('user-agent') if kwargs.get('request') else None
@@ -572,7 +585,7 @@ def log_unauthenticated_operation(
                 if activity_type:
                     ActivityLogger.log_activity(
                         user_id=None,
-                        activity_type=activity_type.value,
+                        activity_type=_failure_activity_type(activity_type),
                         details={
                             "operation": operation_name,
                             "success": False,

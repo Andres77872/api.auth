@@ -361,11 +361,10 @@ async def test_failed_read_whose_job_cannot_be_queued_answers_500_and_the_retry_
 
 @pytest.mark.asyncio
 async def test_job_no_worker_would_run_does_not_count_as_a_repair(monkeypatch):
-    """With billing sync off the worker completes jobs without reading Stripe."""
+    """With the group's sync capability off its jobs wait unrun, so a queued job repairs nothing yet."""
 
     harness = Harness(monkeypatch, lookup=SUBSCRIPTION_LOOKUP)
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "false")
-    monkeypatch.setenv("STRIPE_SYNC_ENABLED", "false")
+    harness.group_sync_enabled = False
     harness.stripe.fail = stripe_subscriptions.provider_unavailable()
 
     response = await harness.post(_fixture("customer_subscription_updated.json"))
@@ -480,8 +479,7 @@ async def test_with_the_read_switched_off_every_subscription_event_goes_to_a_job
 async def test_with_the_read_and_billing_sync_both_off_the_event_answers_500(monkeypatch):
     harness = Harness(monkeypatch, lookup=SUBSCRIPTION_LOOKUP)
     monkeypatch.setenv("STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED", "false")
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "false")
-    monkeypatch.setenv("STRIPE_SYNC_ENABLED", "false")
+    harness.group_sync_enabled = False
 
     response = await harness.post(_fixture("customer_subscription_updated.json"))
 

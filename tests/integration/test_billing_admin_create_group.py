@@ -124,9 +124,6 @@ async def test_create_group_reports_missing_provider_seed(monkeypatch):
 async def test_capability_enable_checkout_requires_active_catalog_price(monkeypatch):
     module = _route_module()
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_CHECKOUT_ENABLED", "true")
     monkeypatch.setattr(module.db_billing, "get_billing_group_by_hash", lambda **_kwargs: _ready_group_row())
     monkeypatch.setattr(module.db_billing, "list_catalog_for_group", lambda **_kwargs: [])
 

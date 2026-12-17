@@ -65,7 +65,6 @@ def _event() -> VerifiedProviderEvent:
 
 @pytest.mark.asyncio
 async def test_path_scoped_webhook_threads_url_group_into_observe(monkeypatch):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     module = importlib.import_module(ROUTE_MODULE)
 
@@ -125,7 +124,6 @@ async def test_path_scoped_webhook_threads_url_group_into_observe(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_path_scoped_webhook_503_when_group_not_ready(monkeypatch):
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     module = importlib.import_module(ROUTE_MODULE)
     monkeypatch.setattr(module, "get_billing_group_by_hash", lambda **_: None)
@@ -147,8 +145,6 @@ async def test_path_scoped_webhook_503_when_group_not_ready(monkeypatch):
 )
 async def test_path_scoped_webhook_503_when_group_webhooks_are_off(monkeypatch, group_row):
     """The group's own ``webhooks_enabled`` flag and ``status`` gate its endpoint, not only the global flags."""
-
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setenv("BILLING_ENABLED", "true")
     module = importlib.import_module(ROUTE_MODULE)
     processed: list[Any] = []

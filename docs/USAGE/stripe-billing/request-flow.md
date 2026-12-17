@@ -13,9 +13,9 @@ Every `/internal/.../billing` route runs these steps first.
 2. FastAPI validates the path, query, and JSON body against the request model (`400`, standard
    envelope). This happens before any credential is read.
 3. The handler reads `Authorization: Bearer ...` itself. It returns `401` unless
-   `BILLING_ENABLED`, `BILLING_S2S_ENABLED`, `BILLING_S2S_BEARER_TOKEN`, and
-   `BILLING_ID_HMAC_SECRET` are all set and the token matches in constant time. No session,
-   cookie, or API-key dependency is involved.
+   `BILLING_ENABLED` is on, `BILLING_S2S_BEARER_TOKEN` and `BILLING_ID_HMAC_SECRET` are set,
+   and the token matches in constant time. No session, cookie, or API-key dependency is
+   involved.
 4. A blank `User-Agent` returns `422`.
 5. Route-specific pre-checks (below), then the route's rate-limit bucket (`429` with
    `Retry-After`; skipped when Redis is unavailable).
@@ -24,7 +24,7 @@ Every `/internal/.../billing` route runs these steps first.
    [redaction step](reference.md#response-redaction), and checked for forbidden field names.
 
 ```text
-platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
+platform middleware -> schema (400) -> bearer + BILLING_ENABLED (401) -> blank UA (422)
   -> route pre-checks -> rate limit (429) -> handler -> allow-list + redaction -> response
 ```
 
@@ -68,8 +68,7 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 7. `sp_billing_checkout_intent_begin` records the intent with HMACs of the key and the price
    ref: `409` on conflict, `200` with the stored response on replay. If the database call fails,
    the request continues without the database record.
-8. Gates: `BILLING_ENABLED`, `BILLING_CHECKOUT_ENABLED`, `STRIPE_BILLING_ENABLED`,
-   `STRIPE_CHECKOUT_ENABLED` (`503`); then the group must exist and be `active`, with `active`
+8. Gates: `BILLING_ENABLED` (`503`); then the group must exist and be `active`, with `active`
    credentials, a stored secret key, and `checkout_enabled` (`422`).
 9. A Stripe client is built with the group's decrypted secret key and `STRIPE_API_VERSION`:
    `503` on failure.
@@ -94,9 +93,8 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 3. Portal rate-limit bucket: `429`.
 4. Scope as in Checkout; a new `bpo-...` ref.
 5. `Idempotency-Key` check against the in-process cache only: `422`, `409`, or `200`.
-6. Gates: `BILLING_ENABLED`, `BILLING_PORTAL_ENABLED`, `STRIPE_BILLING_ENABLED`,
-   `STRIPE_PORTAL_ENABLED` (`503`); then the group checks as in Checkout plus `portal_enabled`
-   and a stored portal configuration id (`422`).
+6. Gates: `BILLING_ENABLED` (`503`); then the group checks as in Checkout plus
+   `portal_enabled` and a stored portal configuration id (`422`).
 7. The user's existing Stripe customer and the group's decrypted secrets are loaded: `422` when
    the customer does not exist yet or the secrets cannot be decrypted.
 8. The portal configuration is fetched from Stripe and must pass the
@@ -117,7 +115,8 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 1. S2S pipeline; the body is any JSON object.
 2. Missing `project_hash`: `422`.
 3. Resync rate-limit bucket (keyed with `reason`): `429`.
-4. `BILLING_SYNC_ENABLED` off: `202` `disabled`.
+4. Scope as in Checkout, then the project's billing group is read. The project has no group,
+   or the group has `sync_enabled` off: `202` `disabled`.
 5. `sp_billing_sync_job_enqueue` adds a `webhook_resync` job (priority `1` with `force`, else
    `5`) with a dedupe HMAC over user, project, group, and reason.
 6. `202` `queued` with `correlation_id`, or `degraded` when the insert failed. The job carries
@@ -129,7 +128,7 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 ### Path-scoped route
 
 1. Read the raw body and `Stripe-Signature` before any parsing.
-2. `BILLING_ENABLED` and `STRIPE_WEBHOOKS_ENABLED` on, `BILLING_ID_HMAC_SECRET` set: else `503`.
+2. `BILLING_ENABLED` on, `BILLING_ID_HMAC_SECRET` set: else `503`.
 3. Load the group by `billing_group_hash`. It must be `active` with `webhooks_enabled`, and its
    credentials must be `active` and decrypt to a webhook secret: else `503`, with nothing
    recorded.
@@ -178,7 +177,7 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
      `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false`) or not written: queue a sync job
      (priority `3`), typed with the subscription row when it already exists; delivery
      `resync_required` and `200` `accepted`. Delivery `failed` and `500` when the job cannot
-     be queued or billing sync is off;
+     be queued or the group has `sync_enabled` off;
    - purchase write failed: delivery `failed` and `500`. A purchase that already has a row also
      gets its own purchase job.
 
@@ -215,8 +214,10 @@ platform middleware -> schema (400) -> bearer + flags (401) -> blank UA (422)
 ### Capability change
 
 Each flag being turned on is checked against its [prerequisites](reference.md#capabilities)
-(`400`). `sp_billing_group_set_capabilities` then updates the flags; a database trigger forces
-all four off while the group or its credentials are not `active`.
+(`400`). `sp_billing_group_set_capabilities` then updates the other four flags and
+`sp_billing_group_set_sync_enabled` updates `sync_enabled`; a database trigger forces all five
+off while the group or its credentials are not `active`. The routes and the worker read the
+flags from the database on each request or job, so a change needs no restart.
 
 ## Session plan projection
 
@@ -234,10 +235,21 @@ Run with `python -m src.workers.billing_sync_worker`, optionally `--once`,
 `--mode queued|retention_only`, `--limit`, and `--worker-id`. Each pass:
 
 1. `retention_only` mode runs only the retention purge.
-2. With neither `BILLING_SYNC_ENABLED` nor `STRIPE_SYNC_ENABLED` on, the pass records `disabled`
-   and does nothing else.
-3. `sp_billing_sync_job_claim` leases up to 25 due jobs for 300 seconds.
-4. For each job: `sp_billing_get_sync_context` returns the encrypted Stripe ids and the local
+2. With `BILLING_ENABLED` off, the pass claims no job and records `disabled` with reason
+   `billing_disabled`; queued jobs wait. The retention purge (step 8) still runs.
+3. `sp_billing_sync_job_claim` leases up to 25 due jobs for 300 seconds. It skips the jobs of
+   billing groups whose `sync_enabled` is off: they stay `pending` or `retry`, attempts
+   untouched, and are claimed once the group's sync is turned back on.
+4. For each job, nothing is read from Stripe while it may not run:
+   - a job without a billing group (its `billing_group_id` is empty, for example because the
+     group was deleted) is marked `failed` with `last_error_redacted` `billing_group_missing`;
+   - the group's `sync_enabled` is read again. When it was turned off after the claim, or the
+     group cannot be read, the job is put back as `retry` with `last_error_redacted`
+     `group_sync_disabled`, due again after 300 seconds (heartbeat status `disabled`, same
+     reason). With `BILLING_ENABLED` off, a job claimed before is put back the same way with
+     `billing_disabled`.
+
+   Otherwise `sp_billing_get_sync_context` returns the encrypted Stripe ids and the local
    rows they belong to (for a user-level job, the user's customer and current subscription in
    the group); the group's Stripe client is built.
 5. Fetch from Stripe: a subscription job retrieves its subscription; a purchase job its charge,
@@ -261,6 +273,7 @@ Run with `python -m src.workers.billing_sync_worker`, optionally `--once`,
    10800, 21600 seconds, or Stripe's `Retry-After`, up to 8 attempts; a failed write-back
    retries too), or `failed` (for example a subscription already recorded for another
    user).
-8. Every `BILLING_RETENTION_PURGE_INTERVAL_SECONDS`, `sp_billing_retention_purge` runs.
+8. Every `BILLING_RETENTION_PURGE_INTERVAL_SECONDS`, `sp_billing_retention_purge` runs, whether
+   or not jobs ran.
 9. A heartbeat is written to Redis at `billing_sync_job:heartbeat:<worker_id>` with a 300-second
    TTL. The long-running worker then sleeps 30 seconds.

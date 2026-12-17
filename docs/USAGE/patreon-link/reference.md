@@ -23,6 +23,8 @@ idles. Secrets are server-only and never appear in responses, logs, activity or 
 | `PATREON_CREATOR_TOKEN_REFRESH_ENABLED` | `false` | Worker refresh of the creator token and its encrypted storage. |
 | `PATREON_RAW_PAYLOAD_CAPTURE_ENABLED` | `false` | Encrypted quarantine of raw Patreon API pages read by the worker, for approved diagnostics only. |
 
+The process switch `PATREON_SYNC_WORKER_ENABLED` defaults to `1`. Set it to `0` in the launcher environment to omit the worker, including its maintenance tasks. A stopped worker cannot process queued changes.
+
 Turning a switch off leaves local authentication, OAuth sign-in, sessions and
 `/auth/validate` unchanged.
 
@@ -34,10 +36,10 @@ Turning a switch off leaves local authentication, OAuth sign-in, sessions and
 | `PATREON_OAUTH_TOKEN_URL` | `https://www.patreon.com/api/oauth2/token` | Used only to refresh the creator token; not a login route. |
 | `PATREON_CREATOR_ACCESS_TOKEN` | empty | Creator API token. Required for linking and sync. |
 | `PATREON_CREATOR_REFRESH_TOKEN` | empty | Required when token refresh is on. |
-| `PATREON_CLIENT_ID` | empty | Used only in the token-refresh request. |
+| `PATREON_CLIENT_ID` | empty | Creator application id for refresh and shared provider limits. |
 | `PATREON_CLIENT_SECRET` | empty | Used only in the token-refresh request. |
 | `PATREON_WEBHOOK_SECRET` | empty | Key of the `X-Patreon-Signature` HMAC. |
-| `PATREON_WEBHOOK_ID` | empty | Parsed but not used by any code path. |
+| `PATREON_WEBHOOK_ID` | empty | Inventory only. Health reports its presence, without checking remote registration. |
 | `PATREON_S2S_BEARER_TOKEN` | empty | The dedicated internal bearer. |
 | `PATREON_USER_AGENT` | `api.auth-patreon-sync/1.0` | `User-Agent` sent to Patreon. |
 
@@ -71,7 +73,7 @@ Accepted shapes: an array of entries, `{"entries": [...]}`, or
 | --- | --- | --- |
 | `campaign_id` | yes | Non-empty string (a JSON number is rejected). Taken from the parent in the `campaigns` shape. |
 | `tier_id` | yes | Non-empty string. |
-| `plan_code` | yes | Internal plan, for example `magic_worlds_plus`. |
+| `plan_code` | yes | Internal plan, for example `supporter`. |
 | `tier_code` | yes | Internal tier, for example `artisan`. |
 | `tier_name` | no | Display name returned to readers. |
 | `priority` | no | Integer, default `0`. The highest value wins when a member holds several mapped tiers. |
@@ -88,7 +90,7 @@ mapped tiers never grants anything. It is not an allow-list.
 
 `patreon_campaigns` and `patreon_tier_map` hold an HMAC and fingerprint mirror of the tier
 map. The mirror is refreshed when the configuration changes (once per process), from the
-worker's pass, before a proof is e-mailed, before a webhook update is stored, and before
+worker's pass, before a proof is e-mailed and before
 `GET /admin/patreon/tier-map` lists entries. Entries removed from the configuration are
 deactivated, never deleted. `scripts/migrations/patreon_tier_map_seed.py` can pre-seed the
 mirror but is not required.
@@ -115,25 +117,26 @@ What each window purges is in [Retention windows](#retention-windows).
 | `PATREON_API_TIMEOUT_SECONDS` | `15` | Request timeout. |
 | `PATREON_API_CONNECT_TIMEOUT_SECONDS` | `5` | Connect timeout. |
 | `PATREON_API_PAGE_SIZE` | `1000` | Campaign member page size, `1`–`1000`. |
-| `PATREON_API_MAX_PAGES_PER_SYNC` | `0` | `0` means no cap. A sweep that hits the cap fails and is retried; it is not truncated. |
+| `PATREON_API_MAX_PAGES_PER_SYNC` | `100` | Maximum pages per campaign, up to 500. A legacy zero selects the default. A cursor beyond the limit makes the read incomplete. |
+| `PATREON_API_SCAN_SECONDS` | `180` | Shared read deadline across campaigns, 1–3600 seconds. |
 | `PATREON_CREATOR_TOKEN_REFRESH_MARGIN_SECONDS` | `604800` | The worker refreshes the creator token this long before it expires (checked hourly). |
 | `PATREON_SYNC_INTERVAL_SECONDS` | `21600` | Interval between scheduled full sweeps; `0` or less disables them. |
-| `PATREON_SYNC_JITTER_SECONDS` | `900` | Random delay added to the sweep interval and to job backoff. |
+| `PATREON_SYNC_JITTER_SECONDS` | `900` | Maximum random delay added to the periodic sweep interval. |
 | `PATREON_SYNC_STALE_AFTER_SECONDS` | `86400` | Freshness window written as `stale_after`. |
 | `PATREON_SYNC_WORKER_POLL_SECONDS` | `30` | Worker loop interval. |
-| `PATREON_SYNC_WORKER_BATCH_SIZE` | `25` | Jobs claimed per pass. |
-| `PATREON_SYNC_JOB_LEASE_SECONDS` | `300` | Lease on a claimed job. |
+| `PATREON_SYNC_WORKER_BATCH_SIZE` | `25` | Maximum jobs handled per pass. Each is claimed when its turn starts. |
+| `PATREON_SYNC_JOB_LEASE_SECONDS` | `300` | Lease in seconds, 1–86400. Renewed every third of its duration. |
 | `PATREON_SYNC_BACKOFF_SECONDS` | `60,300,900,3600,10800,21600` | Retry delay by attempt; the last value repeats. |
-| `PATREON_SYNC_MAX_ATTEMPTS` | `8` | Parsed, but jobs are always created with `max_attempts` `8`. |
+| `PATREON_SYNC_MAX_ATTEMPTS` | `8` | Saved with each new job, 1–100. Existing jobs preserve their own limit. |
 | `PATREON_WEBHOOK_SIGNATURE_FAILURE_ALERT_LIMIT` | `1` | Health only: failures in the window that mark webhooks degraded. |
 | `PATREON_WEBHOOK_SIGNATURE_FAILURE_ALERT_WINDOW_SECONDS` | `60` | Health only. |
 | `PATREON_API_RETRY_MAX_ATTEMPTS` | `3` | Parsed but not used; the client does not retry requests. |
 | `PATREON_API_RETRY_BACKOFF_SECONDS` | `1,5,15` | Not used; the `PATREON_SYNC_*` backoff applies. |
-| `PATREON_API_RETRY_JITTER_SECONDS` | `5` | Not used. |
+| `PATREON_API_RETRY_JITTER_SECONDS` | `5` | Maximum random delay added to transient job backoff. |
 
 ### Rate limits
 
-Fixed windows in Redis under `patreon_rate:<bucket>:`, keyed on SHA-256 digests only.
+Inbound limits use fixed windows in Redis under `patreon_rate:<bucket>:`. Outbound budgets use sliding windows on the Redis server clock. All API replicas and workers for a creator share that budget across token rotations.
 
 | Bucket | Limit / window variables | Default | Counted per |
 | --- | --- | --- | --- |
@@ -145,14 +148,20 @@ Fixed windows in Redis under `patreon_rate:<bucket>:`, keyed on SHA-256 digests 
 | S2S | `PATREON_S2S_RATE_LIMIT`, `PATREON_S2S_RATE_WINDOW_SECONDS` | `120` per `60` s | One counter for user hash, calling client (`X-Internal-Client`, else `User-Agent`) and IP |
 | Webhook signature failure | `PATREON_WEBHOOK_SIGNATURE_FAILURE_RATE_LIMIT`, `PATREON_WEBHOOK_SIGNATURE_FAILURE_RATE_WINDOW_SECONDS` | `30` per `60` s | Source IP |
 | Sync enqueue | `PATREON_SYNC_ENQUEUE_RATE_LIMIT`, `PATREON_SYNC_ENQUEUE_RATE_WINDOW_SECONDS` | `30` per `300` s | Job kind and user; S2S and the dashboard keep separate budgets |
-| Provider client, access token, edge 4xx | `PATREON_API_CLIENT_RATE_LIMIT`, `PATREON_API_ACCESS_TOKEN_RATE_LIMIT`, `PATREON_API_EDGE_4XX_RATE_LIMIT` and their windows | `100`/`2` s, `100`/`60` s, `2000`/`600` s | Declared but not enforced; provider throttling is handled by honoring Patreon's `429` |
+| Provider client, access token, edge 4xx | `PATREON_API_CLIENT_RATE_LIMIT`, `PATREON_API_ACCESS_TOKEN_RATE_LIMIT`, `PATREON_API_EDGE_4XX_RATE_LIMIT` and their windows | `100`/`2` s, `100`/`60` s, `2000`/`600` s | Shared maximums. A `429` pauses callers for the provider hint or 60 s by default. Rejected credentials pause reads for 300 s unless successfully rotated. |
 
 User-facing buckets keep one counter per dimension and refuse the request when any is
 exhausted, so changing one dimension (another IP header, another hint) never resets the
 budget. The IP counter allows five times the per-user limit for shared egress addresses.
 The proof-send bucket is spent on every link request before Patreon is contacted, so
-neither the budget nor the timing reveals whether an e-mail belongs to a patron. A Redis
-error refuses the request (`429`).
+the remaining budget is independent of whether a member is found. A Redis
+failure refuses incoming requests (`429`) and prevents unbudgeted provider calls.
+
+A decompressed page is limited to 8 MiB. The materialized helper is limited
+to 32 MiB. The worker retains up to 64 MiB of compact observations and
+100,000 member observations for at most 256 campaigns. Both local keyset
+reads are limited to 100,000 rows each. The limit per campaign is 100,000
+members. A limit or malformed document cannot establish absence.
 
 ### Test settings
 
@@ -160,9 +169,11 @@ error refuses the request (`429`).
 | --- | --- | --- |
 | `RUN_PATREON_LOCAL_E2E` | `false` | Opt-in local fake-Patreon and Mailpit proof flow. |
 | `RUN_PATREON_E2E` | `false` | Opt-in live Patreon smoke test. |
-| `PATREON_LIVE_TEST_USER_HASH` | empty | Local user for the live test. |
-| `PATREON_TEST_CAMPAIGN_ID` | empty | Campaign for the live test. |
-| `PATREON_TEST_MEMBER_EMAIL` | empty | Member e-mail for the live test. |
+| `PATREON_LIVE_API_BASE_URL` | empty | Approved HTTPS origin of the deployed API or loopback HTTP in development. |
+| `PATREON_LIVE_TEST_USER_HASH` | empty | Already linked local test user under the operator's control. |
+| `PATREON_EXPECTED_TIER_CODE` | empty | Required active tier for the fresh observation check. |
+| `PATREON_TEST_CAMPAIGN_ID` | empty | Optional manual reference for the membership pilot. |
+| `PATREON_TEST_MEMBER_EMAIL` | empty | Optional operator-only reference for manual e-mail verification. |
 
 ## Routes
 
@@ -172,7 +183,7 @@ Browser and dashboard routes:
 | --- | --- | --- | --- |
 | `/auth/patreon/link/request` | POST | Access token plus recent authentication | `202` neutral membership outcome; origin errors are `400`/`503` |
 | `/auth/patreon/link/confirm` | POST | Access token plus recent authentication | `200` linked, or `202` neutral |
-| `/auth/patreon/link/status` | GET | Access token | `200` link status and entitlement |
+| `/auth/patreon/link/status` | GET | Access token | `200` link status and entitlement or `503` when temporarily unavailable |
 | `/auth/patreon/link` | DELETE | Access token plus recent authentication | `200` unlinked, or `202` neutral |
 | `/admin/patreon/status` | GET | Root | `200` operational status |
 | `/admin/patreon/entitlements` | GET | Root | `200` entitlement list |
@@ -243,7 +254,7 @@ the same user.
   "entitlement": {
     "external_source": "patreon",
     "status": "active",
-    "plan_code": "magic_worlds_plus",
+    "plan_code": "supporter",
     "tier_code": "artisan",
     "tier_name": "Artisan",
     "link_status": "linked",
@@ -254,8 +265,7 @@ the same user.
 }
 ```
 
-If Patreon could not be read right after linking, the link is still active, the
-entitlement is `pending` and a resync is queued. Every unsuccessful outcome (malformed,
+With multiple campaigns, or if the first observation cannot be published, the link is active with a pending level and a durable recovery job. The worker must run to complete the check. Every unsuccessful outcome (malformed,
 unknown, expired, reused or blocked proof, another user's proof, a conflict, feature off)
 answers `202`:
 
@@ -273,8 +283,9 @@ A proof is blocked after 8 wrong secrets.
 
 `GET /auth/patreon/link/status` — no body, no recent authentication. Only the caller's own
 state is readable. Answers `200` with `link_status` and `entitlement`, message
-`"Patreon link status retrieved."`. When the state cannot be read it answers
-`link_status: none` with the free entitlement instead of an error.
+`"Patreon link status retrieved."`. A linked account without a matching
+classification returns `linked/pending`. An unreadable account returns `503`
+with `INT_7003`. Retry later and avoid changing any saved link decision.
 
 ### Unlink
 
@@ -309,11 +320,11 @@ capture.
 
 | Status | Body | When |
 | --- | --- | --- |
-| `200` | `{"success": true, "status": "accepted"}` | Every verified delivery: applied, ignored (event not allowed, Patreon user linked to nobody), duplicate, resync queued, or processing failed with a resync queued. |
+| `200` | `{"success": true, "status": "accepted"}` | Queued or merged reconciliation, an intentional discard, or a duplicate whose result was already committed. The event cannot select a tier. |
 | `401` | `{"success": false, "message": "Webhook rejected."}` | Signature missing or invalid. Nothing is recorded in the ledger. |
 | `429` | Same as `401`, with `Retry-After` | More than the signature-failure limit from one IP. |
 | `503` | `{"success": false, "message": "Webhook unavailable."}` | Webhooks off, no secret, or invalid configuration. |
-| `500` | `{"success": false, "message": "Webhook processing failed."}` | The delivery could not be recorded, or processing failed and no resync could be queued. Patreon redelivers. |
+| `500` | `{"success": false, "message": "Webhook processing failed."}` | The receipt or durable work could not be confirmed. Retry the same delivery. |
 
 ### Internal entitlement read
 
@@ -329,7 +340,7 @@ are not accepted.
   "entitlement": {
     "external_source": "patreon",
     "status": "active",
-    "plan_code": "magic_worlds_plus",
+    "plan_code": "supporter",
     "tier_code": "artisan",
     "tier_name": "Artisan",
     "link_status": "linked",
@@ -347,7 +358,7 @@ are not accepted.
 | User without Patreon data, or unknown or inactive `user_hash` | `200` free projection: `status: free`, `plan_code: free`, `link_status: none`. |
 | S2S off, no bearer configured, bearer missing or wrong, invalid configuration | `401` `{"success": false, "message": "Unauthorized."}` |
 | Rate limited | `429` `{"success": false, "message": "Request could not be processed."}` with `Retry-After` |
-| Read failure | `404` with the same generic body |
+| Read failure | `503` with the same generic body |
 
 ### Internal resync
 
@@ -364,8 +375,9 @@ JSON body `{"force": bool, "reason": str}`: `force` queues at priority `1` inste
 | S2S request limit | `429` generic body |
 | Bearer missing or wrong, S2S off | `401` generic body |
 
-A user without a Patreon link is still queued; the worker finds nothing and changes
-nothing.
+An active user without a current Patreon link receives `accepted: false` and
+`status: degraded`. No job is created. Each targeted job belongs to the
+specific link that was current when it was queued.
 
 ### Admin dashboard routes
 
@@ -376,7 +388,7 @@ return `items` and `pagination` (`limit`, `offset`, `total`, `has_more`).
 
 | Route | Query | Returns |
 | --- | --- | --- |
-| `GET /admin/patreon/status` | — | Overall `status`, `generated_at`, and groups `readiness`, `creator_token`, `webhooks`, `snapshots`, `tier_map`, `database_clock`, `proof_delivery`, `s2s`, `worker`, `sync_queue`, `metrics`. |
+| `GET /admin/patreon/status` | — | Overall `status`, `generated_at`, and groups `readiness`, `creator_token`, `webhooks`, `snapshots`, `tier_map`, `database_clock`, `proof_delivery`, `s2s`, `worker`, `reconciliation`, `sync_queue`, `metrics`. |
 | `GET /admin/patreon/entitlements` | `limit` (1–500, default `50`), `status`, `plan_code`, `link_status`, `search` (exact `user_hash`, or username/e-mail prefix) | `user_hash`, `display_name`, `status`, `link_status`, `plan_code`, `tier_code`, `tier_name`, `next_renewal_at`, `last_synced_at`, `stale_after`, `updated_at`. |
 | `GET /admin/patreon/entitlements/{user_hash}` | — | The S2S shape; active users without data get the free projection; `404` `NF_4004` for an unknown or inactive user. |
 | `GET /admin/patreon/entitlements/{user_hash}/history` | `limit` (1–200, default `50`) | Newest first: `history_id`, previous and new status, plan and tier codes, `link_status`, `reason`, `sync_source`, `observed_at`. |
@@ -395,19 +407,34 @@ and `force`:
 | `scope: user` without `user_hash`, or a field too long | `400` `VAL_3001` |
 | Enqueue budget exhausted (same variables as S2S, separate counter) | `429` `INT_7005` with `Retry-After` |
 | Unknown user | `404` |
-| User without an active Patreon membership | `200` `accepted: false`, `status: not_linked`; nothing queued |
+| User without an active Patreon link | `200` `accepted: false`, `status: not_linked`; nothing queued |
 | Queued | `200` `accepted: true`, `status: queued`, `correlation_id`; a request identical to a queued job is merged into it and the message says so |
 
 `scope: all` queues one full sweep over every configured campaign. Jobs run only while the
 sync worker is running.
+
+### Operational signals
+
+- `worker.latest_heartbeat_age_seconds` measures liveness. `reconciliation.last_complete_at`
+  and `last_complete_age_seconds` cover the configured campaign set. `last_attempt_at`,
+  `last_pages`, `last_members` and `last_duration_ms` can describe an incomplete scan.
+  The last successful values are `complete_campaigns`, `complete_pages` and `complete_duration_ms`.
+- `reconciliation.today_utc` counts `resolution_failures`, `publication_failures`,
+  `incomplete_reads`, `late_discards` and `lost_claims`. Redis retains daily keys for
+  two days and the progress record for seven days after the last full attempt.
+- `sync_queue.ready_jobs` and `oldest_ready_age_seconds` exclude delayed retries.
+  Inspect `expired_leases` and `exhausted_jobs` independently of the failure window.
+- `snapshots.pending_count` includes linked accounts awaiting a result.
+  `linked_without_projection_count` and `divergent_count` can overlap. Do not add
+  them together. Expiry of a valid level alone is not a divergence.
 
 ## Entitlement fields
 
 | Field | Notes |
 | --- | --- |
 | `external_source` | `patreon`, or omitted when the user has no Patreon data. |
-| `status` | `active` (a mapped tier grants a plan), `free` (no Patreon data, or unlinked), `pending` (link just made or classification waiting for a resync), `former` (a complete read found no paid tier), `revoked` (link revoked), `stale` (`active` past `stale_after`, computed at read time). |
-| `plan_code`, `tier_code`, `tier_name` | From the tier map; `plan_code` is `free` without a paid grant. |
+| `status` | `active` (a mapped tier grants a plan), `free` (no link, closed link or verified zero-cost membership), `pending` (link just made or classification waiting for a resync), `former` (a complete read found no paid tier), `revoked` (link revoked), `stale` (`active` past `stale_after`, computed at read time). |
+| `plan_code`, `tier_code`, `tier_name` | Historical fields can remain in `pending` and `stale`. Require a current `linked/active` result and a recognized tier. |
 | `link_status` | `none`, `pending`, `linked`, `unlinked`, `revoked`, `blocked`. |
 | `next_renewal_at`, `grace_period_until` | Copied from Patreon member data when present; there is no local grace logic. |
 | `last_synced_at`, `stale_after` | When the entitlement was last classified and when it becomes stale. |
@@ -424,10 +451,10 @@ What callers actually receive:
 
 | Surface | Errors |
 | --- | --- |
-| Link routes | Neutral `202` bodies for membership refusals; `401` platform envelope (`AUTH_1008` when recent authentication is missing); `400` `VAL_3001`; `429` neutral body with `Retry-After`. Link request also returns `503` `INT_7003` for unavailable email-origin configuration. |
+| Link routes | Neutral `202` bodies for membership refusals; `401` platform envelope (`AUTH_1008` when recent authentication is missing); `400` `VAL_3001`; `429` neutral body with `Retry-After`. Link request and link status return `503` `INT_7003` for unavailable origin configuration and unreadable status respectively. |
 | Webhook | Generic bodies with `401`, `429`, `500`, `503` (see [Webhook](#webhook)). |
-| S2S | Generic bodies with `401`, `404`, `429`; resync refusals as `202` or `429` with `accepted: false`. |
-| Admin | `403` `AUTHZ_2001`, `400` `VAL_3001`, `404` `NF_4004`, `429` `INT_7005` with `Retry-After`. |
+| S2S | Generic bodies with `401`, `429`, `503`. Resync refusals as `202` or `429` with `accepted: false`. |
+| Admin | `403` `AUTHZ_2001`, `400` `VAL_3001`, `404` `NF_4004`, `429` `INT_7005` with `Retry-After`, `503` `INT_7003` when the entitlement list or detail is unavailable. |
 
 ## Activity codes
 
@@ -441,14 +468,14 @@ statuses and counts only.
 | `act-cat-077` | `patreon_linked` | Link confirm, when the link is active. |
 | `act-cat-078` | `patreon_link_rejected` | Any refusal on request, confirm or unlink; `reason` names it (for example `patreon_email_hidden_or_null`, `provider_identity_unavailable`, `active_patreon_link_exists`, `recent_reauth_required`). |
 | `act-cat-079` | `patreon_unlinked` | Unlink. |
-| `act-cat-080` | `patreon_webhook_received` | Verified webhook deliveries (applied, ignored, resync required, processing failed); duplicates record `act-cat-082` instead. |
+| `act-cat-080` | `patreon_webhook_received` | Verified receipts with queued work or an intentional discard; duplicates record `act-cat-082` instead. |
 | `act-cat-081` | `patreon_webhook_rejected` | Webhook signature failures. |
 | `act-cat-082` | `patreon_webhook_replay_ignored` | Verified deliveries the ledger already holds; answered `200` without reprocessing. |
 | `act-cat-083` | `patreon_sync_started` | Resync queued from S2S or the dashboard. |
-| `act-cat-084` | `patreon_sync_completed` | Worker, after each campaign sweep, with page, member, miss and downgrade counts. |
+| `act-cat-084` | `patreon_sync_completed` | Worker after full or targeted processing. Check the outcome and coverage separately. |
 | `act-cat-085` | `patreon_sync_failed` | S2S resync refused (disabled, degraded, rate limited), and worker provider failures with `retry_after_seconds`. |
-| `act-cat-086` | `patreon_entitlement_changed` | Webhook updates, and worker downgrades of members a complete sweep no longer returns. |
-| `act-cat-087` | `patreon_tier_map_miss` | Webhook deliveries and worker syncs that meet an unmapped tier. Health counts misses from entitlement history. |
+| `act-cat-086` | `patreon_entitlement_changed` | Worker after confirming a membership is absent. |
+| `act-cat-087` | `patreon_tier_map_miss` | Worker reads with an unmapped tier. Health counts transitions recorded as misses. |
 | `act-cat-088` | `patreon_token_refreshed` | Worker, after a successful creator-token refresh. |
 | `act-cat-089` | `patreon_token_revoked` | Worker, when Patreon answers `401` to the creator token. |
 | `act-cat-090` | `patreon_retention_purged` | Worker, after each retention pass, with purge counts. |
@@ -460,14 +487,14 @@ Tables are in `schemas/tables/11_patreon_entitlements.sql`, procedures in
 
 | Concept | Tables and procedures | Notes |
 | --- | --- | --- |
-| Link | `user_external_accounts` (`provider='patreon'`); `sp_patreon_link_conflict_check`, `sp_patreon_link_account`, `sp_patreon_relink_account`, `sp_patreon_unlink_account` | Keyed on the Patreon user-id HMAC. No per-user provider tokens. |
-| Proof | `patreon_link_proofs`; `sp_patreon_proof_create`, `sp_patreon_proof_consume` | Hash-only token; the e-mail is queued in `email_messages` with purpose and template `patreon_link_proof`. |
+| Link | `user_external_accounts` (`provider='patreon'`); `sp_patreon_link_versions_v2`, `sp_patreon_relink_account`, `sp_patreon_unlink_account` | Keyed on the Patreon user-id HMAC. No per-user provider tokens. |
+| Proof | `patreon_link_proofs`; `sp_patreon_proof_create`, `sp_patreon_proof_consume_v3` | Hash-only token; the e-mail is queued in `email_messages` with purpose and template `patreon_link_proof`. |
 | Catalog mirror | `patreon_campaigns`, `patreon_tier_map`; `sp_patreon_catalog_campaign_upsert`, `sp_patreon_catalog_tier_upsert`, `sp_patreon_catalog_retire_missing` | HMAC and fingerprint copy of the configured tier map. |
-| Membership | `patreon_memberships`; `sp_patreon_membership_observe`, `sp_patreon_list_active_memberships` | Per linked member and campaign. |
-| Snapshots | `patreon_member_snapshots`, `patreon_member_snapshot_history`; `sp_patreon_entitlement_snapshot_upsert` | Append-only observations. |
-| Entitlement | `patreon_entitlements_current`, `patreon_entitlement_history`; `sp_patreon_get_entitlement_by_user_hash` | One current row per user, plus history. |
-| Webhook ledger | `patreon_webhook_deliveries`; `sp_patreon_webhook_delivery_record`, `sp_patreon_webhook_delivery_mark` | Local delivery hash; Patreon sends no delivery id. |
-| Sync queue | `patreon_sync_jobs`; `sp_patreon_sync_job_enqueue`, `sp_patreon_sync_job_claim`, `sp_patreon_sync_job_complete` | Enqueue returns the job actually queued (`deduplicated` when merged). |
+| Membership | `patreon_memberships`; `sp_patreon_list_active_memberships_v2` | Per linked member and campaign. |
+| Snapshots | `patreon_member_snapshots`, `patreon_member_snapshot_history`; `sp_patreon_entitlement_snapshot_upsert_v3` | Membership, snapshot, history and level use a single version-checked transaction. |
+| Entitlement | `patreon_entitlements_current`, `patreon_entitlement_history`; `v_patreon_effective_entitlements`, `sp_patreon_get_entitlement_by_user_hash` | One effective result per account owner. Terminal accounts hide tier, renewal and grace fields. |
+| Webhook ledger | `patreon_webhook_deliveries`; `sp_patreon_webhook_accept` | Local delivery hash; Patreon sends no delivery id. |
+| Sync queue | `patreon_sync_jobs`; `sp_patreon_sync_job_enqueue_v3`, `sp_patreon_sync_job_claim`, `sp_patreon_sync_job_renew`, `sp_patreon_sync_job_complete_v2` | Enqueue returns the job actually queued (`deduplicated` when merged). |
 | Creator token | `patreon_provider_token_state`; `sp_patreon_provider_token_state_upsert`, `sp_patreon_provider_token_state_get`, `sp_patreon_provider_token_state_get_encrypted` | Global, encrypted. |
 | Quarantine | `patreon_raw_payload_quarantine`; `sp_patreon_raw_payload_quarantine_insert` | Encrypted raw API pages when capture is on. |
 | Retention | `sp_patreon_retention_purge(proof_hours, webhook_days, sync_job_days)` | See below. |

@@ -425,6 +425,8 @@ class DBPatcher:
         "get_audit_logs", "count_audit_logs", "get_audit_statistics",
         "get_security_events", "get_user_api_activity_summary",
         "get_user_by_id",
+        # Every successful sign-in stamps users.last_login through record_sign_in.
+        "update_last_login",
     ] + OAUTH_EXTERNAL_ACCOUNT_PATCHES
 
     def __init__(self, extra_patches: list = None, exclude_patches: list = None):

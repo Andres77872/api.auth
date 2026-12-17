@@ -15,6 +15,71 @@ SET character_set_connection = utf8mb4;
 SET character_set_results = utf8mb4;
 SET collation_connection = utf8mb4_unicode_ci;
 
+-- One row per active local user with Patreon history. Match the current account
+-- before looking at the tier. An interrupted activation still has an account.
+CREATE OR REPLACE VIEW v_patreon_effective_entitlements AS
+SELECT s.user_id, 'patreon' AS external_source, s.link_status, s.entitlement_status,
+       CASE WHEN s.expose_level THEN s.plan_code ELSE 'free' END AS plan_code,
+       CASE WHEN s.expose_level THEN s.tier_code END AS tier_code,
+       CASE WHEN s.expose_level THEN s.tier_name END AS tier_name,
+       CASE WHEN s.expose_level THEN s.next_renewal_at END AS next_renewal_at,
+       CASE WHEN s.expose_level THEN s.grace_period_until END AS grace_period_until,
+       s.last_synced_at, s.stale_after, s.classification_version,
+       s.created_at, s.updated_at, s.missing_projection
+FROM (
+    SELECT e.user_id, e.status AS link_status,
+           (e.status = 'linked' AND c.id IS NULL) AS missing_projection,
+           CASE
+               WHEN e.status = 'revoked' THEN 'revoked'
+               WHEN e.status <> 'linked' THEN 'free'
+               WHEN c.id IS NULL THEN 'pending'
+               WHEN c.entitlement_status = 'active' THEN
+                   CASE
+                       WHEN m.id IS NULL OR m.status <> 'active'
+                         OR c.last_synced_at IS NULL OR c.last_synced_at > UTC_TIMESTAMP()
+                         OR c.stale_after IS NULL OR c.stale_after <= c.last_synced_at
+                         OR NULLIF(TRIM(c.tier_code), '') IS NULL
+                         OR pc.id IS NULL THEN 'pending'
+                       WHEN c.stale_after <= UTC_TIMESTAMP() THEN 'stale'
+                       ELSE 'active'
+                   END
+               ELSE c.entitlement_status
+           END AS entitlement_status,
+           -- A pending/stale tier is historical. Never expose another membership's data.
+           (m.id IS NOT NULL AND c.entitlement_status IN ('active','pending','stale')) AS expose_level,
+           c.plan_code, c.tier_code, c.tier_name, c.next_renewal_at, c.grace_period_until,
+           c.last_synced_at, c.stale_after, COALESCE(c.classification_version, 1) AS classification_version,
+           e.linked_at AS created_at, COALESCE(c.updated_at, e.unlinked_at, e.linked_at) AS updated_at
+    FROM user_external_accounts e
+    JOIN users owner ON owner.id = e.user_id AND owner.is_active = TRUE
+    LEFT JOIN patreon_entitlements_current c
+        ON e.status = 'linked' AND c.user_id = e.user_id AND c.external_account_id = e.id
+       AND c.link_status IN ('linked','stale')
+    LEFT JOIN patreon_memberships m
+        ON m.id = c.membership_id AND m.user_id = e.user_id AND m.external_account_id = e.id
+       AND m.status IN ('active','pending','proof_required','stale')
+    -- Keep the catalog check outside the SELECT list. This lets MySQL merge
+    -- the view and push a single-user lookup down to the account index.
+    LEFT JOIN patreon_campaigns pc
+        ON pc.id = m.campaign_id AND pc.enabled = TRUE AND pc.status = 'enabled'
+       AND EXISTS (
+           SELECT 1 FROM patreon_tier_map t
+           WHERE t.campaign_id = m.campaign_id AND t.active = TRUE
+             AND t.effective_from <= UTC_TIMESTAMP()
+             AND (t.effective_until IS NULL OR t.effective_until > UTC_TIMESTAMP())
+             AND t.tier_code = c.tier_code AND t.plan_code = c.plan_code
+       )
+    WHERE e.provider = 'patreon' AND e.identity_namespace = 'patreon'
+      AND (e.status = 'linked' OR (
+          NOT EXISTS (SELECT 1 FROM user_external_accounts live
+                      WHERE live.active_user_namespace = CONCAT(e.user_id, ':patreon'))
+          AND e.id = (SELECT h.id FROM user_external_accounts h
+                      WHERE h.user_id = e.user_id AND h.provider = 'patreon'
+                        AND h.identity_namespace = 'patreon' AND h.status IN ('unlinked','revoked')
+                      ORDER BY h.unlinked_at DESC, h.id DESC LIMIT 1)
+      ))
+) s;
+
 DELIMITER $$
 
 -- ===================================================================================
@@ -119,18 +184,25 @@ END$$
 
 -- ===================================================================================
 -- sp_patreon_proof_consume
--- Atomically consumes one pending Patreon proof token. Successful consumption advances
--- proof state only; it does not create a local session or activate local email.
+-- Verify the code, create its account, publish pending and schedule recovery
+-- under a single owner. There is no standalone creation path from a subject hash.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_patreon_proof_consume$$
-CREATE PROCEDURE sp_patreon_proof_consume(
+DROP PROCEDURE IF EXISTS sp_patreon_proof_consume_v2$$
+DROP PROCEDURE IF EXISTS sp_patreon_proof_consume_v3$$
+CREATE PROCEDURE sp_patreon_proof_consume_v3(
     IN p_lookup_id VARCHAR(32),
     IN p_token_hash BINARY(32),
     IN p_consumed_ip_hash BINARY(32),
     IN p_consumed_user_agent_hash BINARY(32),
-    IN p_user_id VARCHAR(64)
+    IN p_user_id VARCHAR(64),
+    IN p_max_attempts INT
 )
 BEGIN
+    DECLARE v_external_id VARCHAR(64);
+    DECLARE v_membership_id VARCHAR(64);
+    DECLARE v_recovery_id VARCHAR(64);
+    DECLARE v_version BIGINT UNSIGNED;
     DECLARE v_proof_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_user_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_stored_hash BINARY(32) DEFAULT NULL;
@@ -154,6 +226,11 @@ BEGIN
     END;
 
     START TRANSACTION;
+    IF p_user_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM users WHERE id = p_user_id AND is_active = TRUE AND user_type = 'consumer' FOR UPDATE
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon proof requires an active consumer';
+    END IF;
 
     SELECT id, user_id, token_hash, status, expires_at, attempts, max_attempts,
            campaign_id, patreon_user_id_hash, patreon_user_id_fingerprint,
@@ -163,7 +240,7 @@ BEGIN
            v_member_id_hash, v_member_id_fingerprint, v_proof_email_hash, v_proof_email_masked
     FROM patreon_link_proofs
     WHERE lookup_id = p_lookup_id
-      AND (p_user_id IS NULL OR user_id = p_user_id)
+      AND user_id = p_user_id
     LIMIT 1
     FOR UPDATE;
 
@@ -196,11 +273,77 @@ BEGIN
         SET v_result = 'consumed';
     END IF;
 
+    IF v_result = 'consumed' THEN
+        IF v_campaign_id IS NULL OR v_member_id_hash IS NULL OR v_patreon_user_id_hash IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Incomplete Patreon proof context';
+        END IF;
+        -- Expected conflicts consume the one-use proof but disclose no identity.
+        IF EXISTS (SELECT 1 FROM user_external_accounts
+                   WHERE active_user_namespace = CONCAT(p_user_id, ':patreon') FOR UPDATE)
+           OR EXISTS (SELECT 1 FROM user_external_accounts
+                      WHERE identity_namespace = 'patreon' AND active_provider_sub_hash = v_patreon_user_id_hash FOR UPDATE)
+           OR EXISTS (SELECT 1 FROM patreon_memberships
+                      WHERE campaign_id = v_campaign_id AND active_member_hash = v_member_id_hash FOR UPDATE) THEN
+            SET v_result = 'conflict';
+        ELSE
+            SET v_external_id = CONCAT('uea-', REPLACE(UUID(), '-', ''));
+            SET v_membership_id = CONCAT('pmem-', REPLACE(UUID(), '-', ''));
+            INSERT INTO user_external_accounts (
+                id, user_id, provider, provider_sub_hash, provider_sub_fingerprint,
+                provider_email_hash, provider_email_masked, provider_email_verified_at_link,
+                status, linked_at, linked_by, metadata
+            ) VALUES (
+                v_external_id, p_user_id, 'patreon', v_patreon_user_id_hash, v_patreon_user_id_fingerprint,
+                v_proof_email_hash, v_proof_email_masked, TRUE, 'linked', UTC_TIMESTAMP(), p_user_id,
+                JSON_OBJECT('source', 'auth_patreon_link_confirm')
+            );
+            UPDATE patreon_link_proofs SET external_account_id = v_external_id WHERE id = v_proof_id;
+            INSERT INTO patreon_memberships (
+                id, user_id, external_account_id, campaign_id, member_id_hash, member_id_fingerprint,
+                patreon_user_id_hash, patreon_user_id_fingerprint, status, linked_at, last_seen_at
+            ) VALUES (
+                v_membership_id, p_user_id, v_external_id, v_campaign_id, v_member_id_hash,
+                v_member_id_fingerprint, v_patreon_user_id_hash, v_patreon_user_id_fingerprint,
+                'active', UTC_TIMESTAMP(), UTC_TIMESTAMP()
+            );
+
+            INSERT INTO patreon_entitlements_current (
+                id, user_id, external_account_id, membership_id, link_status, entitlement_status,
+                plan_code, sync_source, observation_version
+            ) VALUES (
+                CONCAT('pec-', REPLACE(UUID(), '-', '')), p_user_id, v_external_id, v_membership_id,
+                'linked', 'pending', 'free', 'link_activation', 1
+            ) ON DUPLICATE KEY UPDATE
+                external_account_id = v_external_id, membership_id = v_membership_id,
+                link_status = 'linked', entitlement_status = 'pending', plan_code = 'free',
+                tier_code = NULL, tier_name = NULL, subscription_status = NULL,
+                next_renewal_at = NULL, grace_period_until = NULL,
+                last_synced_at = NULL, stale_after = NULL, safe_metadata = NULL,
+                sync_source = 'link_activation', classification_version = 1,
+                observation_version = observation_version + 1, updated_at = UTC_TIMESTAMP();
+            SELECT observation_version INTO v_version FROM patreon_entitlements_current WHERE user_id = p_user_id;
+
+            -- Crash-safe before contacting Patreon. A new account has its own dedupe key.
+            SET v_recovery_id = CONCAT('psj-', REPLACE(UUID(), '-', ''));
+            INSERT INTO patreon_sync_jobs (
+                id, job_type, user_id, expected_external_account_id, dedupe_key_hash,
+                priority, source, max_attempts, sanitized_metadata
+            ) VALUES (
+                v_recovery_id, 'user_member', p_user_id, v_external_id,
+                UNHEX(SHA2(CONCAT(UPPER(SHA2(CONCAT('user_member::', p_user_id, ':'), 256)), ':', v_external_id), 256)),
+                1, 'link_activation', p_max_attempts, JSON_OBJECT('reason','initial_entitlement_retry')
+            );
+        END IF;
+    END IF;
     COMMIT;
 
     -- Proof identity is released only for the one call that consumed it.
     IF v_result = 'consumed' THEN
         SELECT v_result AS consume_status,
+               v_external_id AS external_account_id,
+               v_membership_id AS membership_id,
+               v_recovery_id AS recovery_job_id,
+               v_version AS observation_version,
                v_proof_id AS proof_id,
                v_user_id AS user_id,
                v_campaign_id AS campaign_id,
@@ -249,172 +392,8 @@ BEGIN
 END$$
 
 -- ===================================================================================
--- sp_patreon_link_account
--- Activates Patreon link authority in user_external_accounts and optionally records an
--- initial membership observation. This is a no-login operation.
--- ===================================================================================
+-- Retire the old second half of the split proof/link workflow.
 DROP PROCEDURE IF EXISTS sp_patreon_link_account$$
-CREATE PROCEDURE sp_patreon_link_account(
-    IN p_external_account_id VARCHAR(64),
-    IN p_user_id VARCHAR(64),
-    IN p_provider_sub_hash BINARY(32),
-    IN p_provider_sub_fingerprint CHAR(12),
-    IN p_provider_email_hash BINARY(32),
-    IN p_provider_email_masked VARCHAR(255),
-    IN p_linked_by VARCHAR(64),
-    IN p_proof_id VARCHAR(64),
-    IN p_campaign_id VARCHAR(64),
-    IN p_membership_id VARCHAR(64),
-    IN p_member_id_hash BINARY(32),
-    IN p_member_id_fingerprint CHAR(12),
-    IN p_metadata JSON
-)
-BEGIN
-    DECLARE v_existing_external_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_existing_user_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_existing_user_provider_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_membership_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_membership_user_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_membership_external_id VARCHAR(64) DEFAULT NULL;
-
-    DECLARE EXIT HANDLER FOR SQLEXCEPTION
-    BEGIN
-        ROLLBACK;
-        RESIGNAL;
-    END;
-
-    IF p_provider_sub_hash IS NULL OR OCTET_LENGTH(p_provider_sub_hash) <> 32 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon provider subject hash must be 32 bytes';
-    END IF;
-
-    START TRANSACTION;
-
-    IF NOT EXISTS (SELECT 1 FROM v_users WHERE id = p_user_id AND user_type = 'consumer' AND is_active = TRUE) THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon link target is not an active consumer';
-    END IF;
-
-    SELECT id, user_id
-      INTO v_existing_external_id, v_existing_user_id
-    FROM user_external_accounts
-    WHERE provider = 'patreon'
-      AND provider_sub_hash = p_provider_sub_hash
-      AND status = 'linked'
-    LIMIT 1
-    FOR UPDATE;
-
-    IF v_existing_external_id IS NOT NULL AND v_existing_user_id <> p_user_id THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon provider identity is already linked';
-    END IF;
-
-    SELECT id
-      INTO v_existing_user_provider_id
-    FROM user_external_accounts
-    WHERE provider = 'patreon'
-      AND user_id = p_user_id
-      AND status = 'linked'
-      AND provider_sub_hash <> p_provider_sub_hash
-    LIMIT 1
-    FOR UPDATE;
-
-    IF v_existing_user_provider_id IS NOT NULL THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'User already has an active Patreon external account';
-    END IF;
-
-    IF v_existing_external_id IS NULL THEN
-        INSERT INTO user_external_accounts (
-            id, user_id, provider, provider_sub_hash, provider_sub_fingerprint,
-            provider_email_hash, provider_email_masked,
-            provider_email_verified_at_link, status, linked_at, linked_by,
-            metadata
-        ) VALUES (
-            p_external_account_id, p_user_id, 'patreon', p_provider_sub_hash, p_provider_sub_fingerprint,
-            p_provider_email_hash, p_provider_email_masked,
-            p_provider_email_hash IS NOT NULL, 'linked', NOW(), p_linked_by,
-            p_metadata
-        );
-        SET v_existing_external_id = p_external_account_id;
-    ELSE
-        UPDATE user_external_accounts
-        SET provider_sub_fingerprint = p_provider_sub_fingerprint,
-            provider_email_hash = COALESCE(p_provider_email_hash, provider_email_hash),
-            provider_email_masked = COALESCE(p_provider_email_masked, provider_email_masked),
-            provider_email_verified_at_link = COALESCE(p_provider_email_hash IS NOT NULL, provider_email_verified_at_link),
-            last_seen_at = NOW(),
-            metadata = COALESCE(p_metadata, metadata)
-        WHERE id = v_existing_external_id;
-    END IF;
-
-    IF p_proof_id IS NOT NULL THEN
-        UPDATE patreon_link_proofs
-        SET external_account_id = v_existing_external_id,
-            status = CASE WHEN status = 'pending' THEN 'consumed' ELSE status END,
-            consumed_at = COALESCE(consumed_at, NOW()),
-            updated_at = NOW()
-        WHERE id = p_proof_id
-          AND user_id = p_user_id;
-    END IF;
-
-    IF p_campaign_id IS NOT NULL AND p_membership_id IS NOT NULL THEN
-        -- Resolve the member's ACTIVE membership instead of upserting by id: unlinked
-        -- rows are terminal (history), so a relink must get its own membership row.
-        SELECT id, user_id, external_account_id
-          INTO v_membership_id, v_membership_user_id, v_membership_external_id
-        FROM patreon_memberships
-        WHERE campaign_id = p_campaign_id
-          AND active_member_hash = p_member_id_hash
-        LIMIT 1
-        FOR UPDATE;
-
-        IF v_membership_id IS NOT NULL AND v_membership_user_id <> p_user_id THEN
-            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon membership is already linked to another user';
-        END IF;
-
-        IF v_membership_id IS NOT NULL AND v_membership_external_id <> v_existing_external_id THEN
-            UPDATE patreon_memberships
-            SET status = 'unlinked', unlinked_at = NOW(), unlink_reason = 'link_superseded', updated_at = NOW()
-            WHERE id = v_membership_id;
-            SET v_membership_id = NULL;
-        END IF;
-
-        IF v_membership_id IS NULL THEN
-            -- A different member of the same campaign (a re-created membership) is superseded.
-            UPDATE patreon_memberships
-            SET status = 'unlinked', unlinked_at = NOW(), unlink_reason = 'member_superseded', updated_at = NOW()
-            WHERE active_user_campaign = CONCAT(p_user_id, ':', p_campaign_id);
-
-            SET v_membership_id = p_membership_id;
-            IF EXISTS (SELECT 1 FROM patreon_memberships WHERE id = v_membership_id) THEN
-                SET v_membership_id = CONCAT('pmem-', REPLACE(UUID(), '-', ''));
-            END IF;
-
-            INSERT INTO patreon_memberships (
-                id, user_id, external_account_id, campaign_id,
-                member_id_hash, member_id_fingerprint,
-                patreon_user_id_hash, patreon_user_id_fingerprint,
-                status, linked_at, last_seen_at, created_at, updated_at, metadata
-            ) VALUES (
-                v_membership_id, p_user_id, v_existing_external_id, p_campaign_id,
-                p_member_id_hash, p_member_id_fingerprint,
-                p_provider_sub_hash, p_provider_sub_fingerprint,
-                'active', NOW(), NOW(), NOW(), NOW(), p_metadata
-            );
-        ELSE
-            UPDATE patreon_memberships
-            SET status = 'active',
-                last_seen_at = NOW(),
-                updated_at = NOW(),
-                metadata = COALESCE(p_metadata, metadata)
-            WHERE id = v_membership_id;
-        END IF;
-    END IF;
-
-    COMMIT;
-
-    SELECT v_existing_external_id AS external_account_id,
-           p_user_id AS user_id,
-           v_membership_id AS membership_id,
-           'linked' AS link_status;
-END$$
 
 -- ===================================================================================
 -- sp_patreon_relink_account
@@ -427,24 +406,7 @@ CREATE PROCEDURE sp_patreon_relink_account(
     IN p_reason VARCHAR(64)
 )
 BEGIN
-    UPDATE patreon_memberships
-    SET status = 'unlinked',
-        unlinked_at = COALESCE(unlinked_at, NOW()),
-        unlink_reason = COALESCE(NULLIF(TRIM(p_reason), ''), 'relink_requested'),
-        updated_at = NOW()
-    WHERE user_id = p_user_id
-      AND status IN ('pending','proof_required','active','stale');
-
-    UPDATE user_external_accounts
-    SET status = 'unlinked',
-        unlinked_at = COALESCE(unlinked_at, NOW()),
-        unlinked_by = p_unlinked_by,
-        unlink_reason = COALESCE(NULLIF(TRIM(p_reason), ''), 'relink_requested')
-    WHERE user_id = p_user_id
-      AND provider = 'patreon'
-      AND status = 'linked';
-
-    SELECT ROW_COUNT() AS external_accounts_unlinked;
+    CALL sp_patreon_unlink_account(p_user_id, p_unlinked_by, COALESCE(p_reason, 'relink_requested'), NULL);
 END$$
 
 -- ===================================================================================
@@ -471,11 +433,18 @@ BEGIN
     END;
 
     START TRANSACTION;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_user_id FOR UPDATE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unknown Patreon account owner';
+    END IF;
+    UPDATE patreon_link_proofs
+    SET status = 'revoked', updated_at = UTC_TIMESTAMP()
+    WHERE user_id = p_user_id AND status = 'pending';
 
     SELECT id INTO v_external_account_id
     FROM user_external_accounts
     WHERE user_id = p_user_id
       AND provider = 'patreon'
+      AND identity_namespace = 'patreon'
       AND status = 'linked'
     LIMIT 1
     FOR UPDATE;
@@ -511,7 +480,8 @@ BEGIN
         unlinked_at = NOW(),
         unlink_reason = COALESCE(NULLIF(TRIM(p_reason), ''), 'user_requested'),
         updated_at = NOW()
-    WHERE id = v_membership_id;
+    WHERE external_account_id = v_external_account_id AND user_id = p_user_id
+      AND status IN ('pending','proof_required','active','stale');
 
     INSERT INTO patreon_entitlements_current (
         id, user_id, external_account_id, membership_id, entitlement_status,
@@ -523,11 +493,17 @@ BEGIN
         'free', 'unlinked', 'free', NULL, NULL, 'unlinked', NOW(), NULL, 'retention', 1,
         JSON_OBJECT('reason', COALESCE(NULLIF(TRIM(p_reason), ''), 'user_requested')), NOW(), NOW()
     ) ON DUPLICATE KEY UPDATE
+        external_account_id = v_external_account_id,
+        membership_id = v_membership_id,
+        observation_version = observation_version + 1,
         entitlement_status = 'free',
         link_status = 'unlinked',
         plan_code = 'free',
         tier_code = NULL,
         tier_name = NULL,
+        next_renewal_at = NULL,
+        grace_period_until = NULL,
+        safe_metadata = NULL,
         subscription_status = 'unlinked',
         last_synced_at = NOW(),
         stale_after = NULL,
@@ -547,132 +523,68 @@ BEGIN
         NOW(), NOW(), JSON_OBJECT('operation', 'patreon_unlink')
     );
 
+    UPDATE patreon_sync_jobs
+    SET status = 'cancelled', completed_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP(),
+        claimed_by = NULL, lease_until = NULL, last_error_redacted = 'account_unlinked'
+    WHERE user_id = p_user_id AND status IN ('pending','retry','running')
+      AND job_type IN ('user_member','campaign_member','webhook_resync')
+      AND (expected_external_account_id = v_external_account_id OR expected_external_account_id IS NULL);
     COMMIT;
 
     SELECT v_external_account_id AS external_account_id,
            v_membership_id AS membership_id,
+           1 AS affected_rows,
            'unlinked' AS link_status;
 END$$
 
 -- ===================================================================================
--- sp_patreon_membership_observe
--- Upserts a privacy-minimized membership observation for sync/webhook/link paths.
--- ===================================================================================
+-- Membership changes now take place inside the guarded snapshot transaction.
 DROP PROCEDURE IF EXISTS sp_patreon_membership_observe$$
-CREATE PROCEDURE sp_patreon_membership_observe(
-    IN p_membership_id VARCHAR(64),
-    IN p_user_id VARCHAR(64),
-    IN p_external_account_id VARCHAR(64),
-    IN p_campaign_id VARCHAR(64),
-    IN p_member_id_hash BINARY(32),
-    IN p_member_id_fingerprint CHAR(12),
-    IN p_patreon_user_id_hash BINARY(32),
-    IN p_patreon_user_id_fingerprint CHAR(12),
-    IN p_status VARCHAR(32),
-    IN p_metadata JSON
-)
+
+-- Capture link generations before provider I/O, including accounts without a projection.
+DROP PROCEDURE IF EXISTS sp_patreon_link_versions$$
+DROP PROCEDURE IF EXISTS sp_patreon_link_versions_v2$$
+CREATE PROCEDURE sp_patreon_link_versions_v2(IN p_user_id VARCHAR(64), IN p_provider_hash BINARY(32), IN p_after_id VARCHAR(64))
 BEGIN
-    DECLARE v_status VARCHAR(32) DEFAULT COALESCE(p_status, 'pending');
-    DECLARE v_membership_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_membership_user_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_membership_external_id VARCHAR(64) DEFAULT NULL;
-
-    DECLARE EXIT HANDLER FOR SQLEXCEPTION
-    BEGIN
-        ROLLBACK;
-        RESIGNAL;
-    END;
-
-    START TRANSACTION;
-
-    -- Callers pass the member's canonical id, but the row that matters is the ACTIVE
-    -- membership for (campaign, member): after an unlink/relink that is a newer row.
-    SELECT id, user_id, external_account_id
-      INTO v_membership_id, v_membership_user_id, v_membership_external_id
-    FROM patreon_memberships
-    WHERE campaign_id = p_campaign_id
-      AND active_member_hash = p_member_id_hash
-    LIMIT 1
-    FOR UPDATE;
-
-    -- The caller resolved the current link authority; an active row owned by an older
-    -- link is stale and is retired (kept as history) rather than overwritten.
-    IF v_membership_id IS NOT NULL
-       AND (v_membership_user_id <> p_user_id OR v_membership_external_id <> p_external_account_id) THEN
-        UPDATE patreon_memberships
-        SET status = 'unlinked', unlinked_at = NOW(), unlink_reason = 'link_superseded', updated_at = NOW()
-        WHERE id = v_membership_id;
-        SET v_membership_id = NULL;
-    END IF;
-
-    IF v_membership_id IS NULL THEN
-        -- Patreon re-creates a member after delete+renew: the old member row is superseded.
-        UPDATE patreon_memberships
-        SET status = 'unlinked', unlinked_at = NOW(), unlink_reason = 'member_superseded', updated_at = NOW()
-        WHERE active_user_campaign = CONCAT(p_user_id, ':', p_campaign_id);
-
-        SET v_membership_id = p_membership_id;
-        IF v_membership_id IS NULL OR EXISTS (SELECT 1 FROM patreon_memberships WHERE id = v_membership_id) THEN
-            SET v_membership_id = CONCAT('pmem-', REPLACE(UUID(), '-', ''));
-        END IF;
-
-        INSERT INTO patreon_memberships (
-            id, user_id, external_account_id, campaign_id,
-            member_id_hash, member_id_fingerprint,
-            patreon_user_id_hash, patreon_user_id_fingerprint,
-            status, linked_at, last_seen_at, unlinked_at, created_at, updated_at, metadata
-        ) VALUES (
-            v_membership_id, p_user_id, p_external_account_id, p_campaign_id,
-            p_member_id_hash, p_member_id_fingerprint,
-            p_patreon_user_id_hash, p_patreon_user_id_fingerprint,
-            v_status, CASE WHEN v_status = 'active' THEN NOW() ELSE NULL END,
-            NOW(), CASE WHEN v_status IN ('unlinked','revoked') THEN NOW() ELSE NULL END,
-            NOW(), NOW(), p_metadata
-        );
-    ELSE
-        UPDATE patreon_memberships
-        SET status = v_status,
-            last_seen_at = NOW(),
-            unlinked_at = CASE WHEN v_status IN ('unlinked','revoked') THEN COALESCE(unlinked_at, NOW()) ELSE unlinked_at END,
-            updated_at = NOW(),
-            metadata = COALESCE(p_metadata, metadata)
-        WHERE id = v_membership_id;
-    END IF;
-
-    COMMIT;
-
-    SELECT v_membership_id AS membership_id,
-           v_status AS membership_status;
+    SELECT e.user_id, u.user_hash, e.id AS external_account_id, e.provider_sub_hash,
+           COALESCE(c.observation_version, 0) AS observation_version
+    FROM user_external_accounts e
+    JOIN users u ON u.id = e.user_id AND u.is_active = TRUE
+    LEFT JOIN patreon_entitlements_current c ON c.user_id = e.user_id
+    WHERE e.identity_namespace = 'patreon' AND e.provider = 'patreon' AND e.status = 'linked'
+      AND (p_user_id IS NULL OR e.user_id = p_user_id)
+      AND (p_provider_hash IS NULL OR e.active_provider_sub_hash = p_provider_hash)
+      AND (p_after_id IS NULL OR e.id > p_after_id)
+    ORDER BY e.id LIMIT 500;
 END$$
 
--- ===================================================================================
--- sp_patreon_list_active_memberships
--- Active linked memberships, optionally narrowed to a campaign, user, or member hash.
--- Used by source-of-truth reconciliation to find members Patreon no longer returns.
--- Server-only: member hashes never leave the worker.
--- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_patreon_list_active_memberships$$
-CREATE PROCEDURE sp_patreon_list_active_memberships(
+DROP PROCEDURE IF EXISTS sp_patreon_list_active_memberships_v2$$
+CREATE PROCEDURE sp_patreon_list_active_memberships_v2(
     IN p_campaign_id VARCHAR(64),
     IN p_user_id VARCHAR(64),
-    IN p_member_id_hash BINARY(32)
+    IN p_member_id_hash BINARY(32),
+    IN p_after_id VARCHAR(64)
 )
 BEGIN
     SELECT pm.id AS membership_id,
            pm.user_id,
            pm.external_account_id,
            pm.campaign_id,
+           COALESCE(pec.observation_version, 0) AS observation_version,
            pm.member_id_hash
     FROM patreon_memberships pm
     INNER JOIN user_external_accounts ea
         ON ea.id = pm.external_account_id
-       AND ea.status = 'linked'
+       AND ea.status = 'linked' AND ea.provider = 'patreon' AND ea.user_id = pm.user_id
+       AND ea.identity_namespace = 'patreon'
+    LEFT JOIN patreon_entitlements_current pec ON pec.user_id = pm.user_id
     WHERE pm.status IN ('pending','proof_required','active','stale')
       AND (p_campaign_id IS NULL OR pm.campaign_id = p_campaign_id)
       AND (p_user_id IS NULL OR pm.user_id = p_user_id)
       AND (p_member_id_hash IS NULL OR pm.member_id_hash = p_member_id_hash)
-    ORDER BY pm.created_at ASC
-    LIMIT 5000;
+      AND (p_after_id IS NULL OR pm.id > p_after_id)
+    ORDER BY pm.id LIMIT 500;
 END$$
 
 -- ===================================================================================
@@ -680,22 +592,16 @@ END$$
 -- Appends snapshot/history evidence and upserts current normalized entitlement.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_patreon_entitlement_snapshot_upsert$$
-CREATE PROCEDURE sp_patreon_entitlement_snapshot_upsert(
-    IN p_snapshot_id VARCHAR(64),
+DROP PROCEDURE IF EXISTS sp_patreon_entitlement_snapshot_upsert_v2$$
+DROP PROCEDURE IF EXISTS sp_patreon_entitlement_snapshot_upsert_v3$$
+CREATE PROCEDURE sp_patreon_entitlement_snapshot_upsert_v3(
+    IN p_observations JSON,
     IN p_history_id VARCHAR(64),
     IN p_current_id VARCHAR(64),
     IN p_user_id VARCHAR(64),
     IN p_external_account_id VARCHAR(64),
-    IN p_membership_id VARCHAR(64),
     IN p_observed_at DATETIME,
     IN p_sync_source VARCHAR(32),
-    IN p_patron_status_normalized VARCHAR(64),
-    IN p_tier_hashes_json JSON,
-    IN p_last_charge_status_normalized VARCHAR(64),
-    IN p_next_charge_at DATETIME,
-    IN p_payload_hash BINARY(32),
-    IN p_is_complete BOOLEAN,
-    IN p_requires_resync BOOLEAN,
     IN p_entitlement_status VARCHAR(32),
     IN p_link_status VARCHAR(32),
     IN p_plan_code VARCHAR(64),
@@ -705,15 +611,37 @@ CREATE PROCEDURE sp_patreon_entitlement_snapshot_upsert(
     IN p_grace_period_until DATETIME,
     IN p_stale_after DATETIME,
     IN p_reason VARCHAR(128),
-    IN p_safe_metadata JSON
+    IN p_safe_metadata JSON,
+    IN p_expected_version BIGINT UNSIGNED,
+    IN p_recovery_id VARCHAR(64),
+    IN p_job_id VARCHAR(64),
+    IN p_claim_version BIGINT UNSIGNED,
+    IN p_worker_id VARCHAR(128),
+    IN p_all_campaigns BOOLEAN,
+    IN p_level_synced_at DATETIME
 )
-BEGIN
+publish: BEGIN
+    DECLARE v_version BIGINT UNSIGNED DEFAULT 0;
+    DECLARE v_observed_membership_id VARCHAR(64);
+    DECLARE v_membership_user_id VARCHAR(64);
+    DECLARE v_membership_account_id VARCHAR(64);
     DECLARE v_previous_status VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_plan_code VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_tier_code VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_link_status VARCHAR(64) DEFAULT NULL;
     DECLARE v_previous_membership_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_snapshot_id VARCHAR(64) DEFAULT p_snapshot_id;
+    DECLARE v_snapshot_id VARCHAR(64);
+    DECLARE v_index INT;
+    DECLARE v_item JSON;
+    DECLARE v_membership_id VARCHAR(64);
+    DECLARE v_campaign_id VARCHAR(64);
+    DECLARE v_member_hash BINARY(32);
+    DECLARE v_member_fp CHAR(12);
+    DECLARE v_patreon_user_hash BINARY(32);
+    DECLARE v_patreon_user_fp CHAR(12);
+    DECLARE v_membership_status VARCHAR(32);
+    DECLARE v_patron_status_normalized VARCHAR(64);
+    DECLARE v_payload_hash BINARY(32);
     DECLARE v_snapshot_inserted BOOLEAN DEFAULT TRUE;
     DECLARE v_keep_current BOOLEAN DEFAULT FALSE;
     DECLARE v_changed BOOLEAN DEFAULT TRUE;
@@ -725,7 +653,28 @@ BEGIN
     END;
 
     START TRANSACTION;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_user_id AND is_active = TRUE FOR UPDATE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unknown Patreon account owner';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM user_external_accounts
+        WHERE id = p_external_account_id AND user_id = p_user_id AND provider = 'patreon'
+          AND identity_namespace = 'patreon' AND status = 'linked' FOR UPDATE
+    ) THEN
+        ROLLBACK;
+        SELECT FALSE AS current_updated, 'closed_link' AS discarded;
+        LEAVE publish;
+    END IF;
 
+    -- Compare the version captured BEFORE fetching the member. No membership
+    -- may be replaced until both the owner and the observation match.
+    SELECT observation_version INTO v_version
+    FROM patreon_entitlements_current WHERE user_id = p_user_id FOR UPDATE;
+    IF NOT (p_expected_version <=> v_version) THEN
+        ROLLBACK;
+        SELECT FALSE AS current_updated, 'newer_observation' AS discarded;
+        LEAVE publish;
+    END IF;
     SELECT entitlement_status, plan_code, tier_code, link_status, membership_id
       INTO v_previous_status, v_previous_plan_code, v_previous_tier_code,
            v_previous_link_status, v_previous_membership_id
@@ -734,99 +683,178 @@ BEGIN
     LIMIT 1
     FOR UPDATE;
 
-    INSERT INTO patreon_member_snapshots (
-        id, membership_id, observed_at, sync_source, patron_status_normalized,
-        tier_hashes_json, last_charge_status_normalized, next_charge_at,
-        payload_hash, is_complete, requires_resync, created_at, sanitized_metadata
-    ) VALUES (
-        p_snapshot_id, p_membership_id, COALESCE(p_observed_at, NOW()), p_sync_source,
-        COALESCE(p_patron_status_normalized, 'unknown'), p_tier_hashes_json,
-        p_last_charge_status_normalized, p_next_charge_at, p_payload_hash,
-        COALESCE(p_is_complete, FALSE), COALESCE(p_requires_resync, FALSE), NOW(), p_safe_metadata
-    ) ON DUPLICATE KEY UPDATE
-        requires_resync = VALUES(requires_resync),
-        sanitized_metadata = COALESCE(VALUES(sanitized_metadata), sanitized_metadata);
-
-    -- An unchanged payload hits uk_patreon_snapshot_payload: history must reference the
-    -- snapshot row that already exists, never the id that was not inserted.
-    IF ROW_COUNT() <> 1 THEN
-        SET v_snapshot_inserted = FALSE;
-        SELECT id INTO v_snapshot_id
-        FROM patreon_member_snapshots
-        WHERE membership_id = p_membership_id
-          AND payload_hash = p_payload_hash
-        LIMIT 1;
+    -- All observations for one account commit together. Item zero is the
+    -- classifier's selected membership. Process it last for the current row.
+    IF p_observations IS NULL OR JSON_TYPE(p_observations) <> 'ARRAY'
+        OR JSON_LENGTH(p_observations) NOT BETWEEN 1 AND 256 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invalid Patreon observation set';
     END IF;
+    SET v_index = JSON_LENGTH(p_observations);
+    WHILE v_index > 0 DO
+        SET v_index = v_index - 1;
+        SET v_item = JSON_EXTRACT(p_observations, CONCAT('$[', v_index, ']'));
+        SET v_membership_id = JSON_VALUE(v_item, '$.membership_id');
+        SET v_campaign_id = JSON_VALUE(v_item, '$.campaign_id');
+        SET v_member_hash = UNHEX(JSON_VALUE(v_item, '$.member_hash'));
+        SET v_member_fp = JSON_VALUE(v_item, '$.member_fp');
+        SET v_patreon_user_hash = UNHEX(JSON_VALUE(v_item, '$.subject_hash'));
+        SET v_patreon_user_fp = JSON_VALUE(v_item, '$.subject_fp');
+        SET v_membership_status = JSON_VALUE(v_item, '$.membership_status');
+        SET v_patron_status_normalized = JSON_VALUE(v_item, '$.patron_status');
+        SET v_snapshot_id = JSON_VALUE(v_item, '$.snapshot_id');
+        SET v_payload_hash = UNHEX(JSON_VALUE(v_item, '$.payload_hash'));
+        SET v_snapshot_inserted = TRUE;
+        SET v_observed_membership_id = NULL;
+        SET v_membership_user_id = NULL;
+        SET v_membership_account_id = NULL;
+        IF v_campaign_id IS NOT NULL THEN
+            -- Reuse the active membership even after relinking. A recreated member
+            -- gets its own row. Never retire another account's observation.
+            SELECT id, user_id, external_account_id
+              INTO v_observed_membership_id, v_membership_user_id, v_membership_account_id
+            FROM patreon_memberships
+            WHERE campaign_id = v_campaign_id AND active_member_hash = v_member_hash
+            FOR UPDATE;
+            IF v_observed_membership_id IS NULL THEN
+                UPDATE patreon_memberships
+                SET status = 'unlinked', unlinked_at = UTC_TIMESTAMP(), unlink_reason = 'member_superseded',
+                    updated_at = UTC_TIMESTAMP()
+                WHERE active_user_campaign = CONCAT(p_user_id, ':', v_campaign_id)
+                  AND external_account_id = p_external_account_id;
+                SET v_membership_id = CONCAT('pmem-', REPLACE(UUID(), '-', ''));
+                INSERT INTO patreon_memberships (
+                    id, user_id, external_account_id, campaign_id, member_id_hash, member_id_fingerprint,
+                    patreon_user_id_hash, patreon_user_id_fingerprint, status, linked_at, last_seen_at, metadata
+                ) VALUES (
+                    v_membership_id, p_user_id, p_external_account_id, v_campaign_id, v_member_hash, v_member_fp,
+                    v_patreon_user_hash, v_patreon_user_fp, v_membership_status,
+                    UTC_TIMESTAMP(), UTC_TIMESTAMP(), p_safe_metadata
+                );
+            ELSEIF v_membership_user_id <> p_user_id OR v_membership_account_id <> p_external_account_id THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon membership belongs to another link';
+            ELSE
+                SET v_membership_id = v_observed_membership_id;
+                UPDATE patreon_memberships
+                SET status = v_membership_status, last_seen_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP(),
+                    metadata = COALESCE(p_safe_metadata, metadata)
+                WHERE id = v_membership_id;
+            END IF;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM patreon_memberships WHERE id = v_membership_id
+              AND user_id = p_user_id AND external_account_id = p_external_account_id
+              AND status IN ('active','pending','proof_required','stale') FOR UPDATE
+        ) THEN
+            ROLLBACK;
+            SELECT FALSE AS current_updated, 'closed_membership' AS discarded;
+            LEAVE publish;
+        END IF;
+
+        INSERT INTO patreon_member_snapshots (
+            id, membership_id, observed_at, sync_source, patron_status_normalized,
+            tier_hashes_json, last_charge_status_normalized, next_charge_at,
+            payload_hash, is_complete, requires_resync, created_at, sanitized_metadata
+        ) VALUES (
+            v_snapshot_id, v_membership_id, COALESCE(p_observed_at, NOW()), p_sync_source,
+            COALESCE(v_patron_status_normalized, 'unknown'), JSON_EXTRACT(v_item, '$.tiers'),
+            JSON_VALUE(v_item, '$.charge'), JSON_VALUE(v_item, '$.next_charge' RETURNING DATETIME), v_payload_hash,
+            TRUE, COALESCE(JSON_VALUE(v_item, '$.resync' RETURNING UNSIGNED), 0), NOW(), p_safe_metadata
+        ) ON DUPLICATE KEY UPDATE
+            requires_resync = VALUES(requires_resync),
+            sanitized_metadata = COALESCE(VALUES(sanitized_metadata), sanitized_metadata);
+
+        -- An unchanged payload hits uk_patreon_snapshot_payload: history must reference the
+        -- snapshot row that already exists, never the id that was not inserted.
+        IF ROW_COUNT() <> 1 THEN
+            SET v_snapshot_inserted = FALSE;
+            SELECT id INTO v_snapshot_id
+            FROM patreon_member_snapshots
+            WHERE membership_id = v_membership_id
+              AND payload_hash = v_payload_hash
+            LIMIT 1;
+        END IF;
+
+        IF v_index > 0 AND v_snapshot_inserted THEN
+            INSERT INTO patreon_member_snapshot_history (
+                id, membership_id, snapshot_id, event_type, previous_status, new_status,
+                sync_source, observed_at, created_at, sanitized_metadata
+            ) VALUES (
+                CONCAT('pmsh-', REPLACE(UUID(), '-', '')), v_membership_id, v_snapshot_id,
+                'snapshot_observed', NULL, JSON_VALUE(v_item, '$.status'),
+                p_sync_source, p_observed_at, UTC_TIMESTAMP(), p_safe_metadata
+            );
+        END IF;
+    END WHILE;
 
     -- With several campaigns, a non-paid read of one membership must not overwrite a
     -- paid entitlement that another still-active membership of the same user grants.
-    IF v_previous_membership_id IS NOT NULL
-       AND v_previous_membership_id <> p_membership_id
+    IF NOT p_all_campaigns AND v_previous_membership_id IS NOT NULL
+       AND v_previous_membership_id <> v_membership_id
        AND v_previous_status IN ('active','stale')
        AND COALESCE(v_previous_plan_code, 'free') <> 'free'
        AND COALESCE(p_plan_code, 'free') = 'free'
        AND EXISTS (
            SELECT 1 FROM patreon_memberships
-           WHERE id = v_previous_membership_id
+           WHERE id = v_previous_membership_id AND external_account_id = p_external_account_id
              AND status IN ('pending','proof_required','active','stale')
        ) THEN
         SET v_keep_current = TRUE;
     END IF;
 
     SET v_changed = v_previous_status IS NULL
+        OR NOT (v_previous_membership_id <=> v_membership_id)
         OR NOT (v_previous_status <=> COALESCE(p_entitlement_status, 'pending'))
         OR NOT (v_previous_plan_code <=> COALESCE(p_plan_code, 'free'))
         OR NOT (v_previous_tier_code <=> p_tier_code)
         OR NOT (v_previous_link_status <=> COALESCE(p_link_status, 'linked'));
 
     IF NOT v_keep_current THEN
-    INSERT INTO patreon_entitlements_current (
-        id, user_id, external_account_id, membership_id, entitlement_status,
-        link_status, plan_code, tier_code, tier_name, subscription_status,
-        next_renewal_at, grace_period_until, last_synced_at, stale_after,
-        sync_source, classification_version, safe_metadata, created_at, updated_at
-    ) VALUES (
-        COALESCE(p_current_id, CONCAT('pec-', REPLACE(UUID(), '-', ''))), p_user_id,
-        p_external_account_id, p_membership_id, COALESCE(p_entitlement_status, 'pending'),
-        COALESCE(p_link_status, 'linked'), COALESCE(p_plan_code, 'free'), p_tier_code,
-        p_tier_name, p_patron_status_normalized, p_next_renewal_at, p_grace_period_until,
-        COALESCE(p_observed_at, NOW()), p_stale_after, p_sync_source, 1,
-        p_safe_metadata, NOW(), NOW()
-    ) ON DUPLICATE KEY UPDATE
-        external_account_id = VALUES(external_account_id),
-        membership_id = VALUES(membership_id),
-        entitlement_status = VALUES(entitlement_status),
-        link_status = VALUES(link_status),
-        plan_code = VALUES(plan_code),
-        tier_code = VALUES(tier_code),
-        tier_name = VALUES(tier_name),
-        subscription_status = VALUES(subscription_status),
-        next_renewal_at = VALUES(next_renewal_at),
-        grace_period_until = VALUES(grace_period_until),
-        last_synced_at = VALUES(last_synced_at),
-        stale_after = VALUES(stale_after),
-        sync_source = VALUES(sync_source),
-        safe_metadata = VALUES(safe_metadata),
-        updated_at = NOW();
-
-    -- History records transitions (and every tier-map miss, which feeds the
-    -- 24h miss metric), not every unchanged sync pass.
-    IF v_changed OR p_reason = 'tier_map_miss' THEN
-        INSERT INTO patreon_entitlement_history (
-            id, user_id, external_account_id, membership_id,
-            previous_status, new_status, previous_plan_code, new_plan_code,
-            previous_tier_code, new_tier_code, link_status, reason, sync_source,
-            observed_at, created_at, sanitized_metadata
+        INSERT INTO patreon_entitlements_current (
+            id, user_id, external_account_id, membership_id, entitlement_status,
+            link_status, plan_code, tier_code, tier_name, subscription_status,
+            next_renewal_at, grace_period_until, last_synced_at, stale_after,
+            sync_source, classification_version, safe_metadata, created_at, updated_at
         ) VALUES (
-            COALESCE(p_history_id, CONCAT('peh-', REPLACE(UUID(), '-', ''))), p_user_id,
-            p_external_account_id, p_membership_id,
-            v_previous_status, COALESCE(p_entitlement_status, 'pending'),
-            v_previous_plan_code, COALESCE(p_plan_code, 'free'),
-            v_previous_tier_code, p_tier_code, COALESCE(p_link_status, 'linked'),
-            COALESCE(p_reason, 'snapshot_upsert'), p_sync_source,
-            COALESCE(p_observed_at, NOW()), NOW(), p_safe_metadata
-        );
-    END IF;
+            COALESCE(p_current_id, CONCAT('pec-', REPLACE(UUID(), '-', ''))), p_user_id,
+            p_external_account_id, v_membership_id, COALESCE(p_entitlement_status, 'pending'),
+            COALESCE(p_link_status, 'linked'), COALESCE(p_plan_code, 'free'), p_tier_code,
+            p_tier_name, v_patron_status_normalized, p_next_renewal_at, p_grace_period_until,
+            p_level_synced_at, p_stale_after, p_sync_source, 1,
+            p_safe_metadata, NOW(), NOW()
+        ) ON DUPLICATE KEY UPDATE
+            external_account_id = VALUES(external_account_id),
+            membership_id = VALUES(membership_id),
+            entitlement_status = VALUES(entitlement_status),
+            link_status = VALUES(link_status),
+            plan_code = VALUES(plan_code),
+            tier_code = VALUES(tier_code),
+            tier_name = VALUES(tier_name),
+            subscription_status = VALUES(subscription_status),
+            next_renewal_at = VALUES(next_renewal_at),
+            grace_period_until = VALUES(grace_period_until),
+            last_synced_at = VALUES(last_synced_at),
+            stale_after = VALUES(stale_after),
+            sync_source = VALUES(sync_source),
+            safe_metadata = VALUES(safe_metadata),
+            updated_at = NOW();
+
+        -- Repeated classifications, including map misses, never duplicate a transition.
+        IF v_changed THEN
+            INSERT INTO patreon_entitlement_history (
+                id, user_id, external_account_id, membership_id,
+                previous_status, new_status, previous_plan_code, new_plan_code,
+                previous_tier_code, new_tier_code, link_status, reason, sync_source,
+                observed_at, created_at, sanitized_metadata
+            ) VALUES (
+                COALESCE(p_history_id, CONCAT('peh-', REPLACE(UUID(), '-', ''))), p_user_id,
+                p_external_account_id, v_membership_id,
+                v_previous_status, COALESCE(p_entitlement_status, 'pending'),
+                v_previous_plan_code, COALESCE(p_plan_code, 'free'),
+                v_previous_tier_code, p_tier_code, COALESCE(p_link_status, 'linked'),
+                COALESCE(p_reason, 'snapshot_upsert'), p_sync_source,
+                COALESCE(p_observed_at, NOW()), NOW(), p_safe_metadata
+            );
+        END IF;
     END IF;
 
     IF v_snapshot_inserted OR (v_changed AND NOT v_keep_current) THEN
@@ -834,15 +862,53 @@ BEGIN
             id, membership_id, snapshot_id, event_type, previous_status, new_status,
             sync_source, observed_at, created_at, sanitized_metadata
         ) VALUES (
-            CONCAT('pmsh-', REPLACE(UUID(), '-', '')), p_membership_id, v_snapshot_id,
+            CONCAT('pmsh-', REPLACE(UUID(), '-', '')), v_membership_id, v_snapshot_id,
             'snapshot_observed', v_previous_status, COALESCE(p_entitlement_status, 'pending'),
             p_sync_source, COALESCE(p_observed_at, NOW()), NOW(), p_safe_metadata
         );
     END IF;
 
+    UPDATE patreon_entitlements_current
+    SET observation_version = v_version + 1 WHERE user_id = p_user_id;
+
+    -- Do not finish work that has been claimed or merged with a newer request.
+    IF p_recovery_id IS NOT NULL AND p_entitlement_status NOT IN ('pending','stale') THEN
+        UPDATE patreon_sync_jobs
+        SET status = 'completed', completed_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP()
+        WHERE id = p_recovery_id AND source = 'link_activation' AND status = 'pending'
+          AND attempts = 0 AND expected_external_account_id = p_external_account_id
+          AND user_id = p_user_id;
+    END IF;
+    IF p_all_campaigns AND p_job_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM patreon_sync_jobs WHERE id=p_job_id AND job_type='full_campaign'
+    ) THEN
+        -- The matching observation_version proves the webhook preceded this
+        -- provider read. Never finish running, retried or operator-owned work.
+        UPDATE patreon_sync_jobs
+        SET status='completed', completed_at=UTC_TIMESTAMP(), updated_at=UTC_TIMESTAMP()
+        WHERE user_id=p_user_id AND expected_external_account_id=p_external_account_id
+          AND job_type='user_member' AND source='webhook' AND status='pending' AND attempts=0
+          AND not_before<=UTC_TIMESTAMP();
+    END IF;
+    -- Acquire the claim lock first. A wait for another transaction must not
+    -- let an expired lease pass using the time at the beginning of the wait.
+    IF p_job_id IS NOT NULL THEN
+        DO (SELECT id FROM patreon_sync_jobs WHERE id=p_job_id FOR UPDATE);
+    END IF;
+    IF p_job_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM patreon_sync_jobs WHERE id = p_job_id AND status = 'running'
+          AND claimed_by = p_worker_id AND claim_version = p_claim_version AND lease_until > SYSDATE()
+          AND attempts <= max_attempts
+          AND (job_type = 'full_campaign' OR (user_id=p_user_id AND expected_external_account_id = p_external_account_id))
+        FOR UPDATE
+    ) THEN
+        ROLLBACK;
+        SELECT FALSE AS current_updated, 'lost_claim' AS discarded;
+        LEAVE publish;
+    END IF;
     COMMIT;
 
-    SELECT v_snapshot_id AS snapshot_id,
+    SELECT v_snapshot_id AS snapshot_id, v_membership_id AS membership_id,
            COALESCE(p_entitlement_status, 'pending') AS entitlement_status,
            COALESCE(p_plan_code, 'free') AS plan_code,
            NOT v_keep_current AS current_updated;
@@ -866,100 +932,123 @@ BEGIN
            pec.last_synced_at,
            pec.stale_after,
            pec.classification_version
-    FROM v_users u
-    LEFT JOIN patreon_entitlements_current pec ON pec.user_id = u.id
+    FROM users u
+    LEFT JOIN v_patreon_effective_entitlements pec ON pec.user_id = u.id
     WHERE u.user_hash = p_user_hash
       AND u.is_active = TRUE
     LIMIT 1;
 END$$
 
 -- ===================================================================================
--- sp_patreon_webhook_delivery_record
--- Records webhook idempotency; duplicates return replay without repeating side effects.
--- ===================================================================================
+-- Commit a signed notification and its one recovery together. A concurrent
+-- duplicate waits on the unique digest. A crash cannot commit "received".
 DROP PROCEDURE IF EXISTS sp_patreon_webhook_delivery_record$$
-CREATE PROCEDURE sp_patreon_webhook_delivery_record(
-    IN p_delivery_id VARCHAR(64),
-    IN p_delivery_hash BINARY(32),
-    IN p_event_type VARCHAR(80),
-    IN p_member_id_hash BINARY(32),
-    IN p_campaign_id_hash BINARY(32),
-    IN p_raw_body_sha256 BINARY(32),
-    IN p_signature_valid BOOLEAN,
-    IN p_status VARCHAR(32),
-    IN p_sanitized_metadata JSON
+DROP PROCEDURE IF EXISTS sp_patreon_webhook_delivery_mark$$
+DROP PROCEDURE IF EXISTS sp_patreon_webhook_accept$$
+CREATE PROCEDURE sp_patreon_webhook_accept(
+    IN p_delivery_id VARCHAR(64), IN p_delivery_hash BINARY(32), IN p_event_type VARCHAR(80),
+    IN p_member_hash BINARY(32), IN p_campaign_hash BINARY(32), IN p_body_hash BINARY(32),
+    IN p_subject BINARY(32), IN p_allowed BOOLEAN, IN p_retention INT, IN p_max_attempts INT
 )
-BEGIN
-    DECLARE v_existing_id VARCHAR(64) DEFAULT NULL;
-    DECLARE v_existing_status VARCHAR(32) DEFAULT NULL;
-    DECLARE v_existing_received_at DATETIME DEFAULT NULL;
+accept_delivery: BEGIN
+    DECLARE v_id VARCHAR(64);
+    DECLARE v_status VARCHAR(32);
+    DECLARE v_owner VARCHAR(64);
+    DECLARE v_account VARCHAR(64);
+    DECLARE v_job_type VARCHAR(32);
+    DECLARE v_key BINARY(32);
+    DECLARE v_reason VARCHAR(64) DEFAULT 'unsupported_event';
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
 
     START TRANSACTION;
-
-    SELECT id, status, received_at
-      INTO v_existing_id, v_existing_status, v_existing_received_at
-    FROM patreon_webhook_deliveries
-    WHERE delivery_hash = p_delivery_hash
-    LIMIT 1
-    FOR UPDATE;
-
-    IF v_existing_id IS NOT NULL
-       AND (v_existing_status = 'failed'
-            OR (v_existing_status IN ('received','processing')
-                AND v_existing_received_at < DATE_SUB(NOW(), INTERVAL 10 MINUTE))) THEN
-        -- Patreon redelivers after a non-2xx: a failed (or abandoned) delivery is
-        -- processed again instead of being swallowed as a replay.
-        UPDATE patreon_webhook_deliveries
-        SET status = 'received', processed_at = NULL
-        WHERE id = v_existing_id;
+    INSERT INTO patreon_webhook_deliveries (
+        id, delivery_hash, event_type, member_id_hash, campaign_id_hash, raw_body_sha256,
+        signature_valid, status, received_at, expires_at
+    ) VALUES (
+        p_delivery_id, p_delivery_hash, p_event_type, p_member_hash, p_campaign_hash, p_body_hash,
+        TRUE, 'received', UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL p_retention DAY)
+    ) ON DUPLICATE KEY UPDATE id=id;
+    SELECT id,status INTO v_id,v_status FROM patreon_webhook_deliveries
+    WHERE delivery_hash=p_delivery_hash FOR UPDATE;
+    IF v_status IN ('processed','ignored','replay') THEN
         COMMIT;
-        SELECT v_existing_id AS delivery_id, 'accepted' AS delivery_status;
-    ELSEIF v_existing_id IS NULL THEN
-        INSERT INTO patreon_webhook_deliveries (
-            id, delivery_hash, event_type, member_id_hash, campaign_id_hash,
-            raw_body_sha256, signature_valid, status, received_at, expires_at,
-            sanitized_metadata
-        ) VALUES (
-            p_delivery_id, p_delivery_hash, p_event_type, p_member_id_hash, p_campaign_id_hash,
-            p_raw_body_sha256, COALESCE(p_signature_valid, FALSE), COALESCE(p_status, 'received'),
-            NOW(), DATE_ADD(NOW(), INTERVAL 90 DAY), p_sanitized_metadata
+        SELECT v_id AS delivery_id, 'replay' AS delivery_status;
+        LEAVE accept_delivery;
+    END IF;
+
+    IF p_allowed THEN
+        SET v_reason = 'member_not_linked';
+        IF p_subject IS NOT NULL THEN
+            SELECT user_id,id INTO v_owner,v_account FROM user_external_accounts
+            WHERE identity_namespace='patreon' AND active_provider_sub_hash=p_subject AND provider='patreon';
+        ELSEIF p_campaign_hash IS NOT NULL AND p_member_hash IS NOT NULL THEN
+            SELECT m.user_id,m.external_account_id INTO v_owner,v_account
+            FROM patreon_memberships m JOIN patreon_campaigns c ON c.id=m.campaign_id
+            WHERE c.campaign_id_hash=p_campaign_hash AND m.active_member_hash=p_member_hash;
+        END IF;
+        IF v_owner IS NOT NULL THEN
+            IF EXISTS(SELECT 1 FROM users WHERE id=v_owner AND is_active=TRUE FOR UPDATE)
+               AND EXISTS(SELECT 1 FROM user_external_accounts WHERE id=v_account AND user_id=v_owner
+                   AND status='linked' AND identity_namespace='patreon' AND provider='patreon' FOR UPDATE) THEN
+                SET v_job_type='user_member';
+                SET v_key=UNHEX(SHA2(CONCAT('user_member::',v_owner,':'),256));
+                -- Invalidate in-flight reads, including an inline confirmation.
+                -- Retain the last code for display without extending its validity.
+                INSERT INTO patreon_entitlements_current
+                    (id,user_id,external_account_id,link_status,entitlement_status,plan_code,sync_source,observation_version)
+                VALUES (CONCAT('pec-', REPLACE(UUID(),'-','')),v_owner,v_account,'linked','pending','free','webhook',1)
+                ON DUPLICATE KEY UPDATE
+                    entitlement_status=IF(entitlement_status='active','pending',entitlement_status),
+                    observation_version=observation_version+1, updated_at=UTC_TIMESTAMP();
+            END IF;
+        ELSEIF p_subject IS NULL THEN
+            -- No unique owner. Let a single full sweep resolve the event.
+            SET v_key=UNHEX(SHA2('full_campaign:all',256));
+            SET v_job_type='full_campaign';
+        END IF;
+    END IF;
+    IF v_job_type IS NOT NULL THEN
+        CALL sp_patreon_sync_job_enqueue_v3(
+            CONCAT('psj-',REPLACE(UUID(),'-','')), v_job_type, NULL, NULL, v_owner, v_key,
+            3, NULL, 'webhook', JSON_OBJECT('reason','verified_notification'), v_account, p_max_attempts, FALSE
         );
-        COMMIT;
-        SELECT p_delivery_id AS delivery_id, 'accepted' AS delivery_status;
+        SET v_status='processed';
+        SET v_reason=IF(v_owner IS NULL,'sweep_queued','member_queued');
+        -- Keep each member's recovery until a successful full publication.
+        -- Ignore inactive owners and obsolete links when grouping a burst.
+        IF v_job_type='user_member' AND EXISTS (
+            SELECT 1 FROM patreon_sync_jobs j
+            JOIN users u ON u.id=j.user_id AND u.is_active=TRUE
+            JOIN user_external_accounts e ON e.id=j.expected_external_account_id AND e.user_id=j.user_id
+                AND e.identity_namespace='patreon' AND e.provider='patreon' AND e.status='linked'
+            WHERE j.status='pending' AND j.not_before<=UTC_TIMESTAMP() AND j.attempts=0
+              AND j.source='webhook' AND j.job_type='user_member' AND j.user_id<>v_owner
+        ) THEN
+            CALL sp_patreon_sync_job_enqueue_v3(
+                CONCAT('psj-',REPLACE(UUID(),'-','')), 'full_campaign', NULL, NULL, NULL,
+                UNHEX(SHA2('full_campaign:all',256)), 3, NULL, 'webhook',
+                JSON_OBJECT('reason','webhook_batch'), NULL, p_max_attempts, FALSE
+            );
+            SET v_reason='webhook_batch';
+        END IF;
     ELSE
-        UPDATE patreon_webhook_deliveries
-        SET status = CASE WHEN status IN ('processed','replay') THEN 'replay' ELSE status END,
-            sanitized_metadata = COALESCE(sanitized_metadata, p_sanitized_metadata)
-        WHERE id = v_existing_id;
-        COMMIT;
-        SELECT v_existing_id AS delivery_id, 'replay' AS delivery_status;
+        SET v_status='ignored';
     END IF;
+    UPDATE patreon_webhook_deliveries SET status=v_status, processed_at=UTC_TIMESTAMP(), retry_after_at=NULL,
+        sanitized_metadata=JSON_OBJECT('reason',v_reason)
+    WHERE id=v_id;
+    COMMIT;
+    SELECT v_id AS delivery_id,v_status AS delivery_status,v_reason AS reason;
 END$$
 
--- Records the outcome of one delivery so the ledger reflects what actually happened.
-DROP PROCEDURE IF EXISTS sp_patreon_webhook_delivery_mark$$
-CREATE PROCEDURE sp_patreon_webhook_delivery_mark(
-    IN p_delivery_id VARCHAR(64),
-    IN p_status VARCHAR(32)
-)
-BEGIN
-    IF p_status NOT IN ('processing','processed','failed','ignored') THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unsupported Patreon webhook delivery status';
-    END IF;
-
-    UPDATE patreon_webhook_deliveries
-    SET status = p_status,
-        processed_at = CASE WHEN p_status IN ('processed','failed','ignored') THEN NOW() ELSE processed_at END
-    WHERE id = p_delivery_id;
-
-    SELECT p_delivery_id AS delivery_id, p_status AS delivery_status, ROW_COUNT() AS rows_updated;
-END$$
-
--- ===================================================================================
--- sp_patreon_sync_job_enqueue / claim / complete
--- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_patreon_sync_job_enqueue$$
-CREATE PROCEDURE sp_patreon_sync_job_enqueue(
+DROP PROCEDURE IF EXISTS sp_patreon_sync_job_enqueue_v2$$
+DROP PROCEDURE IF EXISTS sp_patreon_sync_job_enqueue_v3$$
+CREATE PROCEDURE sp_patreon_sync_job_enqueue_v3(
     IN p_job_id VARCHAR(64),
     IN p_job_type VARCHAR(32),
     IN p_campaign_id VARCHAR(64),
@@ -969,32 +1058,56 @@ CREATE PROCEDURE sp_patreon_sync_job_enqueue(
     IN p_priority TINYINT,
     IN p_not_before DATETIME,
     IN p_source VARCHAR(32),
-    IN p_sanitized_metadata JSON
+    IN p_sanitized_metadata JSON,
+    IN p_expected_account VARCHAR(64),
+    IN p_max_attempts INT,
+    IN p_report BOOLEAN
 )
 BEGIN
     DECLARE v_job_id VARCHAR(64) DEFAULT NULL;
     DECLARE v_status VARCHAR(32) DEFAULT NULL;
 
+    DECLARE v_account VARCHAR(64);
+    IF p_job_type IN ('user_member','campaign_member','webhook_resync') THEN
+        IF p_user_id IS NULL AND p_member_id_hash IS NOT NULL THEN
+            SELECT user_id INTO p_user_id FROM patreon_memberships
+            WHERE campaign_id = p_campaign_id AND active_member_hash = p_member_id_hash;
+        END IF;
+        SELECT id INTO v_account FROM user_external_accounts
+        WHERE active_user_namespace = CONCAT(p_user_id, ':patreon') AND provider = 'patreon' FOR UPDATE;
+        IF v_account IS NULL OR (p_expected_account IS NOT NULL AND p_expected_account <> v_account) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon resync requires a current link';
+        END IF;
+        SET p_dedupe_key_hash = UNHEX(SHA2(CONCAT(HEX(p_dedupe_key_hash), ':', v_account), 256));
+    END IF;
+    -- A new notification must not be absorbed by a job that can no longer run.
+    UPDATE patreon_sync_jobs SET status='failed', completed_at=UTC_TIMESTAMP(),
+        claimed_by=NULL, lease_until=NULL, last_error_redacted='attempts_exhausted', updated_at=UTC_TIMESTAMP()
+    WHERE active_dedupe_key_hash=p_dedupe_key_hash AND attempts >= max_attempts
+      AND (status IN ('pending','retry') OR (status='running' AND COALESCE(lease_until,UTC_TIMESTAMP()) <= UTC_TIMESTAMP()));
     INSERT INTO patreon_sync_jobs (
-        id, job_type, campaign_id, member_id_hash, user_id, dedupe_key_hash,
+        id, job_type, campaign_id, member_id_hash, user_id, expected_external_account_id, dedupe_key_hash,
         status, priority, not_before, attempts, max_attempts, source,
         created_at, updated_at, sanitized_metadata
     ) VALUES (
-        p_job_id, p_job_type, p_campaign_id, p_member_id_hash, p_user_id, p_dedupe_key_hash,
-        'pending', COALESCE(p_priority, 5), COALESCE(p_not_before, NOW()), 0, 8, p_source,
+        p_job_id, p_job_type, p_campaign_id, p_member_id_hash, p_user_id, v_account, p_dedupe_key_hash,
+        'pending', COALESCE(p_priority, 5), COALESCE(p_not_before, UTC_TIMESTAMP()), 0, p_max_attempts, p_source,
         NOW(), NOW(), p_sanitized_metadata
     ) ON DUPLICATE KEY UPDATE
-        not_before = LEAST(not_before, COALESCE(VALUES(not_before), not_before)),
+        -- Never shorten a provider's Retry-After when merging a new request.
         priority = LEAST(priority, VALUES(priority)),
+        -- An inline activation cannot finish another request that merged with it.
+        source = IF(source = 'link_activation' OR (source='webhook' AND p_source='manual'), VALUES(source), source),
         -- A request that lands while the same job is running must not be lost: the
-        -- running job re-queues itself once it completes (sp_patreon_sync_job_complete).
+        -- running job re-queues itself once it completes (sp_patreon_sync_job_complete_v2).
         sanitized_metadata = CASE
-            WHEN status = 'running'
+            WHEN status = 'running' AND p_source <> 'scheduled'
                 THEN JSON_SET(COALESCE(sanitized_metadata, JSON_OBJECT()), '$.rerun_requested', TRUE)
             ELSE sanitized_metadata
         END,
         updated_at = NOW();
 
+    IF p_report THEN
     SELECT id, status INTO v_job_id, v_status
     FROM patreon_sync_jobs
     WHERE id = p_job_id;
@@ -1009,6 +1122,24 @@ BEGIN
     ELSE
         SELECT v_job_id AS job_id, 'enqueued' AS job_status, v_status AS existing_status;
     END IF;
+    END IF;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_patreon_sync_job_renew$$
+CREATE PROCEDURE sp_patreon_sync_job_renew(
+    IN p_job_id VARCHAR(64), IN p_worker_id VARCHAR(128), IN p_claim_version BIGINT UNSIGNED, IN p_seconds INT
+)
+BEGIN
+    DECLARE v_held BOOLEAN DEFAULT FALSE;
+    DO (SELECT id FROM patreon_sync_jobs WHERE id=p_job_id FOR UPDATE);
+    SELECT TRUE INTO v_held FROM patreon_sync_jobs WHERE id=p_job_id AND status='running'
+      AND claimed_by=p_worker_id AND claim_version=p_claim_version AND lease_until>SYSDATE()
+      AND attempts <= max_attempts AND p_seconds > 0 FOR UPDATE;
+    IF v_held THEN
+        UPDATE patreon_sync_jobs SET lease_until=DATE_ADD(SYSDATE(), INTERVAL p_seconds SECOND),
+            updated_at=UTC_TIMESTAMP() WHERE id=p_job_id;
+    END IF;
+    SELECT v_held AS renewed;
 END$$
 
 DROP PROCEDURE IF EXISTS sp_patreon_sync_job_claim$$
@@ -1020,7 +1151,7 @@ CREATE PROCEDURE sp_patreon_sync_job_claim(
 BEGIN
     START TRANSACTION;
 
-    -- A job whose lease expired after its last allowed attempt is failed, not re-run.
+    -- Sweep all exhausted states even if a legacy retry still has a future not_before.
     UPDATE patreon_sync_jobs
     SET status = 'failed',
         completed_at = NOW(),
@@ -1028,10 +1159,8 @@ BEGIN
         lease_until = NULL,
         last_error_redacted = COALESCE(last_error_redacted, 'lease_expired_after_max_attempts'),
         updated_at = NOW()
-    WHERE status = 'running'
-      AND lease_until IS NOT NULL
-      AND lease_until < NOW()
-      AND attempts >= max_attempts;
+    WHERE attempts >= max_attempts AND
+        (status IN ('pending','retry') OR (status='running' AND (lease_until IS NULL OR lease_until <= UTC_TIMESTAMP())));
 
     DROP TEMPORARY TABLE IF EXISTS tmp_patreon_sync_claim_ids;
     CREATE TEMPORARY TABLE tmp_patreon_sync_claim_ids (id VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE=MEMORY;
@@ -1039,9 +1168,11 @@ BEGIN
     INSERT INTO tmp_patreon_sync_claim_ids (id)
     SELECT id
     FROM patreon_sync_jobs
-    WHERE (status IN ('pending','retry') AND not_before <= NOW())
-       OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < NOW())
-    ORDER BY priority ASC, created_at ASC
+    WHERE attempts < max_attempts AND (
+         (status IN ('pending','retry') AND not_before <= UTC_TIMESTAMP())
+         OR (status='running' AND (lease_until IS NULL OR lease_until <= UTC_TIMESTAMP()))
+    )
+    ORDER BY (job_type='full_campaign') DESC, priority ASC, not_before ASC, created_at ASC, id ASC
     LIMIT p_limit
     FOR UPDATE SKIP LOCKED;
 
@@ -1049,12 +1180,11 @@ BEGIN
     JOIN tmp_patreon_sync_claim_ids tmp ON tmp.id = psj.id
     SET psj.status = 'running',
         psj.claimed_by = p_worker_id,
+        psj.claim_version = psj.claim_version + 1,
         psj.claimed_at = NOW(),
         psj.lease_until = DATE_ADD(NOW(), INTERVAL p_lease_seconds SECOND),
         psj.attempts = psj.attempts + 1,
         psj.updated_at = NOW();
-
-    COMMIT;
 
     SELECT psj.*
     FROM patreon_sync_jobs psj
@@ -1065,23 +1195,32 @@ BEGIN
 END$$
 
 DROP PROCEDURE IF EXISTS sp_patreon_sync_job_complete$$
-CREATE PROCEDURE sp_patreon_sync_job_complete(
+DROP PROCEDURE IF EXISTS sp_patreon_sync_job_complete_v2$$
+CREATE PROCEDURE sp_patreon_sync_job_complete_v2(
     IN p_job_id VARCHAR(64),
     IN p_status VARCHAR(32),
     IN p_retry_after_seconds INT,
-    IN p_last_error_redacted TEXT
+    IN p_last_error_redacted TEXT,
+    IN p_worker_id VARCHAR(128),
+    IN p_claim_version BIGINT UNSIGNED
 )
 BEGIN
     DECLARE v_rerun BOOLEAN DEFAULT FALSE;
+    DECLARE v_exhausted BOOLEAN DEFAULT FALSE;
 
     -- A completed job that received a new request while running goes back to pending
     -- in the same statement, so it never leaves the active dedupe set in between.
     SELECT p_status = 'completed'
            AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sanitized_metadata, '$.rerun_requested')), 'false') = 'true'
-      INTO v_rerun
+           , attempts >= max_attempts
+      INTO v_rerun, v_exhausted
     FROM patreon_sync_jobs
-    WHERE id = p_job_id;
+    WHERE id = p_job_id AND status='running' AND claimed_by = p_worker_id
+      AND claim_version = p_claim_version AND lease_until > UTC_TIMESTAMP() FOR UPDATE;
 
+    IF p_status IN ('pending','retry') AND v_exhausted THEN
+        SET p_status = 'failed';
+    END IF;
     UPDATE patreon_sync_jobs
     SET status = CASE WHEN v_rerun THEN 'pending' ELSE p_status END,
         completed_at = CASE
@@ -1100,9 +1239,10 @@ BEGIN
         lease_until = CASE WHEN v_rerun OR p_status IN ('pending','retry','completed','failed','cancelled') THEN NULL ELSE lease_until END,
         sanitized_metadata = CASE WHEN v_rerun THEN JSON_REMOVE(sanitized_metadata, '$.rerun_requested') ELSE sanitized_metadata END,
         updated_at = NOW()
-    WHERE id = p_job_id;
+    WHERE id = p_job_id AND status='running' AND claimed_by = p_worker_id
+      AND claim_version = p_claim_version AND lease_until > SYSDATE();
 
-    SELECT p_job_id AS job_id, CASE WHEN v_rerun THEN 'pending' ELSE p_status END AS job_status;
+    SELECT p_job_id AS job_id, CASE WHEN ROW_COUNT() = 0 THEN 'discarded' WHEN v_rerun THEN 'pending' ELSE p_status END AS job_status;
 END$$
 
 -- ===================================================================================
@@ -1374,7 +1514,7 @@ BEGIN
            pec.last_synced_at,
            pec.stale_after,
            pec.updated_at
-    FROM patreon_entitlements_current pec
+    FROM v_patreon_effective_entitlements pec
     JOIN v_users u ON u.id = pec.user_id
     WHERE (p_status IS NULL OR p_status = '' OR pec.entitlement_status = p_status)
       AND (p_plan_code IS NULL OR p_plan_code = '' OR pec.plan_code = p_plan_code)
@@ -1385,7 +1525,7 @@ BEGIN
           OR u.username LIKE CONCAT(REPLACE(REPLACE(p_search, '%', '\\%'), '_', '\\_'), '%')
           OR u.email LIKE CONCAT(REPLACE(REPLACE(p_search, '%', '\\%'), '_', '\\_'), '%')
       )
-    ORDER BY pec.updated_at DESC, pec.created_at DESC
+    ORDER BY pec.updated_at DESC, pec.created_at DESC, pec.user_id
     LIMIT p_limit OFFSET p_offset;
 
     SELECT FOUND_ROWS() AS total_count;

@@ -1,13 +1,45 @@
 # Patreon account linking
 
-A signed-in consumer can link their Patreon membership to their local account so that a
-companion service (Magic Worlds in the original deployment) can read a normalized
-entitlement — plan, tier, status, freshness — over a dedicated server-to-server contract.
-`api.auth` reads Patreon with the creator's own API credentials, proves ownership of a
-membership by e-mailing a one-time proof to the member's Patreon e-mail, classifies
-memberships through a campaign-scoped tier map, and keeps the result current from signed
-webhooks and a sync worker. Patreon is **entitlement and link only**: it never signs
-anyone in and never issues local tokens, sessions or cookies.
+A consumer links Patreon once. Any project using the same local account can
+read its link and current tier with the holder's session. Each application
+decides which benefits it offers. Patreon provides membership data only.
+Local login, session plans and billing stay independent.
+
+## Integration for an application
+
+1. Validate the user's session and its project in your backend. Read
+   `GET /auth/patreon/link/status` with the same access token. There is no
+   user or project selector in the request. The internal bearer is optional
+   and reserved for trusted services with global access.
+2. If the user chooses to link, send the Patreon e-mail hint and explicit intent.
+   A one-time code goes to the address returned for the matching member of a
+   configured creator campaign. The response is neutral even when no match exists.
+3. Offer manual code entry or an allowlisted return page. Clear the token from
+   the URL, check the account and wait for explicit confirmation. The same user
+   can confirm from another project after recent authentication. A `202` does
+   not establish the link. A `200 linked` can still have a pending level.
+4. Re-read the status for each benefit decision. An active tier must match the
+   current link, an accepted code and a valid freshness window. A `503` means
+   the link could not be determined. Do not treat it as a removal.
+5. Warn the user that unlinking affects every project and cancels outstanding
+   codes. It leaves the Patreon subscription and local sessions unchanged.
+
+The updated Python SDK can validate the configured project and retrieve the
+holder's status in one method. This method makes two HTTP calls.
+
+```python
+status = await auth.get_project_patreon_status(access_token)
+linked = status.is_linked
+reported_tier = status.entitlement.tier_code
+eligible_tier = status.eligible_tier({"silver", "gold"})
+```
+
+Set `MagicAuthConfig.project_hash` from the backend's trusted configuration.
+If the backend already validated this session and project for the request,
+use `get_patreon_link_status(access_token)` directly. The lower-level
+response's `is_linked` can be `None` when evidence is incomplete. For
+`request_patreon_link`, the optional `public_base_url` selects an approved
+origin for one request. An operator's fixed base takes precedence.
 
 ## Key concepts
 
@@ -17,7 +49,7 @@ anyone in and never issues local tokens, sessions or cookies.
 | Email-loop proof | A single-use `<lookup_id>.<secret>` token e-mailed only to the e-mail Patreon returns for the member. Consuming it from the same signed-in user activates the link. |
 | Tier map | Configuration that maps `(campaign_id, tier_id)` to an internal `plan_code` and `tier_code` with a priority. It is the only classification authority; the database keeps an HMAC mirror of it. |
 | Entitlement | One current normalized projection per user: `status` (`active`, `free`, `pending`, `former`, `revoked`, `stale`), `plan_code`, `tier_code`, `link_status` and freshness timestamps, plus append-only history. |
-| Webhook | `POST /webhooks/patreon`, a signed fast path that applies complete member documents or queues a resync. |
+| Webhook | `POST /webhooks/patreon`, a signed notification that durably requests a fresh read, records an intentional discard or acknowledges a final duplicate. |
 | Sync worker | `src/workers/patreon_sync_worker.py`: scheduled full sweeps, the resync queue, retention and creator-token refresh. The source of truth. |
 | S2S contract | `GET /internal/users/{user_hash}/entitlements`, authenticated with a dedicated bearer, never with user sessions. |
 
@@ -54,10 +86,22 @@ parts independently; see [Feature switches](reference.md#feature-switches).
   never disclosed.
 - **Unlinking does not touch sessions.** It sets the entitlement to `free` and keeps all
   history.
-- **Webhooks are a fast path; the worker is the source of truth.** Partial documents,
-  delete events and unmapped tiers queue a resync instead of changing the entitlement.
-- **Stale is labeled, not guessed.** Readers see `status: stale` once `stale_after` has
-  passed on an active entitlement; outages never downgrade anyone.
+- **The link and the tier have different lifetimes.** A verified free membership
+  can be `linked/free`. A former member can stay `linked/former`. With multiple
+  campaigns the first result is `linked/pending` until the worker selects the
+  highest-priority known tier across campaigns.
+- **A webhook schedules a fresh read.** Even a complete notification can arrive
+  out of order. A valid change can move an active tier to `pending` immediately.
+  The worker publishes the verified result. With the worker stopped, a queued
+  change can stay pending and older active levels expire at their deadline.
+- **Monitor coverage separately from process health.** The root dashboard shows
+  `reconciliation.last_complete_at` for the last successful full sweep and
+  `sync_queue.oldest_ready_age_seconds` for eligible work. A heartbeat alone
+  cannot establish that memberships have been checked.
+
+- **Freshness is checked at read time.** An active level becomes `stale` at
+  `stale_after`. A historical tier code can remain visible in `pending` or
+  `stale` and must not authorize a new grant.
 - **No `EXT_81xx` code reaches a client today.** Patreon routes answer with neutral bodies
   and platform codes; see [Error codes](reference.md#error-codes).
 

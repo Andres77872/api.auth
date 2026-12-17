@@ -76,24 +76,24 @@ section below.
 | Check | Failure |
 | --- | --- |
 | Path, query, and JSON body match the schema, including unknown-field rejection | `400`, standard envelope ([errors](../errors.md)); runs before the bearer check |
-| `BILLING_ENABLED`, `BILLING_S2S_ENABLED`, `BILLING_S2S_BEARER_TOKEN`, and `BILLING_ID_HMAC_SECRET` are all set, and the bearer matches | `401` `Unauthorized.` |
+| `BILLING_ENABLED` is on, `BILLING_S2S_BEARER_TOKEN` and `BILLING_ID_HMAC_SECRET` are set, and the bearer matches | `401` `Unauthorized.` |
 | `User-Agent` is not blank | `422` |
 | Route rate limit ([rate limits](#rate-limits)) | `429` with `Retry-After` |
 
-The Checkout and Portal gates (flags and billing group state) are listed in
+The Checkout and Portal gates (billing group state and capabilities) are listed in
 [checkout](#checkout) and [portal](#portal).
 
 ### S2S errors
 
 | Status | `message` | Cause |
 | --- | --- | --- |
-| `401` | `Unauthorized.` | Bearer missing or wrong, or S2S billing is off or not fully configured |
+| `401` | `Unauthorized.` | Bearer missing or wrong, `BILLING_ENABLED` off, or S2S not fully configured |
 | `404` | `Resource not found.` | Purchase read only |
 | `409` | `Request could not be processed.` | Idempotency key reused with a different body |
 | `409` | `The user already has a subscription in this billing group.` | Checkout only: a subscription Checkout for a user who already has a subscription. The body also has `"error_code": "EXT_8216"` ([second subscription](#second-subscription)) |
 | `422` | `Request could not be processed.` | Route-specific; see each route |
 | `429` | `Request could not be processed.` | Rate limit; read `Retry-After` |
-| `503` | `Request could not be processed.` | A required flag is off, or a Stripe call failed |
+| `503` | `Request could not be processed.` | `BILLING_ENABLED` is off, or a Stripe call failed |
 
 A Stripe error that carries its own HTTP status (for example `401` for a revoked key while the
 customer is created) is returned with that status and the same neutral body.
@@ -288,11 +288,11 @@ returns its URL. The user's Stripe customer in the billing group is created on f
 | `409` | Same idempotency key, different body |
 | `409` with `error_code` `EXT_8216` | `intent_type` `subscription` and the user already has a subscription in the billing group ([second subscription](#second-subscription)). Only with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on |
 | `422` | `plan_code`/`tier_code` missing for `subscription`, or `credit_product_code` missing for `credit_purchase`; a return URL outside the allow-list; a malformed idempotency key; the user has no access to the project; the group is not ready (no group, group or credentials not `active`, no stored secret key, group `checkout_enabled` off) |
-| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED`, `BILLING_CHECKOUT_ENABLED`, `STRIPE_BILLING_ENABLED`, or `STRIPE_CHECKOUT_ENABLED` is off; the group's Stripe account cannot be used; the lookup key matches no active price; encryption keys are missing; the Stripe call failed; or, with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, the user's stored status could not be read |
+| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED` is off; the group's Stripe account cannot be used; the lookup key matches no active price; encryption keys are missing; the Stripe call failed; or, with `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` on, the user's stored status could not be read |
 
 The label and return-URL checks run before the rate limit, and the idempotency-key check runs
-before the flag checks, so a malformed request gets `422` even while Checkout is off (an empty
-allowlist answers `503` first).
+before the `BILLING_ENABLED` and group checks, so a malformed request gets `422` even while the
+group's Checkout is off (an empty allowlist answers `503` first).
 
 #### Second subscription
 
@@ -352,7 +352,7 @@ the billing group's own stored portal configuration.
 | `200` | Replay of the same `Idempotency-Key` and body, from this server process's memory only |
 | `409` | Same `Idempotency-Key`, different body |
 | `422` | `return_url` outside the allow-list; malformed `Idempotency-Key`; group not ready (as for Checkout, plus group `portal_enabled` off or no stored portal configuration id); the user has no Stripe customer in the group yet |
-| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED`, `BILLING_PORTAL_ENABLED`, `STRIPE_BILLING_ENABLED`, or `STRIPE_PORTAL_ENABLED` is off; the portal configuration fails the [restricted-portal check](#restricted-portal-configuration); or the Stripe call failed |
+| `503` | `BILLING_RETURN_URL_ALLOWLIST` is empty; `BILLING_ENABLED` is off; the portal configuration fails the [restricted-portal check](#restricted-portal-configuration); or the Stripe call failed |
 
 Without an `Idempotency-Key` header every call creates a new session.
 
@@ -409,7 +409,7 @@ The response is always `202`; read `status`:
 | `status` | `accepted` | Meaning |
 | --- | --- | --- |
 | `queued` | `true` | Job queued; `correlation_id` is the job id (`bsync-...`) |
-| `disabled` | `false` | `BILLING_SYNC_ENABLED` is off; nothing queued |
+| `disabled` | `false` | The project's billing group has `sync_enabled` off, or the project has no billing group; nothing queued |
 | `degraded` | `false` | The job could not be queued; `user_hash` and `project_hash` are null |
 
 Response fields: `success`, `message` (`Billing resync request accepted.`), `accepted`,
@@ -429,8 +429,9 @@ writing. Purchases are not resynced this way. Details:
 `BILLING_RETURN_URL_ALLOWLIST` (or `BILLING_ALLOWED_RETURN_ORIGINS` when the first is empty)
 is a comma-separated list of `http` or `https` origins. A return URL is allowed when its scheme,
 host, and port equal an entry's; any other URL gets `422`. While the list is empty no URL is
-allowed: Checkout and Portal answer `503`, and health reports `BILLING_RETURN_URL_ALLOWLIST` as
-missing if either is enabled.
+allowed: Checkout and Portal answer `503`, no group can turn on `checkout_enabled` or
+`portal_enabled`, group [readiness](#readiness) lists `BILLING_RETURN_URL_ALLOWLIST` in
+`missing`, and health reports `checkout_ready` and `portal_ready` `false`.
 
 ## Webhook contract
 
@@ -441,7 +442,7 @@ Checked before the signature. Failing any row returns `503`
 
 | Route | Requires |
 | --- | --- |
-| Both | `BILLING_ENABLED` and `STRIPE_WEBHOOKS_ENABLED` on; `BILLING_ID_HMAC_SECRET` set |
+| Both | `BILLING_ENABLED` on; `BILLING_ID_HMAC_SECRET` set |
 | `/webhooks/stripe/{billing_group_hash}` | The group exists, is `active`, has `webhooks_enabled` on, has `active` credentials, and a webhook secret that decrypts. Unknown and unconfigured groups are indistinguishable |
 
 ### Verification
@@ -509,8 +510,8 @@ group's key and stores the answer ([architecture](architecture.md#subscription-s
 | The same, and no sync job could be queued | `500` | `failed`, `subscription_read_failed` |
 | `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false`; a sync job was queued | `200` `accepted` | `resync_required`, `subscription_read_disabled` |
 
-- A sync job is queued only while `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on. With
-  both off, the rows that queue a job answer `500` instead.
+- A sync job is queued only while the billing group's `sync_enabled` capability is on. With it
+  off, the rows that queue a job answer `500` instead.
 - When the subscription's metadata has a bare `plan_code` (set outside api.auth, for example
   in the Stripe Dashboard) and its first price has a lookup key, the plan code must appear
   inside the lookup key (case-insensitive, `-` read as `_`). Otherwise the subscription is
@@ -540,7 +541,7 @@ slot was taken gets its row without waiting for its next event.
   job then costs one Stripe API call and stores the same `canceled` state again.
 - Nothing is queued for a subscription first stored as `canceled`, for one already stored
   as `canceled`, for a read discarded as older, by a job that already listed the customer's
-  subscriptions, or while `BILLING_SYNC_ENABLED` and `STRIPE_SYNC_ENABLED` are both off.
+  subscriptions, or while the billing group's `sync_enabled` is off.
 - If the job cannot be queued, the event is still `processed` and the sync job still
   `completed`: the end is stored. The paid subscription is then stored at its next event
   or by a [resync](#resync).
@@ -620,7 +621,7 @@ Returned as `billing_group` (and in `billing_groups` of the list).
 | `group_hash` | 64-character uppercase hex |
 | `name`, `description`, `owner_id`, `provider` | `owner_id` is the creating user |
 | `status` | `active`, `suspended`, or `archived` |
-| `checkout_enabled`, `portal_enabled`, `provisioning_enabled`, `webhooks_enabled` | Capability flags; forced off while `status` or `credential_status` is not `active` |
+| `checkout_enabled`, `portal_enabled`, `provisioning_enabled`, `webhooks_enabled`, `sync_enabled` | Capability flags; forced off while `status` or `credential_status` is not `active` |
 | `credential_status` | `absent`, `active`, `rotating`, `revoked`; saving credentials sets `active` |
 | `has_secret_key`, `has_webhook_secret` | Presence only |
 | `project_count`, `catalog_item_count` | |
@@ -642,31 +643,44 @@ in Stripe.
 | --- | --- |
 | `ready`, `status` | `ready` when `missing` is empty, else `not_ready` |
 | `missing` | Unmet prerequisites for checkout, portal, and webhooks together (below) |
-| `capabilities` | The four capability flags |
+| `capabilities` | The five capability flags: `checkout`, `portal`, `provisioning`, `webhooks`, `sync` |
 | `webhook_endpoint_path` | `/webhooks/stripe/<group_hash>`; register it in the group's Stripe account |
 
 ### Capabilities
 
 `PUT /admin/billing/{group_hash}/capabilities`, JSON. Omitted or null flags keep their value.
 Turning a flag off is always allowed. Turning one on checks that capability's prerequisites and
-fails with `400` `VAL_3001`, `details.capability`, and `details.missing` otherwise.
+fails with `400` `VAL_3001` otherwise. Its message names the capability (`Cannot enable billing
+sync; prerequisites are missing`), but the body does not list the prerequisites: read
+`readiness.missing` from `GET /admin/billing/{group_hash}`, which names the unmet ones of every
+capability at once, and match them against the table below. Only with `DEBUG_MODE` on does the
+`400` also carry them, under `error.details.context.missing`. A change takes effect on the next
+request, with no restart; `BILLING_ENABLED` is the only server-wide switch.
 
 ```json
 {
   "checkout_enabled": true,
   "portal_enabled": null,
   "provisioning_enabled": true,
-  "webhooks_enabled": true
+  "webhooks_enabled": true,
+  "sync_enabled": true
 }
 ```
 
 | Capability | Prerequisites (names as they appear in `missing`) |
 | --- | --- |
-| Every capability | `BILLING_ENABLED`, `STRIPE_BILLING_ENABLED`, `billing_group_active`, `billing_group_credentials_active` |
-| `checkout_enabled` | `BILLING_CHECKOUT_ENABLED`, `STRIPE_CHECKOUT_ENABLED`, `stripe_secret_key`, `active_catalog_price` (an active, provisioned item) |
-| `portal_enabled` | `BILLING_PORTAL_ENABLED`, `STRIPE_PORTAL_ENABLED`, `stripe_secret_key`, `stripe_portal_configuration_id` |
-| `webhooks_enabled` | `STRIPE_WEBHOOKS_ENABLED`, `stripe_secret_key`, `stripe_webhook_secret` |
-| `provisioning_enabled` | Only the common row |
+| Every capability | `BILLING_ENABLED`, `billing_group_active`, `billing_group_credentials_active` |
+| `checkout_enabled` | `stripe_secret_key`, `active_catalog_price` (an active, provisioned item), `BILLING_RETURN_URL_ALLOWLIST` (not empty) |
+| `portal_enabled` | `stripe_secret_key`, `stripe_portal_configuration_id`, `BILLING_RETURN_URL_ALLOWLIST` (not empty) |
+| `webhooks_enabled` | `stripe_secret_key`, `stripe_webhook_secret` |
+| `provisioning_enabled`, `sync_enabled` | Only the common row |
+
+`sync_enabled` lets the sync worker run the group's jobs: the resyncs that the webhook queues
+when a subscription cannot be read from Stripe or written, and the S2S [resync](#resync). While
+it is off the group's queued jobs wait unrun and none is queued: the resync route answers
+`disabled`, and a webhook event that needed a job is answered `500` so Stripe retries it.
+Turning it back on resumes the waiting jobs, with no restart. Turn it on together with
+`webhooks_enabled`.
 
 ### Credentials
 
@@ -908,22 +922,17 @@ value is `1`, `true`, `yes`, `y`, or `on`.
 
 | Env var | Controls |
 | --- | --- |
-| `BILLING_ENABLED` | Master switch: S2S routes, webhooks, provisioning, reconcile, and the plan projection (`none` while off) |
-| `BILLING_S2S_ENABLED` | S2S routes; off gives `401` |
-| `BILLING_CHECKOUT_ENABLED` | Checkout; off gives `503` |
+| `BILLING_ENABLED` | Master switch, and the only global one: S2S routes (`401` while off), webhooks (`503`), provisioning, reconcile, sync jobs, and the plan projection (`none` while off). Each capability is also turned on per group ([capabilities](#capabilities)) |
 | `BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION` | Refuses a subscription Checkout with `409` `EXT_8216` while the user already has a subscription in the billing group ([second subscription](#second-subscription)). Turn it on once every consumer handles that answer |
-| `BILLING_PORTAL_ENABLED` | Portal; off gives `503` |
-| `BILLING_SYNC_ENABLED` | Resync queuing (`disabled` while off); the worker runs jobs when this or `STRIPE_SYNC_ENABLED` is on |
-| `STRIPE_BILLING_ENABLED` | Required with `BILLING_ENABLED` for Checkout and Portal, and to enable any group capability |
-| `STRIPE_WEBHOOKS_ENABLED` | Both webhook routes; off gives `503` |
-| `STRIPE_CHECKOUT_ENABLED` | Checkout; off gives `503` |
-| `STRIPE_PORTAL_ENABLED` | Portal; off gives `503` |
-| `STRIPE_SYNC_ENABLED` | Lets the worker run jobs |
 
 > [!IMPORTANT]
-> Checkout and Portal need both `BILLING_ENABLED` and `STRIPE_BILLING_ENABLED`. Stripe
-> readiness in `/system/health` treats any one Stripe or billing flag as enabled, so it can
-> report `ready` while these routes answer `503`.
+> `BILLING_S2S_ENABLED`, `BILLING_CHECKOUT_ENABLED`, `BILLING_PORTAL_ENABLED`,
+> `BILLING_SYNC_ENABLED`, `STRIPE_BILLING_ENABLED`, `STRIPE_WEBHOOKS_ENABLED`,
+> `STRIPE_CHECKOUT_ENABLED`, `STRIPE_PORTAL_ENABLED`, and `STRIPE_SYNC_ENABLED` are retired and
+> ignored: a value left in an env file changes nothing. The API and the worker log one warning
+> per process naming those still set, and `/system/health` lists them in
+> `billing.readiness.ignored_flags` (names only, never values). Upgrade steps:
+> [runbook](../../RUNBOOKS/stripe-billing.md#upgrading-to-per-group-capabilities).
 
 ### Secrets and keys
 
@@ -945,7 +954,7 @@ Generate values outside source control and never paste them into tickets or docs
 | `STRIPE_API_VERSION` | `2026-05-27.dahlia` | API version sent to Stripe. Any other value shows as a critical mismatch in health; routes do not block on it |
 | `STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS` | `300` | Signature timestamp tolerance; must be positive |
 | `STRIPE_ALLOWED_WEBHOOK_EVENTS` | The 9 handled event types | Event types the webhooks process; any other type is answered `ignored_noop` without writes. May list a subset; a type outside the 9 makes Stripe config loading fail. Health reports it as a count |
-| `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED` | `true` | Whether the webhook reads a subscription from Stripe when an event names it. `false` hands every subscription event to a sync job instead, so the plan changes when the worker runs; it needs `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED`, otherwise those events are answered `500` |
+| `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED` | `true` | Whether the webhook reads a subscription from Stripe when an event names it. `false` hands every subscription event to a sync job instead, so the plan changes when the worker runs; it needs the group's `sync_enabled` capability, otherwise those events are answered `500` |
 
 The installed `stripe` package must be `15.2.1` for health to report the provider ready.
 
@@ -955,7 +964,7 @@ The installed `stripe` package must be `15.2.1` for health to report the provide
 | --- | --- | --- |
 | `BILLING_WEBHOOK_DELIVERY_RETENTION_DAYS` | `90` | Must be `0`-`90`. The purge itself always removes deliveries older than 90 days |
 | `BILLING_RAW_PAYLOAD_RETENTION_DAYS` | `30` | Must be `0`-`30`. The purge always clears quarantine rows older than 30 days |
-| `BILLING_RETENTION_PURGE_INTERVAL_SECONDS` | `3600` | How often the long-running worker purges while sync is enabled; `0` or less disables it |
+| `BILLING_RETENTION_PURGE_INTERVAL_SECONDS` | `3600` | How often the long-running worker purges, also while `BILLING_ENABLED` is off; `0` or less disables it |
 
 A retention value outside its range, or any non-integer billing number, makes billing config
 loading fail: the S2S routes answer `500` and health reports billing `not_ready`.

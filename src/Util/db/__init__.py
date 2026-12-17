@@ -84,7 +84,7 @@ from src.Util.db.db_user_groups import (
     get_project_groups_for_user_group,
 )
 # Import user management functions
-from src.Util.db.db_users import create_root_user, create_admin_user, create_consumer_user, get_user_by_credentials, get_user_by_id, get_user_by_hash, update_user, set_user_active_status, delete_user, hard_delete_user, list_users, count_users, search_users, check_username_email_available, change_user_password, get_user_type, get_admin_assigned_projects, add_admin_to_project, remove_admin_from_project, check_admin_multi_project_access, get_admin_project_assignments_with_details, update_user_type, get_user_project_access, assign_user_to_group, invalidate_user_sessions
+from src.Util.db.db_users import create_root_user, create_admin_user, create_consumer_user, get_user_by_credentials, update_last_login, get_user_by_id, get_user_by_hash, update_user, set_user_active_status, delete_user, hard_delete_user, list_users, count_users, search_users, check_username_email_available, change_user_password, get_user_type, get_admin_assigned_projects, add_admin_to_project, remove_admin_from_project, check_admin_multi_project_access, get_admin_project_assignments_with_details, update_user_type, get_user_project_access, assign_user_to_group, invalidate_user_sessions
 # Import permission assignment functions
 from src.Util.db.db_permission_assignments import (
     assign_permission_group_to_user_group,
@@ -267,6 +267,7 @@ __all__ = [
     'create_admin_user',
     'create_consumer_user',
     'get_user_by_credentials',
+    'update_last_login',
     'get_user_by_id',
     'get_user_by_hash',
     'update_user',

@@ -101,7 +101,7 @@ CREATE TABLE users (
 | Procedure | Parameters | Description |
 |-----------|------------|-------------|
 | `sp_user_login` | `p_username_email` | Authenticate by username or active activated email |
-| `sp_update_last_login` | `p_user_id` | Update last login timestamp |
+| `sp_update_last_login` | `p_user_id` | Stamp `last_login` (UTC) after a successful sign-in; skips a row that already holds this second |
 
 **Login Example:**
 ```sql
@@ -416,5 +416,9 @@ All user operations are automatically logged via triggers:
 | Removed from group | `user_group_remove` | WARNING |
 | Session created | `session_created` | INFO |
 | Session ended | `user_logout` | INFO |
+
+An update whose only change is `last_login` writes no `user_update` row: that is the sign-in
+stamp, and the sign-in itself is logged as `user_login` or `oauth_login_succeeded`. The stamp
+leaves `updated_at` alone too: `tr_users_updated_at` sets it on every other update.
 
 See [audit.md](audit.md) for complete audit logging documentation.

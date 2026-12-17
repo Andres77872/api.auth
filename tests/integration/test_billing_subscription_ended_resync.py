@@ -165,11 +165,10 @@ async def test_read_the_database_discarded_queues_nothing(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_with_sync_off_the_ended_subscription_is_stored_and_no_job_is_queued(monkeypatch):
-    """The worker completes jobs without running them while sync is off; a job would repair nothing."""
+    """A group's jobs wait unrun while its sync is off, so the route queues none for it."""
 
     harness = Harness(monkeypatch, lookup=_stored("active"))
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "false")
-    monkeypatch.setenv("STRIPE_SYNC_ENABLED", "false")
+    harness.group_sync_enabled = False
     harness.stripe.set(fixture_subscription(status="canceled"))
 
     response = await harness.post(_fixture("customer_subscription_deleted.json"))

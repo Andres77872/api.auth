@@ -185,6 +185,10 @@ returns `400` (`VAL_3001`) with `details.use_endpoint: "/auth/password/change"`.
 
 All success bodies carry `success` and usually `message`. Timestamps are ISO 8601.
 
+`last_login` is the time of the account's last successful sign-in through `/auth/login`,
+`/auth/platform/login` or an OAuth login, and `null` until the first one. Registration, token
+refresh and project switching leave it unchanged. A sign-in does not change `updated_at`.
+
 ### Account and access
 
 | Endpoint | Fields |

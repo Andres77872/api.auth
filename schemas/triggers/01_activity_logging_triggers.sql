@@ -30,30 +30,91 @@ BEGIN
     );
 END//
 
+-- updated_at records account changes. sp_update_last_login stamps every successful
+-- sign-in, and that stamp is not an account change, so an update whose only change is
+-- last_login leaves updated_at alone. This trigger lives here, not with the other
+-- updated_at triggers in tables/04_add_constraints.sql, because scripts/schema_sync.py
+-- re-applies this file and because trg_after_user_update below must use the same test.
+DROP TRIGGER IF EXISTS tr_users_updated_at//
+CREATE TRIGGER tr_users_updated_at BEFORE UPDATE ON users FOR EACH ROW
+BEGIN
+    DECLARE v_only_last_login BOOLEAN;
+
+    -- Same test as trg_after_user_update.
+    SET v_only_last_login = (
+        NOT (OLD.last_login <=> NEW.last_login)
+        AND (BINARY OLD.id <=> BINARY NEW.id)
+        AND (BINARY OLD.user_hash <=> BINARY NEW.user_hash)
+        AND (BINARY OLD.username <=> BINARY NEW.username)
+        AND (BINARY OLD.password_hash <=> BINARY NEW.password_hash)
+        AND (OLD.auth_generation <=> NEW.auth_generation)
+        AND (OLD.preserved_session <=> NEW.preserved_session)
+        AND (OLD.auth_cleanup_after <=> NEW.auth_cleanup_after)
+        AND (OLD.auth_cleanup_attempts <=> NEW.auth_cleanup_attempts)
+        AND (OLD.user_type <=> NEW.user_type)
+        AND (BINARY OLD.role_id <=> BINARY NEW.role_id)
+        AND (OLD.created_at <=> NEW.created_at)
+        AND (BINARY OLD.created_by <=> BINARY NEW.created_by)
+        AND (OLD.is_active <=> NEW.is_active)
+    );
+
+    IF NOT v_only_last_login THEN
+        SET NEW.updated_at = NOW();
+    END IF;
+END//
+
 DROP TRIGGER IF EXISTS trg_after_user_update//
 CREATE TRIGGER trg_after_user_update AFTER UPDATE ON users FOR EACH ROW
 BEGIN
     DECLARE v_activity_type VARCHAR(50);
-    SET v_activity_type = CASE
-        WHEN NEW.user_type != OLD.user_type THEN 'user_type_changed'
-        WHEN NEW.is_active != OLD.is_active THEN 'user_status_change'
-        ELSE 'user_update'
-    END;
-    
-    INSERT INTO activity_logs (id, user_id, activity_type, details, target_user_id, metadata, severity_level, created_at)
-    VALUES (
-        CONCAT('act-log-', UUID()),
-        NEW.id,
-        v_activity_type,
-        CONCAT('User updated: ', NEW.username, ' - ', v_activity_type),
-        NEW.id,
-        JSON_OBJECT(
-            'old', JSON_OBJECT('user_type', OLD.user_type, 'is_active', OLD.is_active),
-            'new', JSON_OBJECT('user_type', NEW.user_type, 'is_active', NEW.is_active)
-        ),
-        'info',
-        NOW()
+    DECLARE v_only_last_login BOOLEAN;
+
+    -- sp_update_last_login stamps every successful sign-in, and the sign-in already has
+    -- its own activity row (user_login, oauth_login_succeeded). An update whose only
+    -- change is last_login is not an account change, so it gets no user_update row.
+    -- tr_users_updated_at above uses the same test. Both compare every users column
+    -- except last_login and updated_at, which that trigger maintains, so a new column
+    -- must be added to both. Text columns compare as BINARY because the table
+    -- collation ignores case.
+    SET v_only_last_login = (
+        NOT (OLD.last_login <=> NEW.last_login)
+        AND (BINARY OLD.id <=> BINARY NEW.id)
+        AND (BINARY OLD.user_hash <=> BINARY NEW.user_hash)
+        AND (BINARY OLD.username <=> BINARY NEW.username)
+        AND (BINARY OLD.password_hash <=> BINARY NEW.password_hash)
+        AND (OLD.auth_generation <=> NEW.auth_generation)
+        AND (OLD.preserved_session <=> NEW.preserved_session)
+        AND (OLD.auth_cleanup_after <=> NEW.auth_cleanup_after)
+        AND (OLD.auth_cleanup_attempts <=> NEW.auth_cleanup_attempts)
+        AND (OLD.user_type <=> NEW.user_type)
+        AND (BINARY OLD.role_id <=> BINARY NEW.role_id)
+        AND (OLD.created_at <=> NEW.created_at)
+        AND (BINARY OLD.created_by <=> BINARY NEW.created_by)
+        AND (OLD.is_active <=> NEW.is_active)
     );
+
+    IF NOT v_only_last_login THEN
+        SET v_activity_type = CASE
+            WHEN NEW.user_type != OLD.user_type THEN 'user_type_changed'
+            WHEN NEW.is_active != OLD.is_active THEN 'user_status_change'
+            ELSE 'user_update'
+        END;
+
+        INSERT INTO activity_logs (id, user_id, activity_type, details, target_user_id, metadata, severity_level, created_at)
+        VALUES (
+            CONCAT('act-log-', UUID()),
+            NEW.id,
+            v_activity_type,
+            CONCAT('User updated: ', NEW.username, ' - ', v_activity_type),
+            NEW.id,
+            JSON_OBJECT(
+                'old', JSON_OBJECT('user_type', OLD.user_type, 'is_active', OLD.is_active),
+                'new', JSON_OBJECT('user_type', NEW.user_type, 'is_active', NEW.is_active)
+            ),
+            'info',
+            NOW()
+        );
+    END IF;
 END//
 
 DROP TRIGGER IF EXISTS trg_after_user_delete//

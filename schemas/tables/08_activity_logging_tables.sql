@@ -256,6 +256,22 @@ ON DUPLICATE KEY UPDATE
     requires_audit = VALUES(requires_audit),
     is_active = VALUES(is_active);
 
+-- Project Switch Activities (act-cat-128..129)
+-- POST /auth/switch-project moves a signed-in session to another project. A refused switch has
+-- its own type (warning, like user_login_failed), so the feed never lists it as a switch.
+-- Catalog IDs 064..074 still hold the retired google_oauth_* rows; never reuse them.
+INSERT INTO activity_catalog (id, activity_code, activity_name, activity_description, activity_category, severity_level, requires_audit, is_active) VALUES
+('act-cat-128', 'project_switched', 'Project Switched', 'Signed-in session moved to another project', 'authentication', 'info', TRUE, TRUE),
+('act-cat-129', 'project_switch_failed', 'Project Switch Failed', 'Project switch refused: no recent sign-in, no access to the project, unknown or inactive project, or an invalid refresh token', 'authentication', 'warning', TRUE, TRUE)
+ON DUPLICATE KEY UPDATE
+    activity_code = VALUES(activity_code),
+    activity_name = VALUES(activity_name),
+    activity_description = VALUES(activity_description),
+    activity_category = VALUES(activity_category),
+    severity_level = VALUES(severity_level),
+    requires_audit = VALUES(requires_audit),
+    is_active = VALUES(is_active);
+
 -- =================== TABLE CREATION COMPLETE ===================
 SELECT 'Activity logging tables created successfully!' as status, 
        '3 tables created: activity_catalog, activity_logs, permission_audit_log' as details;

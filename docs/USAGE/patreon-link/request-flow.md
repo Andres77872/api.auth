@@ -20,7 +20,10 @@ status codes are in [reference.md](reference.md); the design behind the steps is
 6. Non-consumer accounts get the neutral `202`.
 7. Without a `patreon_email_hint`, no member is looked up and the neutral `202` is
    returned. Otherwise every configured campaign is paged through the creator API and the
-   member whose Patreon e-mail equals the hint is selected.
+   e-mail must identify one Patreon account across the results. Two different
+   accounts with the same e-mail cannot establish ownership. Before searching,
+   validate the operator pin or the exact approved origin. Missing configuration
+   returns `503` and an untrusted request origin returns `400`.
 8. No member, or a member without an e-mail (hidden or empty): neutral `202`, recorded as
    `patreon_link_rejected` (`member_not_available`, `patreon_email_hidden_or_null`).
 9. The member must belong to a configured campaign and carry user and member ids. The
@@ -43,19 +46,20 @@ from it and posts it.
 2. The proof-consume bucket is spent (user, IP, lookup id; never the secret): `429`.
 3. Linking must be on with a proof pepper, and the token must parse into lookup id and
    secret; otherwise the neutral `202` (`link_status: pending`).
-4. The proof is consumed in the database, bound to this user: it must be pending,
-   unexpired and match the secret. A wrong secret counts an attempt; 8 wrong attempts
-   block the proof. Anything but a fresh consumption returns the neutral `202`.
-5. `patreon_link_proof_consumed` is recorded.
-6. The conflict check refuses, with the neutral `202`, when the Patreon account is
-   linked to another user (`provider_identity_unavailable`) or this user already has a
-   Patreon link (`active_patreon_link_exists`).
-7. The link is created (`user_external_accounts`, membership row).
-8. The member is read again from Patreon and classified; the snapshot, current
-   entitlement and history are stored. If that fails, a `pending` entitlement is stored
-   and a resync of this user is queued. The link is never undone at this point.
-9. `patreon_linked` is recorded and `200` is returned with `link_status: linked` and the
-   entitlement.
+4. One transaction validates the requesting user, token, expiry and attempt
+   count. Wrong secrets spend attempts and eight block the proof. Existing
+   ownership conflicts and unusable proofs return the neutral `202`.
+5. The same transaction consumes the proof and creates the account, membership,
+   `linked/pending` result and one recovery job. A technical failure before
+   commit rolls back the unit, including successful consumption.
+6. With one campaign the API can verify the member again after commit and
+   complete the pending recovery. With multiple campaigns the worker reads
+   the full set first. A failed provider read or publication leaves the job
+   available to the worker. If sync is off, the job waits.
+
+7. Read the effective result back from storage. A successful link returns
+   `200 linked`. After an uncertain response, query status before requesting
+   another code.
 
 Linking never activates or changes a local e-mail address and never issues credentials.
 
@@ -66,9 +70,9 @@ Linking never activates or changes a local e-mail address and never issues crede
 1. The access session is validated (no recent authentication needed).
 2. The status bucket is spent (user, IP): `429` with `link_status: none` and the free
    entitlement.
-3. The caller's current entitlement row is read and normalized. `stale` is computed
-   here from `stale_after`. A read failure answers `link_status: none` with the free
-   entitlement, still `200`.
+3. Resolve the active external account and join only the level belonging
+   to that account. Missing projections give `linked/pending`. Expired active
+   tiers give `stale`. A storage error gives `503` with `INT_7003`.
 
 There is no user selector: only the caller's own state is readable.
 
@@ -78,9 +82,9 @@ There is no user selector: only the caller's own state is readable.
 
 1. Session and recent authentication: `401`, `401` `AUTH_1008`.
 2. The unlink bucket is spent (user, IP): `429`.
-3. `sp_patreon_unlink_account` marks the external account and membership `unlinked`,
-   sets the current entitlement to `free` with `link_status: unlinked`, and appends a
-   history row.
+3. `sp_patreon_unlink_account` closes the account and all its memberships,
+   invalidates pending proofs and targeted jobs, clears tier and renewal
+   information, and records the change. A later link gets a new identity.
 4. `patreon_unlinked` is recorded and `200` is returned. If nothing was linked or the
    procedure refused, the answer is the neutral `202` with `link_status: none`.
 
@@ -96,60 +100,55 @@ Sessions, refresh tokens, cookies and API keys are untouched.
    `PATREON_WEBHOOK_SECRET`, compared in constant time. On failure the signature-failure
    bucket for the source IP is spent (`429` once exhausted, else `401`) and
    `patreon_webhook_rejected` is recorded. Nothing reaches the ledger.
-4. An event outside `PATREON_ALLOWED_WEBHOOK_EVENTS` is recorded in the ledger as
-   `ignored` and answered `200`.
-5. The body is parsed; member, campaign and user ids are hashed; the delivery hash is
-   computed over event, member, campaign and body digest.
-6. The delivery is recorded as `received`. If it cannot be recorded: `500` (Patreon
-   redelivers). A duplicate is answered `200` without reprocessing, unless the earlier
-   attempt `failed` or has been `received`/`processing` for over 10 minutes.
-7. A body without a member document queues a resync where possible and is answered
-   `200`.
-8. The Patreon user must be linked to a local account; otherwise the delivery is
-   `ignored`.
-9. A complete member document from a create or update event is classified and stored
-   directly (snapshot, entitlement, history), downgrades included, and
-   `patreon_entitlement_changed` or `patreon_tier_map_miss` is recorded. A partial
-   document, a `*:delete` event or an unmapped tier queues a `webhook_resync` job
-   instead.
-10. The ledger row is marked `processed` or `ignored` and `200` is returned. If
-    processing throws, a resync is queued, the row is marked `failed`, and the answer is
-    `200` when the resync was queued, `500` when it was not.
+4. Hash the identifiers and body after verification. Reserve the delivery
+   under a unique digest in MySQL. Only a committed final receipt is a
+   duplicate. Redelivery resumes unfinished records.
+5. An unsupported event, an unconfigured campaign or an identified subject
+   with no active link is recorded as `ignored`. A member and campaign can
+   resolve an owner when the subject is absent. If the notification lacks
+   identifying evidence, schedule a sweep.
+6. For an active link, advance its observation version and mark any active
+   tier as `pending`. The historical code can still be displayed. Queue a
+   refresh for the exact link or combine a burst into a full sweep.
+7. Commit the receipt and the work together. `200` confirms durable handling.
+   An unconfirmed transaction returns `500` so the sender can retry. A
+   notification never establishes a paid tier by itself.
 
 ## Worker pass
 
-`src/workers/patreon_sync_worker.py` (started by `scripts/run_patreon_worker.sh`) loops
-every `PATREON_SYNC_WORKER_POLL_SECONDS`. With `PATREON_SYNC_ENABLED` off it only runs
-maintenance.
+`scripts/run_patreon_worker.sh` launches `src/workers/patreon_sync_worker.py`.
+The process checks work every `PATREON_SYNC_WORKER_POLL_SECONDS`. When sync
+is disabled, only scheduled maintenance can run.
 
-1. The tier-map mirror is refreshed if the configuration changed.
-2. Up to `PATREON_SYNC_WORKER_BATCH_SIZE` due jobs are claimed with a lease of
-   `PATREON_SYNC_JOB_LEASE_SECONDS`, lowest `priority` number first (forced resyncs use
-   `1`, others `5`), and processed:
-   - `full_campaign` — page through every configured campaign (or the one named);
-   - `user_member` — scan configured campaigns for the member linked to the user;
-   - `webhook_resync` — re-read one member by its hash;
-   - `campaign_member`, `retention`, `token_refresh` are supported but nothing queues
-     them.
-3. If no job was claimed and a sweep is due, a full sweep of every configured campaign
-   runs inline. The first sweep runs at start-up; the next is due
-   `PATREON_SYNC_INTERVAL_SECONDS` plus up to `PATREON_SYNC_JITTER_SECONDS` later.
-4. Every member read is classified and stored like a webhook update. After a complete
-   sweep with no member failures, linked memberships Patreon no longer returned become
-   `former`/free with the link kept.
-5. Failures: a Patreon `429` retries after Patreon's own retry hint; other failures
-   retry after `PATREON_SYNC_BACKOFF_SECONDS[attempt]` plus jitter; a `401` marks the
-   stored creator token revoked and, with refresh on, refreshes it at once. After 8
-   attempts the job fails. Nothing is written on failure, so entitlements keep their last
-   value and age into `stale`.
-6. Maintenance: with token refresh on, the creator token is checked hourly and refreshed
-   `PATREON_CREATOR_TOKEN_REFRESH_MARGIN_SECONDS` before it expires (the first check after
-   start-up refreshes once to learn the expiry); the retention purge runs at start-up and
-   every 24 hours.
-
-Enqueueing is idempotent: a request identical to a queued job returns that job
-(`deduplicated`) and can pull it forward; a request that arrives while the job runs makes
-it run once more after it completes successfully.
+1. Mirror the catalog. Queue a due periodic sweep even if there is already
+   work. The Redis schedule is updated after MySQL has accepted the job.
+   A unique active key merges overlapping requests for a full sweep.
+2. Close exhausted pending, retry and expired running jobs. Claim one job
+   just before execution, up to `PATREON_SYNC_WORKER_BATCH_SIZE` per pass.
+   Eligible full sweeps precede targeted jobs. Other ordering uses priority,
+   due time, creation time and job id. Renew the lease every third of its
+   duration. The worker name alone cannot authorize an update.
+3. Capture the linked accounts and memberships in batches of 500. Read
+   all applicable campaigns with the shared creator budgets. Validate
+   JSON:API, relationships, identities and the cursor chain. A missing last
+   page, local lookup error or capacity limit prevents an absence decision.
+4. Consolidate all campaigns per user and publish observations, history and
+   the winning tier together. Recheck link, version and lease before commit.
+   When a membership disappears, use the next eligible one if available.
+   Otherwise close the paid level while keeping the link.
+5. A signed notification that arrives during a read invalidates that user's
+   older result. Merge repeated work without shortening a provider cooldown.
+   A second request during execution can leave one follow-up pass after
+   a successful job. A full sweep can settle unclaimed webhook jobs only
+   for owners that it successfully publishes.
+6. Respect `429` hints. Other transient failures use the job's attempt,
+   `PATREON_SYNC_BACKOFF_SECONDS` and retry jitter. A rejected credential
+   pauses reads while a single replica attempts rotation if enabled.
+   An exhausted job becomes terminal. The application checks expiry on
+   each read even while the worker is stopped.
+7. Record a complete sweep only after successful publication and completion.
+   Heartbeats report process activity separately. The long-running worker
+   also checks token expiry hourly and purges retained artifacts daily.
 
 ## Manual resync
 
@@ -158,13 +157,13 @@ it run once more after it completes successfully.
 reads Patreon itself.
 
 S2S, in order: bearer check (`401`), S2S bucket (`429` generic), sync-enqueue bucket
-(`429` `status: rate_limited`), sync off (`202` `disabled`), unknown or inactive user
+(`429` `status: rate_limited`), sync off (`202` `disabled`), unknown, inactive or unlinked user
 (`202` `degraded`), then a `user_member` job is queued (`202` `queued`) and
 `patreon_sync_started` is recorded.
 
 Dashboard, in order: root check (`403`), sync off or invalid configuration (`200`
 `disabled`), `user_hash` required for `scope: user` (`400`), sync-enqueue bucket with its
-own counter (`429` `INT_7005`), unknown user (`404`), no active membership (`200`
+own counter (`429` `INT_7005`), unknown user (`404`), no active link (`200`
 `not_linked`), then a `user_member` job or, for `scope: all`, one `full_campaign` job is
 queued (`200` `queued`).
 
@@ -176,10 +175,9 @@ queued (`200` `queued`).
    and the presented bearer must match in constant time. Otherwise `401`. Cookies and
    user tokens are never considered.
 2. The S2S bucket is spent (user hash, calling client, IP): `429`.
-3. The current entitlement row for `user_hash` is read and normalized through the
-   allow-listed DTO; `stale` is computed from `stale_after`.
-4. No row, or an unknown or inactive user: the free projection, `200`. A read error:
-   `404`.
+3. Use the same effective account and freshness rules as the holder route.
+4. Unknown and inactive users get a neutral `200` free projection. A storage
+   error returns a generic `503`.
 
 The read never issues sessions and never changes local authentication state.
 

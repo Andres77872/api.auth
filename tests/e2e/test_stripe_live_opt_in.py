@@ -76,12 +76,6 @@ def _assert_no_live_secret_or_raw_stripe_id(response, *, context: str) -> None:
 @pytest.mark.asyncio
 async def test_live_stripe_checkout_and_portal_are_explicit_opt_in_only(client, e2e_env, live_stripe_config, monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
-    monkeypatch.setenv("BILLING_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("BILLING_PORTAL_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_PORTAL_ENABLED", "true")
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", "https://example.test")
 
     user_hash = live_stripe_config["STRIPE_LIVE_TEST_USER_HASH"]

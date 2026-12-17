@@ -80,8 +80,10 @@ def _patreon_route_files() -> list[Path]:
 
 
 def _patreon_runtime_files() -> list[Path]:
-    roots = (SRC / "routes", SRC / "Util" / "patreon", SRC / "workers")
-    files = [path for path in _python_files_under(*roots) if "patreon" in path.as_posix().lower()]
+    roots = (SRC / "routes", SRC / "Util" / "patreon", SRC / "Util" / "db", SRC / "workers")
+    # An ancestor directory (e.g. a checkout named patreon-rework) must not
+    # cause the regular sign-in routes to be treated as Patreon code.
+    files = [path for path in _python_files_under(*roots) if "patreon" in path.relative_to(SRC).as_posix().lower()]
     main_path = SRC / "main.py"
     if main_path.exists() and "patreon" in _read(main_path).lower():
         files.append(main_path)
@@ -118,7 +120,11 @@ def test_no_forbidden_patreon_login_or_oauth_routes_are_registered_in_source():
 
 def test_patreon_runtime_never_calls_local_session_or_token_issuance_helpers():
     offenders: list[str] = []
-    for path in _patreon_runtime_files():
+    runtime = _patreon_runtime_files()
+    assert SRC / "routes" / "auth.py" not in runtime
+    assert SRC / "Util" / "db" / "db_patreon.py" in runtime
+    assert SRC / "Util" / "patreon" / "reconciliation.py" in runtime
+    for path in runtime:
         text = _read(path)
         for fragment in FORBIDDEN_SESSION_ISSUANCE_FRAGMENTS:
             if fragment in text:

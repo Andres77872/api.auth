@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import runpy
 from contextlib import ExitStack, contextmanager
 from importlib import import_module
 from pathlib import Path
@@ -229,6 +230,7 @@ class PatreonProofHarness:
         self.db.consume_link_proof.return_value = {"consume_status": "consumed", "proof_id": "plp-fixture-001"}
         self.db.activate_link.side_effect = self._activate
         self.db.get_link_status.return_value = copy.deepcopy(self.status_response)
+        self.db.get_entitlement_by_user_hash.return_value = copy.deepcopy(self.status_response)
         self.db.unlink_account.side_effect = self._unlink
         self.db.enqueue_resync.side_effect = self.resyncs.append
 
@@ -370,6 +372,62 @@ async def test_unusable_proof_is_generic_and_non_mutating(client, payload):
     assert harness.activations == []
     _assert_no_session_material(response)
     _assert_no_raw_patreon_leaks(response, context="invalid proof response")
+
+
+@pytest.mark.asyncio
+async def test_email_return_page_is_confined_to_local_capture(monkeypatch):
+    landing = ROOT / "scripts" / "dev_email_app.py"
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(RuntimeError, match="local capture profile"):
+        runpy.run_path(str(landing))
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("EMAIL_DEV_LANDING", "true")
+    monkeypatch.setenv("EMAIL_PROVIDER", "mailpit")
+    monkeypatch.setenv("MAILPIT_SMTP_HOST", "external.example.test")
+    with pytest.raises(RuntimeError, match="local capture profile"):
+        runpy.run_path(str(landing))
+    monkeypatch.setenv("MAILPIT_SMTP_HOST", "mailpit")
+    assert runpy.run_path(str(landing))["app"]
+    monkeypatch.setenv("MAILPIT_SMTP_HOST", "127.0.0.1")
+    dev = runpy.run_path(str(landing))["app"]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=dev), base_url="http://test") as local:
+        response = await local.get(LINK_CONFIRM_PATH, params={"token": "fake.test-proof-secret"})
+    assert response.status_code == 200
+    assert "fake.test-proof-secret" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert "history.replaceState" in response.text and "__NONCE__" not in response.text
+    assert "todos los proyectos" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", [
+    None,
+    {"link_status": "linked"},
+    {"link_status": "unknown", "entitlement_status": "free"},
+    {"link_status": "unlinked", "entitlement_status": "active"},
+    {"link_status": "none", "entitlement": {}},
+])
+async def test_incomplete_owner_read_cannot_report_a_negative_or_paid_result(client, row):
+    harness = PatreonProofHarness()
+    harness.db.get_entitlement_by_user_hash.return_value = row
+    with _patched_link_seams(harness):
+        response = await _get_status(client)
+    assert response.status_code == 503
+    assert "entitlement" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_link_state_is_not_a_negative_result(client):
+    harness = PatreonProofHarness()
+    harness.db.get_entitlement_by_user_hash.side_effect = RuntimeError("private-error-details")
+    with _patched_link_seams(harness):
+        response = await _get_status(client)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "INT_7003"
+    assert "private-error-details" not in response.text
+    assert "link_status" not in response.json()
 
 
 @pytest.mark.asyncio

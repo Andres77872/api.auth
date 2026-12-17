@@ -1,4 +1,5 @@
 """The narrow migration must fail closed before any unrelated DDL or data change."""
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -49,6 +50,7 @@ def test_dry_run_never_executes_replacement_definitions(monkeypatch, capsys):
     cursor.fetchone.return_value = {"acquired": 1}
     monkeypatch.setattr(upgrade, "_db_config", lambda: {"host": "test", "database": "magic_auth"})
     monkeypatch.setattr(upgrade, "_connect", lambda: connection)
+    monkeypatch.setattr(upgrade, "missing_columns", lambda _: [])
     monkeypatch.setattr(upgrade, "inventory", lambda _: {"definitions": {}, "tables": {}})
     monkeypatch.setattr(upgrade, "audit", lambda _: {"read_only": True, "checks": {}})
     assert upgrade.main(["--expected-host", "test"]) == 0
@@ -88,3 +90,32 @@ def test_readiness_checks_the_deployed_resolver_signature(monkeypatch, parameter
             bootstrap._check_db_readiness()
     else:
         assert bootstrap._check_db_readiness() == (len(bootstrap.REQUIRED_TABLES), len(bootstrap.REQUIRED_PROCEDURES))
+
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_database_without_a_column_the_definitions_read_is_refused_before_anything_runs(
+    monkeypatch, capsys, tmp_path, apply
+):
+    """The triggers set `billing_groups.sync_enabled`; MySQL would refuse them halfway through."""
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.side_effect = [{"acquired": 1}, {"total": 0}, {"RELEASE_LOCK(%s)": 1}]
+    monkeypatch.setattr(upgrade, "_db_config", lambda: {"host": "test", "database": "magic_auth"})
+    monkeypatch.setattr(upgrade, "_connect", lambda: connection)
+    inventory = MagicMock()
+    monkeypatch.setattr(upgrade, "inventory", inventory)
+    backup = tmp_path / "backup"
+    argv = ["--expected-host", "test"] + (["--apply", "--processes-stopped", "--backup-dir", str(backup)] if apply else [])
+
+    assert upgrade.main(argv) == 1
+
+    error = json.loads(capsys.readouterr().err)
+    assert error["error_type"] == "MissingColumnsError"
+    assert error["missing_columns"] == ["billing_groups.sync_enabled"]
+    assert error["run_first"] == "scripts/schema_sync.py --apply"
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    assert not any(sql.startswith(("CREATE ", "DROP ")) for sql in statements)
+    inventory.assert_not_called()
+    assert not backup.exists()

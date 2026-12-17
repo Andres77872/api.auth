@@ -365,8 +365,8 @@ async def test_resync_user_enqueues_member_resync(monkeypatch):
     monkeypatch.setattr(route, "get_user_by_hash", lambda h: _FakeUser("internal-uid-1"))
     monkeypatch.setattr(
         route.db_patreon,
-        "list_active_patreon_memberships",
-        lambda **kwargs: [{"membership_id": "pmem-1", "user_id": kwargs.get("user_id")}],
+        "get_patreon_scan_targets",
+        lambda **kwargs: [{"membership_id": "pmem-1", "user_id": kwargs.get("user_id"), "external_account_id": "uea-1"}],
     )
 
     captured = {}
@@ -430,7 +430,7 @@ async def test_resync_user_without_linked_membership_is_not_queued(monkeypatch):
     monkeypatch.setattr(route, "load_patreon_config", lambda: _FakeConfig(sync_enabled=True))
     monkeypatch.setattr(route, "rate_limiter", _PassLimiter())
     monkeypatch.setattr(route, "get_user_by_hash", lambda h: _FakeUser("internal-uid-1"))
-    monkeypatch.setattr(route.db_patreon, "list_active_patreon_memberships", lambda **kwargs: [])
+    monkeypatch.setattr(route.db_patreon, "get_patreon_scan_targets", lambda **kwargs: [])
     monkeypatch.setattr(
         route.patreon_sync,
         "enqueue_member_resync",

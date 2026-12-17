@@ -14,11 +14,12 @@ import hashlib
 import hmac
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
@@ -776,27 +777,23 @@ def _safe_entitlement_from_status_payload(payload: Any) -> PatreonSafeEntitlemen
 
 def _status_components_from_row(row: Any) -> tuple[str, PatreonSafeEntitlement]:
     safe_row = _plain_status_mapping(row)
-    if safe_row is None:
-        entitlement = _default_status_entitlement()
-        return entitlement.link_status, entitlement
+    if not safe_row or not safe_row.get("link_status"):
+        # A legitimate negative for an authenticated user has an explicit none/free row.
+        raise ValueError("Missing Patreon account state")
 
     nested_entitlement = safe_row.get("entitlement")
     if nested_entitlement is not None:
-        try:
-            entitlement = _safe_entitlement_from_status_payload(nested_entitlement)
-        except Exception:
-            entitlement = _default_status_entitlement()
-        link_status = _safe_link_status(
-            safe_row.get("link_status") or entitlement.link_status,
-            constants.PATREON_LINK_STATUS_NONE,
-        )
-        return link_status, entitlement
+        patreon_sync.require_entitlement_state(_plain_status_mapping(nested_entitlement) or {})
+        entitlement = _safe_entitlement_from_status_payload(nested_entitlement)
+        if entitlement.link_status != safe_row["link_status"]:
+            raise ValueError("Inconsistent Patreon account state")
+        return entitlement.link_status, entitlement
 
     entitlement = patreon_sync.db_entitlement_row_to_safe_entitlement(
         safe_row,
         now=datetime.now(timezone.utc).replace(microsecond=0),
     )
-    return _safe_link_status(entitlement.link_status, constants.PATREON_LINK_STATUS_NONE), entitlement
+    return entitlement.link_status, entitlement
 
 
 def _safe_unlink_entitlement_from_row(row: Any) -> tuple[str, PatreonSafeEntitlement]:
@@ -891,21 +888,6 @@ def _patreon_client_from_config(config: Any) -> tuple[Any, bool]:
     ), True
 
 
-def _iter_members(payload: Any) -> list[Mapping[str, Any]]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, Mapping)]
-    if not isinstance(payload, Mapping):
-        return []
-    data = payload.get("data")
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, Mapping)]
-    if isinstance(data, Mapping):
-        return [data]
-    if payload.get("type") == "member":
-        return [payload]
-    return []
-
-
 def _included_lookup(payload: Any) -> dict[tuple[str, str], Mapping[str, Any]]:
     if not isinstance(payload, Mapping):
         return {}
@@ -953,47 +935,34 @@ def _member_email(member: Mapping[str, Any], payload: Any) -> str | None:
     return None
 
 
-def _select_member_from_payload(
-    payload: Any,
-    *,
-    email_hint: str | None,
-    allow_first: bool,
-) -> Mapping[str, Any] | None:
-    members = _iter_members(payload)
-    if not members:
-        return None
-    normalized_hint = normalize_patreon_email(email_hint or "") if email_hint else ""
-    if normalized_hint:
-        for member in members:
-            member_email = _member_email(member, payload)
-            if member_email and normalize_patreon_email(member_email) == normalized_hint:
-                return member
-    return members[0] if allow_first else None
-
-
 async def _discover_member_for_link(
     *,
     provider_client: Any,
     config: Any,
     email_hint: str | None,
 ) -> tuple[Any, Mapping[str, Any] | None, str | None]:
-    """Find the campaign member whose Patreon email equals the hint.
-
-    Returns ``(payload, member, raw_campaign_id)``; the campaign is the configured
-    one the member was found in, used when the member omits its campaign
-    relationship. Email equality only selects the member: ownership is proven by
-    the emailed proof.
-    """
-
+    """Find an unambiguous verified email in a complete campaign read."""
     if not email_hint:
         return {}, None, None
-
+    target = normalize_patreon_email(email_hint)
+    deadline = time.monotonic() + getattr(config, "api_scan_seconds", constants.DEFAULT_PATREON_API_SCAN_SECONDS)
+    match = None
+    subject = None
     for campaign_id in _configured_campaign_ids(config):
-        payload = await _fetch_campaign_payload(provider_client, campaign_id)
-        member = _select_member_from_payload(payload, email_hint=email_hint, allow_first=False)
-        if member is not None:
-            return payload, member, campaign_id
-    return {}, None, None
+        async for page in patreon_sync.iter_campaign_member_pages(provider_client, campaign_id, deadline=deadline):
+            included = _included_lookup(page)
+            for member in page["data"]:
+                user = included.get(("user", _relationship_id(member, "user")))
+                payload = {"data": [member], "included": [user] if user else []}
+                email = _member_email(member, payload)
+                if email and normalize_patreon_email(email) == target:
+                    identity = _relationship_id(member, "user")
+                    if not identity or (match and subject != identity):
+                        return {}, None, None
+                    if not match:
+                        subject = identity
+                        match = payload, member, campaign_id
+    return match or ({}, None, None)
 
 
 def _hmac_identifier_or_none(
@@ -1140,48 +1109,6 @@ def _proof_context_complete(context: Mapping[str, Any]) -> bool:
     )
 
 
-def _call_db_check_conflict(*, user_id: str, provider_sub_hash: bytes) -> Any:
-    method = getattr(db_patreon, "check_patreon_link_conflict", None)
-    if not callable(method):
-        raise RuntimeError("Patreon link conflict DB wrapper is not available")
-    return method(user_id=user_id, provider_sub_hash=provider_sub_hash)
-
-
-def _conflict_clear(row: Any) -> bool:
-    status = (_string_field(row, "conflict_status") or _string_field(row, "status") or "clear").lower()
-    return status in {"", "clear", "none", "ok"}
-
-
-def _conflict_activity_outcome(row: Any) -> tuple[str, str]:
-    status = (_string_field(row, "conflict_status") or _string_field(row, "status") or "conflict").lower()
-    if status == "same_user_already_linked":
-        return "relink_required", "active_patreon_link_exists"
-    if status == "linked_to_other_user":
-        return "conflict", "provider_identity_unavailable"
-    return "conflict", "link_conflict"
-
-
-def _call_db_link_account(*, user_id: str, context: Mapping[str, Any]) -> Any:
-    method = getattr(db_patreon, "link_patreon_account", None)
-    if not callable(method):
-        raise RuntimeError("Patreon link account DB wrapper is not available")
-    return method(
-        external_account_id=_string_field(context, "external_account_id") or _new_id("uea"),
-        user_id=user_id,
-        provider_sub_hash=context["provider_sub_hash"],
-        provider_sub_fingerprint=str(context["provider_sub_fingerprint"]),
-        provider_email_hash=context.get("provider_email_hash"),
-        provider_email_masked=context.get("provider_email_masked"),
-        linked_by=user_id,
-        proof_id=str(context["proof_id"]),
-        campaign_id=str(context["campaign_id"]),
-        membership_id=str(context["membership_id"]),
-        member_id_hash=context.get("member_id_hash"),
-        member_id_fingerprint=str(context["member_id_fingerprint"]),
-        metadata={"source": "auth_patreon_link_confirm", "purpose": PATREON_PROOF_PURPOSE},
-    )
-
-
 def _call_db_unlink_account(*, user_id: str) -> Any:
     method_names = (
         ("unlink_patreon_account", "unlink_account")
@@ -1219,20 +1146,8 @@ def _call_db_unlink_account(*, user_id: str) -> Any:
     raise RuntimeError("Patreon unlink DB wrapper is not available")
 
 
-def _payload_for_single_member(payload: Any, member: Mapping[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = {"data": [member]}
-    included = payload.get("included") if isinstance(payload, Mapping) else None
-    if isinstance(included, list):
-        result["included"] = included
-    return result
-
-
 def _hash_matches(candidate: bytes | None, expected: bytes | None) -> bool:
     return bool(candidate and expected and hmac.compare_digest(candidate, expected))
-
-
-async def _fetch_campaign_payload(provider_client: Any, campaign_id: str) -> Any:
-    return await _maybe_await(provider_client.fetch_campaign_members(campaign_id))
 
 
 async def _member_payload_for_consumed_proof(
@@ -1245,114 +1160,25 @@ async def _member_payload_for_consumed_proof(
     provider_pepper = _string_field(config, "provider_sub_pepper")
     expected_member_hash = context.get("member_id_hash")
     expected_provider_hash = context.get("provider_sub_hash")
-    if not id_pepper or not expected_member_hash:
+    if not id_pepper or not expected_member_hash or not expected_provider_hash or not provider_pepper:
         return None
 
-    for raw_campaign_id in _configured_campaign_ids(config):
-        expected_campaign_id = _string_field(context, "campaign_id")
-        if expected_campaign_id and _campaign_db_id(raw_campaign_id, config) != expected_campaign_id:
-            continue
-        payload = await _fetch_campaign_payload(provider_client, raw_campaign_id)
-        for member in _iter_members(payload):
-            raw_member_id = _string_field(member, "id")
-            if not raw_member_id:
-                continue
-            try:
-                member_hash = hash_patreon_identifier(raw_id=raw_member_id, kind="member", pepper=id_pepper)
-            except Exception:
-                continue
+    campaigns = _configured_campaign_ids(config)
+    # A single campaign cannot establish the global winner when others are
+    # configured. Leave the durable activation job for one complete observation.
+    if len(campaigns) != 1 or _campaign_db_id(campaigns[0], config) != context.get("campaign_id"):
+        return None
+    match = None
+    async for page in patreon_sync.iter_campaign_member_pages(provider_client, campaigns[0]):
+        for member in page["data"]:
+            member_hash = hash_patreon_identifier(raw_id=member["id"], kind="member", pepper=id_pepper)
             if not _hash_matches(member_hash, expected_member_hash):
                 continue
-
-            raw_user_id = _relationship_id(member, "user")
-            if expected_provider_hash and provider_pepper and raw_user_id:
-                try:
-                    provider_hash = hash_patreon_identifier(raw_id=raw_user_id, kind="user", pepper=provider_pepper)
-                except Exception:
-                    continue
-                if not _hash_matches(provider_hash, expected_provider_hash):
-                    continue
-            return _payload_for_single_member(payload, member)
-    return None
-
-
-def _parse_datetime_or_none(value: Any) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
-
-
-def _pending_link_activation_result(config: Any) -> Any:
-    return patreon_sync.classify_member_payload(
-        None,
-        config=config,
-        now=datetime.now(timezone.utc).replace(microsecond=0),
-        source=_LINK_ACTIVATION_SOURCE,
-        is_complete=False,
-        current_snapshot={
-            "external_source": constants.PATREON_PROVIDER_NAME,
-            "status": constants.PATREON_ENTITLEMENT_STATUS_PENDING,
-            "plan_code": "free",
-            "link_status": constants.PATREON_LINK_STATUS_LINKED,
-        },
-    )
-
-
-def _persist_pending_initial_snapshot(
-    *,
-    user_id: str,
-    external_account_id: str,
-    membership_id: str,
-    context: Mapping[str, Any],
-    result: Any,
-) -> None:
-    method = getattr(db_patreon, "upsert_patreon_entitlement_snapshot", None)
-    if not callable(method):
-        raise RuntimeError("Patreon entitlement snapshot DB wrapper is not available")
-    classification = result.classification
-    method(
-        snapshot_id=_new_id("psnap"),
-        history_id=None,
-        current_id=None,
-        user_id=user_id,
-        external_account_id=external_account_id,
-        membership_id=membership_id,
-        observed_at=datetime.now(timezone.utc).replace(microsecond=0),
-        sync_source=_LINK_ACTIVATION_SOURCE,
-        patron_status_normalized="unknown",
-        tier_hashes_json=[],
-        last_charge_status_normalized=None,
-        next_charge_at=None,
-        payload_hash=None,
-        is_complete=False,
-        requires_resync=True,
-        entitlement_status=classification.status,
-        link_status=_safe_link_status(classification.link_status, constants.PATREON_LINK_STATUS_LINKED),
-        plan_code=classification.plan_code,
-        tier_code=classification.tier_code,
-        tier_name=classification.tier_name,
-        next_renewal_at=_parse_datetime_or_none(classification.next_renewal_at),
-        grace_period_until=_parse_datetime_or_none(classification.grace_period_until),
-        stale_after=_parse_datetime_or_none(classification.stale_after),
-        reason="link_activation_pending_source_of_truth",
-        safe_metadata={
-            "source": "auth_patreon_link_confirm",
-            "reason": "pending_initial_snapshot",
-            "proof_consumed": True,
-            "campaign_linked": bool(context.get("campaign_id")),
-        },
-    )
+            raw_user_id = member["relationships"]["user"]["data"]["id"]
+            provider_hash = hash_patreon_identifier(raw_id=raw_user_id, kind="user", pepper=provider_pepper)
+            if _hash_matches(provider_hash, expected_provider_hash):
+                match = {"data": [member]}
+    return match
 
 
 async def _classify_and_persist_initial_entitlement(
@@ -1361,7 +1187,7 @@ async def _classify_and_persist_initial_entitlement(
     context: Mapping[str, Any],
     link_result: Any,
     user_id: str,
-) -> PatreonSafeEntitlement:
+) -> None:
     external_account_id = _string_field(link_result, "external_account_id") or _string_field(
         context,
         "external_account_id",
@@ -1395,12 +1221,14 @@ async def _classify_and_persist_initial_entitlement(
         persistence = patreon_sync.PatreonMemberPersistenceContext(
             user_id=user_id,
             external_account_id=external_account_id,
+            observation_version=int(link_result["observation_version"]),
+            recovery_job_id=link_result["recovery_job_id"],
             membership_id=membership_id,
             campaign_db_id=str(context["campaign_id"]),
             id_hmac_secret=id_secret,
             safe_metadata={"source": "auth_patreon_link_confirm", "proof_consumed": True},
         )
-        result = patreon_sync.classify_and_maybe_persist_member_payload(
+        patreon_sync.classify_and_maybe_persist_member_payload(
             payload,
             config=config,
             persistence=persistence,
@@ -1409,18 +1237,6 @@ async def _classify_and_persist_initial_entitlement(
             source=_LINK_ACTIVATION_SOURCE,
             is_complete=True,
         )
-        if result.persisted:
-            return result.entitlement
-
-    result = _pending_link_activation_result(config)
-    _persist_pending_initial_snapshot(
-        user_id=user_id,
-        external_account_id=external_account_id,
-        membership_id=membership_id,
-        context=context,
-        result=result,
-    )
-    return result.entitlement
 
 
 async def _initial_entitlement_after_link(
@@ -1431,33 +1247,21 @@ async def _initial_entitlement_after_link(
     user_id: str,
     user_hash: str | None,
 ) -> PatreonSafeEntitlement:
-    """First entitlement for a just-committed link; never undoes or hides the link.
-
-    If the member read or snapshot write fails, the user still gets ``linked`` with
-    a pending entitlement, and a source-of-truth resync is queued to fill it in.
-    """
-
+    """The durable pending result and its job already exist before network I/O."""
     try:
-        return await _classify_and_persist_initial_entitlement(
-            config=config,
-            context=context,
-            link_result=link_result,
-            user_id=user_id,
+        await _classify_and_persist_initial_entitlement(
+            config=config, context=context, link_result=link_result, user_id=user_id,
         )
     except Exception:
-        logger.warning("Patreon initial entitlement could not be stored after link; queueing resync")
+        logger.warning("Patreon activation deferred to its queued recovery")
+    # A worker, webhook or unlink may have won while the provider was responding.
+    # Never send the in-memory classification as authorization.
     try:
-        patreon_sync.enqueue_member_resync(
-            user_id=user_id,
-            user_hash=user_hash,
-            job_type=patreon_sync.JOB_TYPE_USER_MEMBER,
-            priority=1,
-            source="link_activation",
-            sanitized_metadata={"reason": "initial_entitlement_retry", "source": "auth_patreon_link_confirm"},
-        )
+        row = await _call_db_get_link_status(user_hash=user_hash)
+        return _status_components_from_row(row)[1]
     except Exception:
-        logger.warning("Patreon post-link resync could not be queued")
-    return _pending_link_activation_result(config).entitlement
+        logger.warning("Patreon activation readback unavailable")
+        return PatreonSafeEntitlement(external_source="patreon", link_status="linked", status="pending")
 
 
 def _call_db_create_proof(*, kwargs: dict[str, Any]) -> Any:
@@ -1556,6 +1360,9 @@ async def _create_link_proof(
     return True
 
 
+_RECENT_AUTH_RESPONSE = {
+    "description": "A valid access session and recent authentication are required (AUTH_1008 when expired).",
+}
 _PATREON_429_RESPONSE = {
     "description": (
         "Rate limited. The body keeps the same neutral shape plus `retry_after_seconds`; "
@@ -1569,7 +1376,7 @@ _PATREON_429_RESPONSE = {
     response_model=PatreonProofRequestResponse,
     status_code=202,
     response_description="Neutral accepted body, identical for membership outcomes.",
-    responses={**EMAIL_LINK_ERROR_RESPONSES, 429: _PATREON_429_RESPONSE},
+    responses={**EMAIL_LINK_ERROR_RESPONSES, 401: _RECENT_AUTH_RESPONSE, 429: _PATREON_429_RESPONSE},
     openapi_extra={"parameters": [PUBLIC_BASE_URL_HEADER_PARAMETER]},
 )
 async def request_patreon_link(
@@ -1590,7 +1397,10 @@ async def request_patreon_link(
     **Request:** `application/json` `PatreonLinkRequest`. `explicit_user_intent` must be
     `true` and `patreon_email_hint` must be the email on the user's Patreon account;
     without either, nothing is sent. `confirm_email_match` is accepted but not used.
-    Unknown fields are rejected with `400`.
+    Unknown fields are rejected with `400`. The origin selected for this request
+    must be allowlisted unless the operator sets a fixed public base URL.
+    Only a single Patreon identity matching the hint across the configured
+    campaigns can receive the proof.
 
     **Responses:**
     - `202` — the same neutral body for every outcome (proof emailed, no matching
@@ -1771,8 +1581,9 @@ async def request_patreon_link(
     "/link/confirm",
     response_model=PatreonLinkStatusResponse,
     status_code=202,
-    response_description="Neutral result (`link_status: pending`): nothing was linked.",
+    response_description="Neutral result (`link_status: pending`). Read the holder's status to resolve uncertainty.",
     responses={
+        401: _RECENT_AUTH_RESPONSE,
         200: {
             "model": PatreonLinkStatusResponse,
             "description": "Proof consumed and membership linked: `link_status` is `linked` and `entitlement` is set.",
@@ -1787,7 +1598,11 @@ async def confirm_patreon_link(
 ) -> JSONResponse:
     """Consume the emailed Patreon proof and link that membership to the signed-in user.
 
-    This is not a login or OAuth callback and issues no local tokens or cookies.
+    A link belongs to the local consumer across every project. Confirmation
+    issues no local tokens or cookies. A single campaign can be checked
+    immediately. Multiple campaigns or a failed initial read leave the level
+    `pending` until the worker completes reconciliation. If the response is
+    uncertain, retrieve the holder's status before requesting another code.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token`
     cookie) plus recent authentication (a sign-in, or an OAuth reauth of this
@@ -1891,7 +1706,7 @@ async def confirm_patreon_link(
                 request=request,
                 user_id=user_id,
                 event="proof_confirm_rejected",
-                reason="proof_not_consumed",
+                reason="link_conflict" if _consume_status(consumed) == "conflict" else "proof_not_consumed",
             )
             return _generic_confirm_response()
 
@@ -1916,33 +1731,16 @@ async def confirm_patreon_link(
             )
             return _generic_confirm_response()
 
-        conflict = await _maybe_await(
-            _call_db_check_conflict(
-                user_id=user_id,
-                provider_sub_hash=context["provider_sub_hash"],
-            )
-        )
-        if not _conflict_clear(conflict):
-            outcome, reason = _conflict_activity_outcome(conflict)
-            await _record_patreon_link_rejection(
-                request=request,
-                user_id=user_id,
-                event=outcome,
-                outcome=outcome,
-                reason=reason,
-            )
-            return _generic_confirm_response()
-
-        link_result = await _maybe_await(_call_db_link_account(user_id=user_id, context=context))
-        # From here on the link is committed: report it as linked even if the first
-        # entitlement read fails (that read is retried by a queued resync).
+        # The proof, conflict decision, link, pending level and recovery committed together.
         entitlement = await _initial_entitlement_after_link(
             config=config,
             context=context,
-            link_result=link_result,
+            link_result=consumed,
             user_id=user_id,
             user_hash=_string_field(login_data, "user_hash"),
         )
+        if entitlement.link_status != "linked":
+            return _generic_confirm_response()
         await record_patreon_link_activity(
             ActivityType.PATREON_LINKED,
             event="linked",
@@ -1989,7 +1787,11 @@ async def confirm_patreon_link(
     "/link/status",
     response_model=PatreonLinkStatusResponse,
     status_code=200,
-    responses={429: _PATREON_429_RESPONSE},
+    responses={
+        401: {"description": "A valid access session is required."},
+        429: _PATREON_429_RESPONSE,
+        503: {"description": "Temporarily unavailable (INT_7003). Link state is unknown."},
+    },
 )
 async def get_patreon_link_status(
     request: Request,
@@ -1997,13 +1799,19 @@ async def get_patreon_link_status(
 ) -> JSONResponse:
     """Return the signed-in user's Patreon link status and safe entitlement summary.
 
+    The read is local and global to this account. Check `link_status` separately
+    from the tier. A free member can be linked. Only a fresh `active` entitlement
+    with a tier recognized by the calling project can support a new benefit.
+    `pending` and `stale` can carry a historical tier and dates. A stopped
+    worker can leave pending changes unresolved.
+
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token`
     cookie); no recent authentication needed. Only the caller's own state is readable.
 
     **Responses:**
     - `200` — `link_status` (`none`, `pending`, `linked`, `unlinked`, `revoked` or
-      `blocked`) and `entitlement`. If the status cannot be read, it degrades to `none`
-      with the free entitlement instead of failing.
+      `blocked`) and `entitlement`. A linked account awaiting classification is `linked/pending`.
+    - `503` — link state temporarily unavailable (`INT_7003`). Retry later.
     - `401` — missing or invalid access token.
     - `429` — rate limited; `Retry-After` is set.
 
@@ -2033,16 +1841,8 @@ async def get_patreon_link_status(
     except PatreonRateLimitExceeded as exc:
         return _rate_limited_public_response(_STATUS_SURFACE, exc)
     except Exception:
-        # Keep link/provider state opaque and do not log DB rows, provider IDs,
-        # emails, fingerprints, hash prefixes, or audit details.
-        logger.warning("Patreon link status read was not completed; returning safe response")
-        entitlement = _default_status_entitlement()
-        return _link_status_response(
-            status_code=200,
-            message=_GENERIC_STATUS_MESSAGE,
-            link_status=entitlement.link_status,
-            entitlement=entitlement,
-        )
+        logger.warning("Patreon link status is temporarily unavailable")
+        raise HTTPException(status_code=503, detail="Patreon status temporarily unavailable") from None
 
 
 @router.delete(
@@ -2050,6 +1850,7 @@ async def get_patreon_link_status(
     response_model=PatreonUnlinkResponse,
     status_code=200,
     responses={
+        401: _RECENT_AUTH_RESPONSE,
         202: {
             "model": PatreonUnlinkResponse,
             "description": "The unlink could not be completed; neutral body with `link_status: none`.",
@@ -2063,7 +1864,9 @@ async def unlink_patreon_link(
 ) -> JSONResponse:
     """Soft-unlink the signed-in user's Patreon membership.
 
-    Local sessions, tokens, cookies and API keys are not affected.
+    This removes the link across all projects and invalidates outstanding proofs
+    and targeted work. The Patreon subscription, local sessions, tokens, cookies
+    and API keys are unaffected.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token`
     cookie) plus recent authentication (a sign-in, or an OAuth reauth of this

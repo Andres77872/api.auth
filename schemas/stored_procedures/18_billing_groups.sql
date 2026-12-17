@@ -109,7 +109,30 @@ BEGIN
     WHERE id = p_id;
 
     SELECT id, status, credential_status, checkout_enabled, portal_enabled,
-           provisioning_enabled, webhooks_enabled
+           provisioning_enabled, webhooks_enabled, sync_enabled
+    FROM billing_groups WHERE id = p_id LIMIT 1;
+END$$
+
+-- ===================================================================================
+-- sp_billing_group_set_sync_enabled
+-- Turns the group's sync capability on or off (NULL keeps it). Separate from
+-- sp_billing_group_set_capabilities so that procedure keeps its signature for code
+-- deployed before this flag existed.
+-- ===================================================================================
+DROP PROCEDURE IF EXISTS sp_billing_group_set_sync_enabled$$
+CREATE PROCEDURE sp_billing_group_set_sync_enabled(
+    IN p_id VARCHAR(64),
+    IN p_sync_enabled BOOLEAN
+)
+BEGIN
+    -- trigger zeroes it unless status='active' AND credential_status='active'
+    UPDATE billing_groups
+    SET sync_enabled = COALESCE(p_sync_enabled, sync_enabled),
+        updated_at = NOW()
+    WHERE id = p_id;
+
+    SELECT id, status, credential_status, checkout_enabled, portal_enabled,
+           provisioning_enabled, webhooks_enabled, sync_enabled
     FROM billing_groups WHERE id = p_id LIMIT 1;
 END$$
 
@@ -167,7 +190,7 @@ CREATE PROCEDURE sp_billing_group_get_operational_credentials(
 BEGIN
     -- SERVER-ONLY. Returns encrypted material for Stripe replay. Never expose to S2S DTOs.
     SELECT id, billing_group_hash, provider, status, credential_status,
-           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled,
+           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled, sync_enabled,
            stripe_secret_key_ciphertext,
            stripe_webhook_secret_ciphertext,
            stripe_portal_configuration_id_ciphertext,
@@ -183,7 +206,7 @@ CREATE PROCEDURE sp_billing_group_get_by_hash(
 )
 BEGIN
     SELECT id, billing_group_hash, name, description, owner_id, provider, status,
-           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled,
+           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled, sync_enabled,
            credential_status, credentials_set_at,
            stripe_account_label, stripe_account_fingerprint,
            stripe_secret_key_fingerprint, stripe_webhook_secret_fingerprint,
@@ -206,7 +229,7 @@ CREATE PROCEDURE sp_billing_group_list(
 BEGIN
     SELECT SQL_CALC_FOUND_ROWS
            id, billing_group_hash, name, description, owner_id, provider, status,
-           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled,
+           checkout_enabled, portal_enabled, provisioning_enabled, webhooks_enabled, sync_enabled,
            credential_status,
            (stripe_secret_key_ciphertext IS NOT NULL) AS has_secret_key,
            (stripe_webhook_secret_ciphertext IS NOT NULL) AS has_webhook_secret,

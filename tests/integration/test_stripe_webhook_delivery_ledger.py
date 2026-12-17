@@ -144,16 +144,15 @@ async def _client():
 class Harness:
     """The webhook route with a stateful ledger and write doubles whose failures a test can switch.
 
-    `stripe` is what the Stripe API holds for the subscription the route reads. Billing sync
-    is on, as in production: a queued job only repairs an event when a worker will run it.
+    `stripe` is what the Stripe API holds for the subscription the route reads. The group's
+    `sync_enabled` capability is on, as where a worker runs: a queued job only repairs an
+    event when a worker will run it.
     """
 
     def __init__(self, monkeypatch, *, metadata_scope: dict[str, Any] | None = SCOPE, lookup: dict[str, Any] | None = None):
         module = _route_module()
         manifest = json.loads((WEBHOOK_ROOT / "signature_headers.json").read_text(encoding="utf-8"))
-        monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
         monkeypatch.setenv("BILLING_ENABLED", "true")
-        monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")
         self.stripe = stripe_subscriptions.install(monkeypatch)
         self.ledger = FakeDeliveryLedger()
         self.observed: list[dict[str, Any]] = []
@@ -163,6 +162,7 @@ class Harness:
         self.fail_purchase_write: Exception | None = None
         self.fail_enqueue: Exception | None = None
         self.purchase_applied = 1
+        self.group_sync_enabled = True
 
         def _observe(**kwargs):
             if self.fail_subscription_write is not None:
@@ -183,6 +183,11 @@ class Harness:
             return {"job_id": kwargs["job_id"]}
 
         monkeypatch.setattr(module, "get_billing_group_by_hash", lambda **_: {"id": "bg-1", "status": "active", "webhooks_enabled": True})
+        monkeypatch.setattr(
+            module,
+            "get_billing_group_operational_credentials",
+            lambda **_: {"id": "bg-1", "status": "active", "sync_enabled": self.group_sync_enabled},
+        )
         monkeypatch.setattr(module, "get_stripe_account_secrets_for_group", lambda **_: SimpleNamespace(webhook_secret=manifest["fixture_secret"]))
         monkeypatch.setattr(module, "resolve_user_billing_group", lambda **_: dict(metadata_scope) if metadata_scope else None)
         monkeypatch.setattr(module, "resolve_event_scope", lambda **_: dict(lookup) if lookup else None)

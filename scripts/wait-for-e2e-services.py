@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
 }
 EXPECTED_VIEWS = {
     "v_user_project_access",
+    "v_patreon_effective_entitlements",
     "v_user_billing_group_access",
 }
 EXPECTED_PROCEDURES = {
@@ -37,6 +38,15 @@ EXPECTED_PROCEDURES = {
     "sp_receive_email_provider_event",
     "sp_link_external_account",
     "sp_patreon_admin_list_entitlements",
+    "sp_patreon_proof_consume_v3",
+    "sp_patreon_entitlement_snapshot_upsert_v3",
+    "sp_patreon_link_versions_v2",
+    "sp_patreon_sync_job_enqueue_v3",
+    "sp_patreon_list_active_memberships_v2",
+    "sp_patreon_sync_job_claim",
+    "sp_patreon_sync_job_renew",
+    "sp_patreon_webhook_accept",
+    "sp_patreon_sync_job_complete_v2",
     "sp_billing_checkout_intent_begin",
     "sp_billing_group_create",
 }

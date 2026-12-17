@@ -230,8 +230,13 @@ class _FakeDb:
     def retire_unconfigured_patreon_catalog(self, **_kwargs):
         return {}
 
-    def get_patreon_link_by_provider_sub_hash(self, *, provider_sub_hash: bytes):
-        return {"id": "user-1", "user_hash": "uh-1", "external_account_id": "uea-1"}
+    def get_patreon_scan_targets(self, *, user_id=None):
+        return [{"external_account_id": f"uea-{n}", "user_hash": f"uh-{n}", "user_id": f"user-{n}",
+                 "provider_sub_hash": hash_patreon_identifier(raw_id=f"pu-{n}", kind="user", pepper=PROVIDER_PEPPER),
+                 "observation_version": 1} for n in (1, 2, 3) if not user_id or user_id == f"user-{n}"]
+
+    def renew_patreon_sync_job(self, **kwargs):
+        return True
 
     def get_entitlement_by_user_hash(self, _user_hash: str):
         return {"entitlement_status": "active", "plan_code": "plus", "link_status": "linked"}
@@ -243,11 +248,15 @@ class _FakeDb:
         return {"membership_id": kwargs["membership_id"]}
 
     def upsert_patreon_entitlement_snapshot(self, **kwargs):
+        if kwargs.get("observation"):
+            self.observe_patreon_membership(membership_id=kwargs["membership_id"], **kwargs["observation"])
         self.snapshots.append(kwargs)
         return {"snapshot_id": kwargs["snapshot_id"]}
 
     def list_active_patreon_memberships(self, **_kwargs):
-        return list(self.active_memberships)
+        config = load_patreon_config(env=_env())
+        return [{"campaign_id": patreon_catalog.campaign_db_id(CAMPAIGN, config), **m}
+                for m in self.active_memberships]
 
     def complete_patreon_sync_job(self, **kwargs):
         self.completed.append(kwargs)
@@ -267,7 +276,7 @@ class _FakePatreon:
 def _worker(db: _FakeDb, client: Any, **env: str):
     from src.workers.patreon_sync_worker import PatreonSyncWorker
 
-    return PatreonSyncWorker(worker_id="unit-worker", client=client, db_module=db, config=load_patreon_config(env=_env(**env)))
+    return PatreonSyncWorker(worker_id="unit-worker", client=client, db_module=db, redis=fakeredis.FakeStrictRedis(), config=load_patreon_config(env=_env(**env)))
 
 
 def test_worker_starts_without_a_creator_token_when_sync_is_disabled():
@@ -326,7 +335,7 @@ def test_one_failing_member_neither_aborts_the_sweep_nor_triggers_downgrades():
     gone_hash = hash_patreon_identifier(raw_id="m-gone", kind="member", pepper=ID_SECRET)
     db = _FakeDb(
         fail_member="m-bad",
-        active_memberships=[{"membership_id": "pmem-gone", "user_id": "u", "external_account_id": "e", "member_id_hash": gone_hash}],
+        active_memberships=[{"membership_id": "pmem-gone", "user_id": "user-3", "external_account_id": "uea-3", "member_id_hash": gone_hash}],
     )
     worker = _worker(db, _FakePatreon([_member("m-bad", "pu-1"), _member("m-good", "pu-2")]))
     result = asyncio.run(worker._sync_campaign(campaign_id=CAMPAIGN))
@@ -336,6 +345,41 @@ def test_one_failing_member_neither_aborts_the_sweep_nor_triggers_downgrades():
     assert not [row for row in db.snapshots if row["reason"] == patreon_sync.ABSENT_MEMBER_REASON]
 
 
+def test_user_scan_cannot_adopt_a_new_account_between_campaigns():
+    db = _FakeDb()
+    class Changed(_FakePatreon):
+        async def list_campaign_members(self, campaign_id, *, page_cursor=None):
+            self.campaigns.append(campaign_id)
+            m = _member("member-1", "pu-1")
+            m["relationships"]["campaign"]["data"]["id"] = campaign_id
+            return {"data": [m]}
+
+    fake = Changed([])
+    worker = _worker(db, fake)
+    with patch.object(worker, "_campaign_ids", return_value=[CAMPAIGN, "second"]), patch.object(
+        db, "get_patreon_scan_targets", wraps=db.get_patreon_scan_targets,
+    ) as resolve, patch.object(db, "upsert_patreon_entitlement_snapshot", return_value={
+        "current_updated": False, "discarded": "closed_link",
+    }) as publish:
+        result = asyncio.run(worker._scan_for_user_id(user_id="user-1"))
+    assert fake.campaigns == [CAMPAIGN, "second"]
+    resolve.assert_called_once_with(user_id="user-1")
+    assert publish.call_args.kwargs["external_account_id"] == "uea-1"
+    assert result.reason == "late_observation" and not result.members_persisted
+
+
+def test_incomplete_link_lookup_is_not_an_absent_member():
+    db = _FakeDb()
+    worker = _worker(db, _FakePatreon([_member("m-present", "pu-1")]))
+    with patch.object(db, "get_patreon_scan_targets", return_value=[{}]), patch.object(
+        db, "list_active_patreon_memberships",
+    ) as list_remaining:
+        result = asyncio.run(worker.run_campaign_sync(campaign_id=CAMPAIGN))
+    assert result.status == patreon_sync.SYNC_JOB_STATUS_RETRY
+    list_remaining.assert_not_called()
+    assert not db.snapshots
+
+
 def test_campaign_job_calls_patreon_with_the_raw_campaign_id():
     db = _FakeDb()
     fake = _FakePatreon([])
@@ -343,7 +387,7 @@ def test_campaign_job_calls_patreon_with_the_raw_campaign_id():
     stored_ref = patreon_catalog.campaign_db_id(CAMPAIGN, worker.config)
     asyncio.run(
         worker._process_claimed_job(
-            {"id": "psj-1", "job_type": "full_campaign", "campaign_id": stored_ref, "attempts": 1, "max_attempts": 8}
+            {"id": "psj-1", "job_type": "full_campaign", "claim_version": 1, "campaign_id": stored_ref, "attempts": 1, "max_attempts": 8}
         )
     )
     assert fake.campaigns == [CAMPAIGN]
@@ -359,7 +403,7 @@ def test_exhausted_campaign_job_fails_instead_of_retrying_forever():
     worker = _worker(db, _Down([]))
     asyncio.run(
         worker._process_claimed_job(
-            {"id": "psj-2", "job_type": "full_campaign", "campaign_id": None, "attempts": 8, "max_attempts": 8}
+            {"id": "psj-2", "job_type": "full_campaign", "claim_version": 1, "campaign_id": None, "attempts": 8, "max_attempts": 8}
         )
     )
     assert db.completed[-1]["status"] == "failed"
@@ -374,8 +418,8 @@ def test_link_discovery_reports_the_campaign_it_searched():
     from src.routes import auth_patreon
 
     class _Provider:
-        async def fetch_campaign_members(self, campaign_id: str):
-            return {"data": [_member("m-1", "pu-1", campaign=False)]}
+        async def list_campaign_members(self, campaign_id: str, *, page_cursor=None):
+            return {"data": [_member("m-1", "pu-1")]}
 
     config = load_patreon_config(env=_env())
     payload, member, campaign = asyncio.run(
@@ -418,6 +462,7 @@ def test_committed_link_is_reported_linked_even_when_the_first_read_fails(monkey
 
     queued: list[dict[str, Any]] = []
     monkeypatch.setattr(auth_patreon, "_classify_and_persist_initial_entitlement", _boom)
+    monkeypatch.setattr(auth_patreon, "_call_db_get_link_status", _boom)
     monkeypatch.setattr(auth_patreon.patreon_sync, "enqueue_member_resync", lambda **kwargs: queued.append(kwargs))
     entitlement = asyncio.run(
         auth_patreon._initial_entitlement_after_link(
@@ -430,7 +475,8 @@ def test_committed_link_is_reported_linked_even_when_the_first_read_fails(monkey
     )
     assert entitlement.link_status == "linked"
     assert entitlement.plan_code == "free"
-    assert queued and queued[0]["user_id"] == "user-1"
+    assert entitlement.status == "pending"
+    assert not queued  # The transaction already stored exactly one recovery.
 
 
 # ---------------------------------------------------------------------------
@@ -448,20 +494,12 @@ def _classification(payload: dict[str, Any], *, current: dict[str, Any] | None =
     )
 
 
-def test_complete_cancellation_webhook_is_applied_directly():
-    from src.routes.patreon_webhooks import _should_resync_instead_of_commit
-
-    classification = _classification(
+def test_complete_authoritative_cancellation_is_classified_former():
+    result = _classification(
         {"data": [_member("m-1", "pu-1", status="former_patron", tiers=())]},
         current={"entitlement_status": "active", "plan_code": "plus"},
     )
-    assert classification.status == "former"
-    assert _should_resync_instead_of_commit(
-        event_type="members:pledge:update", classification=classification, is_complete=True
-    ) == (False, "complete_verified_payload")
-    assert _should_resync_instead_of_commit(
-        event_type="members:pledge:delete", classification=classification, is_complete=True
-    )[0] is True
+    assert result.status == "former" and result.tier_code is None
 
 
 def test_classifier_reads_db_snapshot_status_key():
@@ -493,6 +531,7 @@ def test_revoked_creator_token_degrades_overall_patreon_health():
         get_patreon_proof_delivery_health=staticmethod(lambda: healthy),
         get_patreon_s2s_health=staticmethod(lambda: healthy),
         get_patreon_worker_metrics=staticmethod(lambda: healthy),
+        get_patreon_reconciliation_metrics=staticmethod(lambda: healthy),
         get_patreon_sync_queue_metrics=staticmethod(lambda: healthy),
         get_patreon_db_timezone_health=staticmethod(lambda: healthy),
     ):

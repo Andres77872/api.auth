@@ -5,7 +5,7 @@ Unit tests for async activity logging via BackgroundTasks.
 from unittest.mock import MagicMock, patch
 import pytest
 from src.Util.activity_logger import ActivityLogger
-from src.Util.error_handler import AuthorizationError, ErrorCode
+from src.Util.error_handler import AuthenticationError, AuthorizationError, ErrorCode, InternalError
 
 
 # ==============================================================================
@@ -313,3 +313,68 @@ async def test_denied_login_activity_details_include_attempted_project_hash():
     assert details["success"] is False
     assert details["operation"] == "user_login"
     assert details["project_hash"] == "prj-secret-attempted-hash"
+
+
+def _unauthenticated_request():
+    request = MagicMock()
+    request.client.host = "10.0.0.51"
+    request.headers.get.return_value = "audit-agent"
+    request.method = "POST"
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (AuthenticationError(message="Invalid username or password"), AuthenticationError),
+        (RuntimeError("database unavailable"), InternalError),
+    ],
+)
+async def test_failed_login_is_logged_as_user_login_failed(raised, expected):
+    """A failed sign-in never reuses the successful-login activity type."""
+    from src.Util.activity_logger import ActivityType
+    import src.Util.decorators as decorators_mod
+    from src.Util.decorators import log_unauthenticated_operation
+
+    with patch.object(decorators_mod, "ActivityLogger") as mock_logger:
+        @log_unauthenticated_operation(
+            operation_name="user_login",
+            activity_type=ActivityType.USER_LOGIN,
+            extract_username=lambda *args, **kwargs: kwargs.get("username"),
+        )
+        async def failing_login(username=None, request=None, log_context=None):
+            raise raised
+
+        with pytest.raises(expected):
+            await failing_login(username="alice", request=_unauthenticated_request())
+
+    logged = mock_logger.log_activity.call_args.kwargs
+    assert logged["activity_type"] == ActivityType.USER_LOGIN_FAILED.value == "user_login_failed"
+    assert logged["user_id"] is None
+    assert logged["details"]["success"] is False
+    assert logged["details"]["username"] == "alice"
+
+
+@pytest.mark.asyncio
+async def test_failed_unauthenticated_operation_keeps_its_activity_type():
+    """Only sign-ins have a separate failure type; other operations keep theirs."""
+    from src.Util.activity_logger import ActivityType
+    import src.Util.decorators as decorators_mod
+    from src.Util.decorators import log_unauthenticated_operation
+
+    with patch.object(decorators_mod, "ActivityLogger") as mock_logger:
+        @log_unauthenticated_operation(
+            operation_name="user_registration",
+            activity_type=ActivityType.USER_REGISTRATION,
+        )
+        async def failing_registration(request=None, log_context=None):
+            raise AuthorizationError(
+                message="Registration is closed for this group",
+                error_code=ErrorCode.PROJECT_ACCESS_DENIED,
+            )
+
+        with pytest.raises(AuthorizationError):
+            await failing_registration(request=_unauthenticated_request())
+
+    assert mock_logger.log_activity.call_args.kwargs["activity_type"] == "user_registration"

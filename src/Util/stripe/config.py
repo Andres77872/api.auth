@@ -32,14 +32,12 @@ class StripeConfig:
 
     Secret-bearing fields use ``repr=False``. Readiness results expose only
     missing variable names and mismatch labels, never values.
+
+    ``billing_enabled`` is the one global kill switch (``BILLING_ENABLED``). Checkout,
+    portal, provisioning, webhooks and sync are capabilities of each billing group.
     """
 
     billing_enabled: bool = False
-    stripe_billing_enabled: bool = False
-    webhooks_enabled: bool = False
-    checkout_enabled: bool = False
-    portal_enabled: bool = False
-    sync_enabled: bool = False
     api_version: str = SUPPORTED_STRIPE_API_VERSION
     allowed_webhook_events: tuple[str, ...] = constants.DEFAULT_STRIPE_ALLOWED_WEBHOOK_EVENTS
     webhook_signature_tolerance_seconds: int = DEFAULT_STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS
@@ -49,18 +47,11 @@ class StripeConfig:
 
     @property
     def disabled(self) -> bool:
-        return not any(self.primary_feature_flags.values())
+        return not self.billing_enabled
 
     @property
     def primary_feature_flags(self) -> dict[str, bool]:
-        return {
-            "billing": self.billing_enabled,
-            "stripe_billing": self.stripe_billing_enabled,
-            "webhooks": self.webhooks_enabled,
-            "checkout": self.checkout_enabled,
-            "portal": self.portal_enabled,
-            "sync": self.sync_enabled,
-        }
+        return {"billing": self.billing_enabled}
 
     def is_webhook_event_allowed(self, event_type: str) -> bool:
         return str(event_type or "").strip() in self.allowed_webhook_events
@@ -180,11 +171,6 @@ def load_stripe_config(*, env: Mapping[str, str] | None = None) -> StripeConfig:
     )
     return StripeConfig(
         billing_enabled=_bool(_get(values, constants.BILLING_ENABLED_ENV), default=False),
-        stripe_billing_enabled=_bool(_get(values, constants.STRIPE_BILLING_ENABLED_ENV), default=False),
-        webhooks_enabled=_bool(_get(values, constants.STRIPE_WEBHOOKS_ENABLED_ENV), default=False),
-        checkout_enabled=_bool(_get(values, constants.STRIPE_CHECKOUT_ENABLED_ENV), default=False),
-        portal_enabled=_bool(_get(values, constants.STRIPE_PORTAL_ENABLED_ENV), default=False),
-        sync_enabled=_bool(_get(values, constants.STRIPE_SYNC_ENABLED_ENV), default=False),
         api_version=_get(values, constants.STRIPE_API_VERSION_ENV, SUPPORTED_STRIPE_API_VERSION)
         or SUPPORTED_STRIPE_API_VERSION,
         allowed_webhook_events=allowed_events,
@@ -206,19 +192,10 @@ def _readiness_config_from_kwargs(
     installed_sdk_version: str | None = None,
     configured_api_version: str | None = None,
     stripe_enabled: bool | None = None,
-    webhooks_enabled: bool | None = None,
-    checkout_enabled: bool | None = None,
-    portal_enabled: bool | None = None,
-    sync_enabled: bool | None = None,
     allowed_webhook_events: Sequence[str] | str | None = None,
 ) -> StripeConfig:
     return StripeConfig(
         billing_enabled=bool(stripe_enabled),
-        stripe_billing_enabled=bool(stripe_enabled),
-        webhooks_enabled=bool(webhooks_enabled if webhooks_enabled is not None else stripe_enabled),
-        checkout_enabled=bool(checkout_enabled if checkout_enabled is not None else stripe_enabled),
-        portal_enabled=bool(portal_enabled if portal_enabled is not None else False),
-        sync_enabled=bool(sync_enabled if sync_enabled is not None else False),
         api_version=configured_api_version or SUPPORTED_STRIPE_API_VERSION,
         allowed_webhook_events=validate_allowed_webhook_events(allowed_webhook_events),
         installed_sdk_version=installed_sdk_version,
@@ -231,10 +208,6 @@ def validate_stripe_runtime_readiness(
     installed_sdk_version: str | None = None,
     configured_api_version: str | None = None,
     stripe_enabled: bool | None = None,
-    webhooks_enabled: bool | None = None,
-    checkout_enabled: bool | None = None,
-    portal_enabled: bool | None = None,
-    sync_enabled: bool | None = None,
     allowed_webhook_events: Sequence[str] | str | None = None,
 ) -> StripeReadiness:
     """Return fail-closed Stripe readiness with non-secret diagnostics.
@@ -247,14 +220,10 @@ def validate_stripe_runtime_readiness(
         installed_sdk_version=installed_sdk_version,
         configured_api_version=configured_api_version,
         stripe_enabled=stripe_enabled,
-        webhooks_enabled=webhooks_enabled,
-        checkout_enabled=checkout_enabled,
-        portal_enabled=portal_enabled,
-        sync_enabled=sync_enabled,
         allowed_webhook_events=allowed_webhook_events,
     )
 
-    enabled = bool(cfg.billing_enabled or cfg.stripe_billing_enabled or cfg.webhooks_enabled or cfg.checkout_enabled or cfg.portal_enabled or cfg.sync_enabled)
+    enabled = bool(cfg.billing_enabled)
     if not enabled:
         return StripeReadiness(
             ready=False,
@@ -276,12 +245,11 @@ def validate_stripe_runtime_readiness(
     if api_version != SUPPORTED_STRIPE_API_VERSION:
         mismatches.append(constants.STRIPE_API_VERSION_ENV)
 
-    # Credentials and portal configuration are resolved per billing group.
-    if cfg.webhooks_enabled:
-        try:
-            validate_allowed_webhook_events(cfg.allowed_webhook_events)
-        except StripeConfigError:
-            degraded.append(constants.STRIPE_ALLOWED_WEBHOOK_EVENTS_ENV)
+    # Credentials, portal configuration and capabilities are resolved per billing group.
+    try:
+        validate_allowed_webhook_events(cfg.allowed_webhook_events)
+    except StripeConfigError:
+        degraded.append(constants.STRIPE_ALLOWED_WEBHOOK_EVENTS_ENV)
 
     status = "ready"
     ready = True
@@ -306,12 +274,9 @@ def validate_stripe_runtime_readiness(
 
 
 def _capabilities(cfg: StripeConfig) -> dict[str, bool]:
-    return {
-        "webhooks": bool(cfg.webhooks_enabled),
-        "checkout": bool(cfg.checkout_enabled),
-        "portal": bool(cfg.portal_enabled),
-        "sync": bool(cfg.sync_enabled),
-    }
+    # Checkout, portal, provisioning, webhooks and sync are per-group capabilities; the only
+    # global one left is the kill switch.
+    return {"billing": bool(cfg.billing_enabled)}
 
 
 __all__ = [

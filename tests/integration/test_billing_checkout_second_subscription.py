@@ -58,8 +58,7 @@ def _credit_body() -> dict:
 def checkout(monkeypatch):
     """The Checkout route with the flag on. `stored` is what the database holds for the user."""
 
-    for name in ("BILLING_ENABLED", "BILLING_S2S_ENABLED", "BILLING_CHECKOUT_ENABLED",
-                 "STRIPE_BILLING_ENABLED", "STRIPE_CHECKOUT_ENABLED", FLAG):
+    for name in ("BILLING_ENABLED", FLAG):
         monkeypatch.setenv(name, "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", RETURN_ORIGIN)

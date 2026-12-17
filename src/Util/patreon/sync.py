@@ -2,12 +2,9 @@
 
 Trace: SDD change ``patreon-account-link`` tasks 4.6 and 8.7.
 
-This module composes the Phase 4 Patreon client, classifier, DB wrappers, and
-DTO models without creating routes, workers, login behavior, JWT/session state,
-or raw-provider response surfaces.  All durable mutations go through the real
-``src.Util.db.db_patreon`` wrapper surface; fail/retry/release semantics use the
-single real ``complete_patreon_sync_job(status=...)`` stored procedure instead
-of inventing non-existent finalizers.
+Classify provider evidence, normalize safe responses and persist one decision
+per account through the versioned procedures in ``src.Util.db.db_patreon``.
+Linking and tier refresh never change authentication or session state.
 """
 
 from __future__ import annotations
@@ -18,7 +15,7 @@ import random
 import uuid
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Iterable, Mapping, MutableMapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from src.Util import auth_constants as constants
 from src.Util.Models import (
@@ -28,7 +25,8 @@ from src.Util.Models import (
 )
 from src.Util.db import db_patreon
 from src.Util.patreon import classifier
-from src.Util.patreon.client import PatreonAPIError, PatreonRateLimitError, PatreonUnauthorizedError
+from src.Util.patreon.client import (PatreonAPIError, PatreonRateLimitError, PatreonUnauthorizedError,
+                                     iter_campaign_member_pages)
 from src.Util.patreon.config import PatreonConfig
 from src.Util.patreon.security import (
     fingerprint_from_digest,
@@ -94,6 +92,10 @@ class PatreonSyncError(RuntimeError):
     """Raised for caller/config mistakes in sync orchestration helpers."""
 
 
+class LostClaim(PatreonSyncError):
+    """A job outlived its owner, lease or claim version."""
+
+
 @dataclass(frozen=True)
 class PatreonSyncBackoffDecision:
     """Safe retry/finalization decision for a sync job failure."""
@@ -117,6 +119,9 @@ class ClaimedPatreonSyncJob:
 
     job_id: str
     job_type: str
+    claimed_by: str | None = None
+    claim_version: int = 0
+    expected_external_account_id: str | None = None
     status: str = SYNC_JOB_STATUS_RUNNING
     campaign_id: str | None = None
     user_id: str | None = None
@@ -155,6 +160,13 @@ class PatreonMemberPersistenceContext:
 
     user_id: str
     external_account_id: str
+    observation_version: int
+    recovery_job_id: str | None = None
+    job_id: str | None = None
+    claim_version: int | None = None
+    worker_id: str | None = None
+    all_campaigns: bool = False
+    absent_ids: tuple[str, ...] = field(default_factory=tuple, repr=False)
     membership_id: str | None = None
     campaign_db_id: str | None = None
     raw_campaign_id: str | None = field(default=None, repr=False)
@@ -295,7 +307,7 @@ def _local_backoff_seconds(*, attempts: int, config: Any | None = None, include_
     index = min(max(0, int(attempts) - 1), len(sequence) - 1)
     delay = sequence[index]
     jitter_limit = _coerce_int(
-        _config_value(config, "sync_jitter_seconds", "api_retry_jitter_seconds", default=0),
+        _config_value(config, "api_retry_jitter_seconds", "sync_jitter_seconds", default=0),
         0,
     )
     if include_jitter and jitter_limit > 0:
@@ -417,11 +429,19 @@ def calculate_stale_after(
     return _utc_now(now) + timedelta(seconds=max(0, seconds))
 
 
-def _safe_entitlement_status(status: Any) -> str:
-    normalized = str(status or constants.PATREON_ENTITLEMENT_STATUS_FREE).strip().lower()
-    if normalized in constants.PATREON_SAFE_ENTITLEMENT_STATUSES:
-        return normalized
-    return constants.PATREON_ENTITLEMENT_STATUS_FREE
+def require_entitlement_state(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Validate the two independent states before model defaults can mask a broken read."""
+    link = row.get("link_status")
+    status = row.get("entitlement_status", row.get("status"))
+    if (
+        link not in (*constants.PATREON_SAFE_LINK_STATUSES, constants.PATREON_LINK_STATUS_BLOCKED)
+        or status not in constants.PATREON_SAFE_ENTITLEMENT_STATUSES
+        or (status == "active" and link != "linked")
+        or (link in ("none", "unlinked") and status != "free")
+        or (link == "revoked" and status != "revoked")
+    ):
+        raise PatreonSyncError("Missing or inconsistent Patreon state")
+    return link, status
 
 
 def _safe_link_status(status: Any) -> str:
@@ -456,12 +476,11 @@ def db_entitlement_row_to_safe_entitlement(
     """
 
     safe_row = {key: value for key, value in _plain_mapping(row).items() if key in SAFE_DB_ROW_FIELDS}
-    status = _safe_entitlement_status(safe_row.get("status") or safe_row.get("entitlement_status"))
+    link_status, status = require_entitlement_state(safe_row)
     stale_after = _parse_datetime(safe_row.get("stale_after"))
     if stale_after and _utc_now(now) >= stale_after and status == constants.PATREON_ENTITLEMENT_STATUS_ACTIVE:
         status = constants.PATREON_ENTITLEMENT_STATUS_STALE
 
-    link_status = _safe_link_status(safe_row.get("link_status"))
     external_source = safe_row.get("external_source")
     if link_status in {constants.PATREON_LINK_STATUS_NONE, constants.PATREON_LINK_STATUS_UNLINKED}:
         external_source = None
@@ -625,6 +644,9 @@ def claimed_sync_job_from_row(row: Mapping[str, Any]) -> ClaimedPatreonSyncJob:
         raise PatreonSyncError("claimed Patreon sync job row is missing id/job_id")
     return ClaimedPatreonSyncJob(
         job_id=job_id,
+        claimed_by=_clean_text(item.get("claimed_by")),
+        claim_version=_coerce_int(item.get("claim_version"), 0),
+        expected_external_account_id=_clean_text(item.get("expected_external_account_id")),
         job_type=_db_job_type(item.get("job_type") or item.get("kind")),
         status=_clean_text(item.get("status")) or SYNC_JOB_STATUS_RUNNING,
         campaign_id=_clean_text(item.get("campaign_id")),
@@ -642,6 +664,8 @@ def claimed_sync_job_from_row(row: Mapping[str, Any]) -> ClaimedPatreonSyncJob:
 
 def finalize_sync_job(
     *,
+    worker_id: str,
+    claim_version: int,
     job_id: str,
     status: str,
     retry_after_seconds: int | None = None,
@@ -654,6 +678,8 @@ def finalize_sync_job(
     if normalized not in SYNC_JOB_FINAL_STATUSES:
         raise PatreonSyncError(f"unsupported Patreon sync final status: {normalized}")
     return db_module.complete_patreon_sync_job(
+        worker_id=worker_id,
+        claim_version=claim_version,
         job_id=job_id,
         status=normalized,
         retry_after_seconds=retry_after_seconds,
@@ -661,8 +687,13 @@ def finalize_sync_job(
     )
 
 
-def complete_sync_job(*, job_id: str, db_module: Any = db_patreon) -> dict[str, Any] | None:
-    return finalize_sync_job(job_id=job_id, status=SYNC_JOB_STATUS_COMPLETED, db_module=db_module)
+def complete_sync_job(
+    *, job_id: str, worker_id: str, claim_version: int, db_module: Any = db_patreon,
+) -> dict[str, Any] | None:
+    return finalize_sync_job(
+        job_id=job_id, worker_id=worker_id, claim_version=claim_version,
+        status=SYNC_JOB_STATUS_COMPLETED, db_module=db_module,
+    )
 
 
 def decide_retry_backoff(
@@ -727,6 +758,7 @@ def sync_job_dedupe_hash(*parts: Any) -> bytes:
 
 def enqueue_member_resync(
     *,
+    expected_external_account_id: str | None = None,
     campaign_id: str | None = None,
     user_id: str | None = None,
     member_id_hash: bytes | None = None,
@@ -759,12 +791,14 @@ def enqueue_member_resync(
     requested_job_id = job_id or _new_id("psj")
     enqueued = db_module.enqueue_patreon_sync_job(
         job_id=requested_job_id,
+        expected_external_account_id=expected_external_account_id,
         job_type=db_job_type,
         campaign_id=_clean_text(campaign_id),
         member_id_hash=digest,
         user_id=_clean_text(user_id),
         dedupe_key_hash=sync_job_dedupe_hash(db_job_type, campaign_id, user_id, digest.hex() if digest else ""),
         priority=priority,
+        max_attempts=getattr(config, "sync_max_attempts", None),
         not_before=not_before_value,
         source=_db_job_source(source),
         sanitized_metadata=_safe_metadata(sanitized_metadata, reason="member_resync"),
@@ -786,7 +820,7 @@ def enqueue_member_resync(
 
 
 def enqueued_job_reference(enqueued: Any, requested_job_id: str) -> tuple[str, bool]:
-    """Return ``(job_id, deduplicated)`` from ``sp_patreon_sync_job_enqueue``'s row.
+    """Return ``(job_id, deduplicated)`` from ``sp_patreon_sync_job_enqueue_v3``'s row.
 
     When the request merged into an active job with the same dedupe key, the id of
     THAT job is returned so callers can find it; the requested id was never stored.
@@ -795,32 +829,6 @@ def enqueued_job_reference(enqueued: Any, requested_job_id: str) -> tuple[str, b
     row = _plain_mapping(enqueued)
     job_id = _clean_text(row.get("job_id")) or requested_job_id
     return job_id, str(row.get("job_status") or "") == "deduplicated"
-
-
-async def iter_campaign_member_pages(
-    client: Any,
-    campaign_id: str,
-    *,
-    max_pages: int | None = None,
-) -> AsyncIterator[dict[str, Any]]:
-    """Yield Patreon campaign member pages using ``client.list_campaign_members``."""
-
-    page_cursor: str | None = None
-    seen_cursors: set[str | None] = set()
-    page_count = 0
-    while True:
-        if page_cursor in seen_cursors:
-            raise PatreonSyncError("Patreon campaign pagination loop detected")
-        seen_cursors.add(page_cursor)
-        page_count += 1
-        if max_pages is not None and max_pages > 0 and page_count > max_pages:
-            raise PatreonSyncError("Patreon campaign pagination page cap exceeded")
-        page = await client.list_campaign_members(campaign_id, page_cursor=page_cursor)
-        yield page
-        next_cursor = _clean_text(_plain_mapping(page).get("next_cursor"))
-        if not next_cursor:
-            break
-        page_cursor = next_cursor
 
 
 def classify_and_maybe_persist_member_payload(
@@ -862,7 +870,9 @@ def classify_and_maybe_persist_member_payload(
         now=now,
         source=source,
     )
-    return _copy_member_result(result, persisted=True, persistence_status=persistence_status)
+    return _copy_member_result(
+        result, persisted=persistence_status == "snapshot_upserted", persistence_status=persistence_status
+    )
 
 
 def _copy_member_result(
@@ -888,6 +898,36 @@ def _copy_member_result(
     )
 
 
+def _member_evidence(
+    member: Mapping[str, Any], *, persistence: PatreonMemberPersistenceContext, config: Any,
+    classification: classifier.PatreonClassificationResult,
+) -> dict[str, Any]:
+    identity = build_hashed_member_identity(member, persistence=persistence, config=config)
+    return {
+        "snapshot_id": _new_id("psnap"), "membership_id": identity.membership_id,
+        "observation": {
+            "campaign_id": identity.campaign_db_id, "member_id_hash": identity.member_id_hash,
+            "member_id_fingerprint": identity.member_id_fingerprint,
+            "patreon_user_id_hash": identity.patreon_user_id_hash,
+            "patreon_user_id_fingerprint": identity.patreon_user_id_fingerprint,
+            "status": _membership_status_from_classification(classification),
+        },
+        "patron_status_normalized": _patron_status_normalized(member),
+        "tier_hashes_json": _tier_hashes_json(member, config=config, id_hmac_secret=persistence.id_hmac_secret),
+        "last_charge_status_normalized": _last_charge_status(member),
+        "next_charge_at": _parse_datetime(_member_attribute(member, "next_charge_date")),
+        "payload_hash": _payload_hash({"data": [member]}),
+    }
+
+
+def _absent_evidence(membership_id: str) -> dict[str, Any]:
+    return {
+        "snapshot_id": _new_id("psnap"), "membership_id": membership_id,
+        "payload_hash": hashlib.sha256(f"absent:{membership_id}".encode()).digest(),
+        "patron_status_normalized": "former_patron", "entitlement_status": "former",
+    }
+
+
 def persist_member_classification(
     *,
     patreon_payload: Mapping[str, Any] | Sequence[Any] | None,
@@ -900,12 +940,29 @@ def persist_member_classification(
 ) -> str:
     """Persist a complete classified observation via real Patreon DB wrappers."""
 
-    member = _first_member(patreon_payload)
-    identity = build_hashed_member_identity(member, persistence=persistence, config=config)
+    members = _payload_members(patreon_payload)
+    if not members or not classification_result.is_complete:
+        raise PatreonSyncError("Only complete member observations can be published")
+    if len(members) > 1:
+        if not persistence.all_campaigns or any((persistence.campaign_db_id, persistence.raw_campaign_id,
+                                                 persistence.raw_member_id, persistence.raw_patreon_user_id)):
+            raise PatreonSyncError("Ambiguous Patreon observation set")
+        if len({_extract_relationship_id(m, "user") for m in members}) != 1:
+            raise PatreonSyncError("Patreon observations do not share an owner")
+    selected = classification_result.selected_member_index or 0
+    primary = _member_evidence(members[selected], persistence=persistence, config=config,
+                               classification=classification_result)
+    other = []
+    for index, member in enumerate(members):
+        if index == selected:
+            continue
+        decision = classify_member_payload({"data": [member]}, config=config, now=now, source=source).classification
+        other.append({
+            **_member_evidence(member, persistence=persistence, config=config, classification=decision),
+            "entitlement_status": decision.status, "requires_resync": decision.resync_required,
+        })
+    other.extend(_absent_evidence(mid) for mid in persistence.absent_ids)
     observed_at = _utc_now(now)
-    patron_status = _patron_status_normalized(member)
-    tier_hashes = _tier_hashes_json(member, config=config, id_hmac_secret=persistence.id_hmac_secret)
-    payload_hash = _payload_hash(patreon_payload)
     safe_metadata = _safe_metadata(
         persistence.safe_metadata,
         reasons=list(classification_result.reasons),
@@ -917,35 +974,22 @@ def persist_member_classification(
         observed_unmapped_tiers=classification_result.observed_unmapped_tiers,
     )
 
-    observed = db_module.observe_patreon_membership(
-        membership_id=identity.membership_id,
-        user_id=persistence.user_id,
+    # Resolve the active membership and commit its observation, level and history
+    # together. A stale observer must not even replace the membership row.
+    saved = db_module.upsert_patreon_entitlement_snapshot(
+        expected_version=persistence.observation_version,
+        recovery_job_id=persistence.recovery_job_id,
+        job_id=persistence.job_id,
+        claim_version=persistence.claim_version,
+        worker_id=persistence.worker_id,
+        all_campaigns=persistence.all_campaigns,
+        other_observations=other,
+        level_synced_at=_parse_datetime(classification_result.last_synced_at),
+        history_id=None, current_id=None, user_id=persistence.user_id,
         external_account_id=persistence.external_account_id,
-        campaign_id=identity.campaign_db_id,
-        member_id_hash=identity.member_id_hash,
-        member_id_fingerprint=identity.member_id_fingerprint,
-        patreon_user_id_hash=identity.patreon_user_id_hash,
-        patreon_user_id_fingerprint=identity.patreon_user_id_fingerprint,
-        status=_membership_status_from_classification(classification_result),
-        metadata=safe_metadata,
-    )
-    # The procedure resolves the member's ACTIVE membership row (a relink or a
-    # re-created member uses a new row); the snapshot must reference that row.
-    membership_id = _clean_text(_plain_mapping(observed).get("membership_id")) or identity.membership_id
-    db_module.upsert_patreon_entitlement_snapshot(
-        snapshot_id=_new_id("psnap"),
-        history_id=None,
-        current_id=None,
-        user_id=persistence.user_id,
-        external_account_id=persistence.external_account_id,
-        membership_id=membership_id,
         observed_at=observed_at,
         sync_source=_db_snapshot_source(source),
-        patron_status_normalized=patron_status,
-        tier_hashes_json=tier_hashes,
-        last_charge_status_normalized=_last_charge_status(member),
-        next_charge_at=_parse_datetime(_member_attribute(member, "next_charge_date")),
-        payload_hash=payload_hash,
+        **primary,
         is_complete=classification_result.is_complete,
         requires_resync=classification_result.resync_required,
         entitlement_status=classification_result.status,
@@ -959,7 +1003,10 @@ def persist_member_classification(
         reason=_snapshot_reason(classification_result),
         safe_metadata=safe_metadata,
     )
-    return "snapshot_upserted"
+    outcome = _plain_mapping(saved)
+    if not outcome:
+        raise PatreonSyncError("Missing Patreon snapshot result")
+    return outcome.get("discarded") or "snapshot_upserted"
 
 
 ABSENT_MEMBER_REASON = "member_absent_from_source_of_truth"
@@ -988,7 +1035,13 @@ def persist_absent_membership(
     if not membership_id or not user_id:
         return False
     observed_at = _utc_now(now)
-    db_module.upsert_patreon_entitlement_snapshot(
+    saved = db_module.upsert_patreon_entitlement_snapshot(
+        expected_version=int(row["observation_version"]),
+        job_id=row.get("job_id"),
+        claim_version=row.get("claim_version"),
+        worker_id=row.get("worker_id"),
+        all_campaigns=bool(row.get("all_campaigns")),
+        other_observations=[_absent_evidence(mid) for mid in row.get("absent_ids", ())],
         snapshot_id=_new_id("psnap"),
         history_id=None,
         current_id=None,
@@ -1015,7 +1068,12 @@ def persist_absent_membership(
         reason=ABSENT_MEMBER_REASON,
         safe_metadata={"reason": ABSENT_MEMBER_REASON, "source": "patreon_source_of_truth"},
     )
-    return True
+    outcome = _plain_mapping(saved)
+    if not outcome:
+        raise PatreonSyncError("Missing Patreon absence result")
+    if outcome.get("discarded") == "lost_claim":
+        raise LostClaim()
+    return not outcome.get("discarded")
 
 
 def build_hashed_member_identity(
@@ -1080,13 +1138,6 @@ def _payload_members(payload: Mapping[str, Any] | Sequence[Any] | None) -> list[
     return []
 
 
-def _first_member(payload: Mapping[str, Any] | Sequence[Any] | None) -> Mapping[str, Any] | None:
-    for item in _payload_members(payload):
-        if isinstance(item, Mapping):
-            return item
-    return None
-
-
 def _relationships(member: Mapping[str, Any] | None) -> Mapping[str, Any]:
     rel = _plain_mapping(member).get("relationships")
     return rel if isinstance(rel, Mapping) else {}
@@ -1136,6 +1187,8 @@ def _member_attribute(member: Mapping[str, Any] | None, name: str) -> Any:
 
 
 def _patron_status_normalized(member: Mapping[str, Any] | None) -> str:
+    if _plain_mapping(_plain_mapping(member).get("attributes")).get("patron_status", "") is None:
+        return "none"
     raw = str(_member_attribute(member, "patron_status") or _plain_mapping(member).get("status") or "").strip().lower()
     if raw in {"active", "active_patron"}:
         return "active_patron"
@@ -1225,6 +1278,7 @@ __all__ = [
     "complete_sync_job",
     "db_entitlement_row_to_s2s_response",
     "db_entitlement_row_to_safe_entitlement",
+    "require_entitlement_state",
     "decide_retry_backoff",
     "enqueue_member_resync",
     "enqueued_job_reference",

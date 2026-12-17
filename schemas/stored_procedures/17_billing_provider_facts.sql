@@ -1791,14 +1791,20 @@ BEGIN
     DROP TEMPORARY TABLE IF EXISTS tmp_billing_sync_claim_ids;
     CREATE TEMPORARY TABLE tmp_billing_sync_claim_ids (id VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE=MEMORY;
 
+    -- A job of a group whose sync capability is off is not claimed: it waits, attempts
+    -- untouched, until the group's sync is turned on again. A job without a group is
+    -- claimed so the worker can close it. The subquery takes no locks.
     INSERT INTO tmp_billing_sync_claim_ids (id)
-    SELECT id
-    FROM billing_sync_jobs
-    WHERE (status IN ('pending','retry') AND not_before <= NOW())
-       OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < NOW())
-    ORDER BY priority ASC, created_at ASC
+    SELECT bsj.id
+    FROM billing_sync_jobs bsj
+    WHERE ((bsj.status IN ('pending','retry') AND bsj.not_before <= NOW())
+           OR (bsj.status = 'running' AND bsj.lease_until IS NOT NULL AND bsj.lease_until < NOW()))
+      AND (bsj.billing_group_id IS NULL
+           OR EXISTS (SELECT 1 FROM billing_groups bg
+                      WHERE bg.id = bsj.billing_group_id AND bg.sync_enabled = TRUE))
+    ORDER BY bsj.priority ASC, bsj.created_at ASC
     LIMIT p_limit
-    FOR UPDATE SKIP LOCKED;
+    FOR UPDATE OF bsj SKIP LOCKED;
 
     UPDATE billing_sync_jobs bsj
     JOIN tmp_billing_sync_claim_ids tmp ON tmp.id = bsj.id

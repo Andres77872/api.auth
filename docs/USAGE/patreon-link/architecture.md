@@ -2,7 +2,7 @@
 
 `api.auth` stays the only identity and session authority and adds Patreon as a
 server-owned entitlement source: link, prove, classify, sync, and expose a normalized
-entitlement over S2S. Patreon never authenticates anyone.
+entitlement to the session holder and trusted servers. Patreon never authenticates anyone.
 
 ## Design decisions
 
@@ -13,8 +13,8 @@ entitlement over S2S. Patreon never authenticates anyone.
 | Link authority is an HMAC of the Patreon user id, not the e-mail | Patreon e-mail is mutable and can be hidden. Raw ids stay server-side. |
 | Ownership is proven by an e-mail-loop token | The creator API returns the member's e-mail to the creator; a one-time token sent only there proves the user controls it. A hidden or empty e-mail blocks linking rather than falling back to anything weaker. |
 | Campaign-scoped tier map with priorities | Classification must handle several campaigns and several tiers deterministically instead of hard-coding one campaign. |
-| Webhooks are a fast path; the worker is the source of truth | Patreon webhooks can be partial, retried, duplicated or out of order and carry no delivery id or event time. Full reads correct them. |
-| The companion reads a dedicated S2S contract | Entitlements change after sign-in, so they must not be frozen into JWTs, sessions or `/auth/validate`. |
+| Webhooks request reconciliation against the creator API | Patreon webhooks can be partial, retried, duplicated or out of order and carry no delivery id or event time. Full reads correct them. |
+| Applications read the holder route with a session. Trusted servers may use S2S. | Entitlements change after sign-in. A dedicated read keeps the authorization decision current. |
 | Allow-listed DTOs | A response model can only serialize fields on its allow-list; a forbidden field name fails at start-up. |
 
 ## Components
@@ -30,7 +30,7 @@ entitlement over S2S. Patreon never authenticates anyone.
 │ Browser/SPA │  unlink  ┌──────────────────────┴──────────────────────┐
 │ signed-in   │─────────▶│ api.auth                                    │
 │ consumer    │          │  auth_patreon routes   (link lifecycle)     │
-└─────────────┘          │  patreon_webhooks      (fast path)          │
+└─────────────┘          │  patreon_webhooks      (job queue)          │
                          │  internal_patreon      (S2S read, resync)   │
 ┌─────────────┐  proof   │  admin_patreon         (root dashboard)     │
 │ Member      │◀─────────│  e-mail outbox + worker (proof delivery)    │
@@ -61,12 +61,13 @@ entitlement over S2S. Patreon never authenticates anyone.
    selects; it proves nothing.
 3. If the member's e-mail is present, a proof is created and e-mailed to that address
    through the transactional e-mail outbox.
-4. The user follows the link; the front end posts the token to `link/confirm` from the
-   same signed-in session. The proof is consumed atomically, only for the user who
-   requested it.
-5. The link is created unless the Patreon account is linked to someone else or the user
-   already has a Patreon link. The first entitlement is classified from a fresh read of
-   the member; if that read fails, the entitlement is `pending` and a resync is queued.
+4. The same local user confirms in a recently authenticated session of any
+   project. A single transaction consumes the proof, checks ownership, creates
+   the link, publishes a pending level and records a recovery job.
+5. With one campaign the API can classify after commit. With several campaigns
+   it leaves the full decision to the durable job. The writer rechecks the
+   account and the observation version captured before network I/O. Unlinking
+   invalidates outstanding proofs, jobs and memberships across projects.
 
 Proof tokens are `<lookup_id>.<secret>` (a 12-character lookup id and a 256-bit random
 secret), stored only as an HMAC under
@@ -76,48 +77,47 @@ responses, logs or activity. The proof e-mail uses the `patreon_link_proof` temp
 
 ## Classification
 
-For each linked member the classifier considers every campaign membership:
+One account has one current projection. The worker captures the linked account,
+member references and observation version before fetching any campaign. It reads
+the full set of configured campaigns even for a targeted refresh. Only matching
+members contribute compact evidence. It never selects a winner from a partial
+set of pages.
 
-1. Only `active_patron` (or `active`) memberships can grant.
-2. Only campaigns in the configuration count; a mapped tier in an unconfigured campaign
-   grants nothing.
-3. Each entitled tier is looked up by `(campaign, tier)` in the tier map. Of all active
-   matches, the one with the highest `priority` wins; ties break on `plan_code`,
-   `tier_code` and `tier_name`.
-4. An active member whose tiers are all unmapped gets `pending` with a resync request, and
-   a paid plan already on record is kept meanwhile; nothing is granted from an unmapped
-   tier.
-5. A complete read with no active mapped tier (declined, former, no tier) gives `former`
-   with plan `free`.
-6. A partial read never downgrades: the current entitlement is kept and a resync is
-   requested.
+1. Only `active_patron` or `active` can grant a mapped tier. Among eligible
+   entries choose the maximum priority, then plan code, tier code, name,
+   next renewal value and stable campaign key. Use the winning member for
+   the current projection. An unknown tier grants nothing by itself.
+2. If the highest tier disappears, another eligible membership can take its
+   place immediately. If only unmapped paid tiers remain, publish `pending` or
+   `stale`. Preserve historical information without extending its validity.
+3. A null patron status with an explicitly zero entitlement and zero-cost tier
+   resources represents a free membership. A missing status, incomplete
+   relationships or contradictory paid access aborts the read. A conclusive
+   former or declined membership, or a verified absence, produces `former` and
+   plan `free` when no other eligible membership remains.
+4. Store all evidence for that owner, transitions and the current result in one
+   transaction. Reject an obsolete account, version or job claim. Do not hold
+   database locks over network I/O. The holder, S2S, root and metrics all use
+   the effective projection at the current UTC time.
 
-```text
-Linked member ── campaign A / tier 1 ─┐
-               ├ campaign A / tier 2 ─┼─ tier map ─▶ highest priority ─▶ plan_code, tier_code
-               └ campaign B / tier 7 ─┘
-```
+## Webhook delivery and reconciliation
 
-## Webhook fast path and source of truth
+Verify HMAC-MD5 on the original bytes before parsing. One MySQL transaction
+reserves the delivery hash, resolves the account, advances its observation
+version and queues or merges work. An active tier becomes `pending` while the
+worker verifies the change. A known unlinked subject or unsupported event is
+recorded as ignored. Unresolved member-only notifications can request a sweep.
+Several linked members changing together share the campaign read.
 
-A webhook delivery is verified on its exact raw bytes (HMAC-MD5 with the webhook secret)
-before it is parsed. A local delivery hash over the event, member, campaign and body
-digest makes redeliveries idempotent. For a Patreon user linked to a local account:
+A final duplicate needs no more work. An interrupted or failed receipt can be
+processed again. A `500` requests redelivery if the transaction could not be
+confirmed. `200` does not establish that a new tier has already been published.
 
-- a complete signed member document from a create or update event is applied directly,
-  downgrades included, because it is Patreon's own statement of the member's state;
-- a partial document, a `*:delete` event or an unmapped tier queues a resync of that
-  member instead.
-
-Deliveries for Patreon users linked to nobody are acknowledged and ignored. When
-processing fails after the delivery was recorded, a resync is queued and the delivery is
-still acknowledged, so repeated errors do not make Patreon pause the webhook.
-
-The worker corrects everything else: scheduled full sweeps of every configured campaign,
-queued member and user resyncs, and reconciliation. After a complete sweep, linked
-memberships that Patreon no longer returns become `former`/free; the link stays, so the
-user can pledge again without relinking. Provider errors write nothing, so an outage never
-downgrades anyone; entitlements simply age into `stale`.
+A Redis scheduling key and a unique active job key coordinate replicas. Due
+full sweeps get priority over continuous targeted work. Worker identity,
+claim version and the unexpired MySQL lease protect renewal, publication and
+completion. A fresh request during a running job can schedule one more pass.
+Redis also coordinates the creator API budgets, refresh lock and retry pauses.
 
 ## S2S boundary
 
@@ -126,7 +126,7 @@ Companion ── GET /internal/users/{user_hash}/entitlements
              Authorization: Bearer <PATREON_S2S_BEARER_TOKEN>
                   │ constant-time bearer check; cookies and user tokens ignored
                   ▼
-             current entitlement row ──▶ allow-listed DTO ──▶ companion projection
+             effective account state ──▶ allow-listed DTO ──▶ companion projection
 ```
 
 The companion learns `user_hash` from its own session validation and asks for that user's
@@ -153,7 +153,8 @@ patreon_link_proofs                           hash-only proofs, expiry, attempts
 patreon_campaigns + patreon_tier_map          HMAC mirror of the configured tier map
 patreon_memberships                           member per campaign, HMAC ids
 patreon_member_snapshots (+ _history)         append-only observations
-patreon_entitlements_current                  one normalized projection per user
+patreon_entitlements_current                  versioned level for the current account
+v_patreon_effective_entitlements              shared status, expiry, catalog and membership checks
 patreon_entitlement_history                   every transition, including unlink
 patreon_webhook_deliveries                    idempotency ledger
 patreon_sync_jobs                             resync queue
@@ -174,7 +175,9 @@ link, snapshot, entitlement, webhook or audit history.
 | Root dashboard | `src/routes/admin_patreon.py` |
 | Configuration and readiness | `src/Util/patreon/config.py` |
 | HMACs, proofs, signatures, S2S bearer | `src/Util/patreon/security.py` |
-| Creator API client | `src/Util/patreon/client.py` |
+| Creator API and validated pages | `src/Util/patreon/client.py`, `src/Util/patreon/documents.py` |
+| Shared provider budgets and rotation lock | `src/Util/patreon/outbound.py` |
+| Reconciliation and progress | `src/Util/patreon/reconciliation.py`, `src/Util/patreon/progress.py` |
 | Classification | `src/Util/patreon/classifier.py` |
 | Tier-map mirror | `src/Util/patreon/catalog.py` |
 | Sync helpers and job queue | `src/Util/patreon/sync.py` |
@@ -185,12 +188,13 @@ link, snapshot, entitlement, webhook or audit history.
 
 ## Current limitations
 
-These are gaps in the code, documented so operators do not rely on them:
-
-- A provider failure does not mark entitlements stale: readers compute `stale` from
-  `stale_after`, and the retry is recorded in the sync-job ledger and as
-  `patreon_sync_failed`. The worker heartbeat lives in Redis only (read by
-  `worker.status`); there is no database heartbeat or provider-health table.
-- Sync jobs are always created with `max_attempts` `8`; `PATREON_SYNC_MAX_ATTEMPTS` has
-  no effect.
-- No `EXT_81xx` error code is ever returned.
+- One creator credential family and tier map serve the installation. Each
+  project decides how to use a tier. There is no project-specific benefit,
+  creator selection or login in the Patreon routes.
+- Targeted updates still read the configured campaigns. Limits on pages, time,
+  evidence and provider requests can defer a result. See [operating limits](reference.md#api-sync-and-worker).
+- A worker heartbeat reports liveness. `reconciliation.last_complete_at`
+  reports successful coverage. Redis loss can erase those signals. MySQL
+  retains the claim, account, last observation and history.
+- Verifying a local webhook signature cannot establish that the remote
+  subscription is registered or reachable. Check that separately.

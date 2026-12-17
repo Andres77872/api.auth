@@ -155,7 +155,7 @@ def test_external_account_provider_model_is_widened_for_patreon_without_token_co
         assert not _has_forbidden_column(source, column), f"per-user provider token column is forbidden: {column}"
 
 
-def test_external_account_stored_procedures_accept_patreon_where_generic_but_keep_auto_create_google_only():
+def test_external_account_procedures_reserve_patreon_linking_and_keep_auto_create_google_only():
     source = _read(EXTERNAL_ACCOUNTS_SP_SQL)
     compact = _compact(source)
 
@@ -166,9 +166,11 @@ def test_external_account_stored_procedures_accept_patreon_where_generic_but_kee
         "sp_touch_external_account_last_seen",
     ):
         block = _procedure_block(source, procedure)
-        assert "patreon" in block, f"{procedure} must accept patreon for no-login link authority"
+        assert "patreon" in block, f"{procedure} must handle the Patreon provider"
         assert "google" in block, f"{procedure} must preserve google compatibility"
 
+    assert "patreon requires a verified link proof" in _procedure_block(source, "sp_link_external_account")
+    assert "call sp_patreon_unlink_account" in _procedure_block(source, "sp_unlink_external_account")
     assert "p_provider<>'google'" in compact or "p_provider!='google'" in compact
     auto_create = _procedure_block(source, "sp_create_consumer_user_from_external_account")
     assert "patreon" not in auto_create, "auto-create/login-specific external-account procedure must stay Google-only"
@@ -186,16 +188,20 @@ def test_patreon_schema_sp_trigger_and_rollout_docs_exist_with_required_contract
 
     for procedure in (
         "sp_patreon_proof_create",
-        "sp_patreon_proof_consume",
-        "sp_patreon_link_account",
+        "sp_patreon_proof_consume_v3",
+        "sp_patreon_link_versions_v2",
         "sp_patreon_unlink_account",
-        "sp_patreon_entitlement_snapshot_upsert",
-        "sp_patreon_webhook_delivery_record",
-        "sp_patreon_sync_job_enqueue",
+        "sp_patreon_entitlement_snapshot_upsert_v3",
+        "sp_patreon_webhook_accept",
+        "sp_patreon_sync_job_enqueue_v3",
+        "sp_patreon_sync_job_renew",
         "sp_patreon_get_entitlement_by_user_hash",
         "sp_patreon_retention_purge",
     ):
-        assert procedure in sp_sql, f"missing Patreon stored procedure {procedure}"
+        assert f"create procedure {procedure}(" in sp_sql, f"missing Patreon stored procedure {procedure}"
+
+    assert "create procedure sp_patreon_link_account(" not in sp_sql
+    assert "create or replace view v_patreon_effective_entitlements" in sp_sql
 
     assert "patreon" in trigger_sql
     assert "immutable" in trigger_sql or "signal sqlstate" in trigger_sql
@@ -214,6 +220,32 @@ def test_patreon_terminal_entitlement_triggers_reject_paid_grants_even_if_status
     assert "new.tier_codeisnotnull" in trigger_sql
     assert "new.tier_nameisnotnull" in trigger_sql
     assert "new.entitlement_status<>'active'andnew.plan_code<>'free'andnew.link_statusin('unlinked','revoked')" not in trigger_sql
+
+
+def test_targeted_upgrade_uses_canonical_definitions_and_retires_split_writes():
+    from scripts import schema_sync
+    from scripts.migrations import patreon_link_upgrade as upgrade
+
+    statements = upgrade.canonical_statements()
+    assert all(sql.startswith(("SET NAMES ", "CREATE OR REPLACE VIEW ", "CREATE PROCEDURE ",
+                               "DROP PROCEDURE IF EXISTS ")) for sql in statements)
+    installed = {sql.split("(")[0].split()[-1] for sql in statements if sql.startswith("CREATE PROCEDURE ")}
+    assert installed == upgrade.SHARED | upgrade.PROCEDURES
+    for name, marker in upgrade.GUARDS.items():
+        statement = next(sql for sql in statements if sql.startswith(f"CREATE PROCEDURE {name}("))
+        assert marker in statement
+    assert all(name.startswith("sp_patreon_") for name in upgrade.PROCEDURES)
+    assert upgrade.SHARED == {
+        "sp_link_external_account", "sp_unlink_external_account",
+        "sp_link_external_identity", "sp_unlink_external_identity",
+        "sp_create_consumer_user_from_external_identity",
+    }
+    assert {"sp_patreon_proof_consume", "sp_patreon_link_account", "sp_patreon_membership_observe",
+            "sp_patreon_entitlement_snapshot_upsert"} <= upgrade.REPLACED
+    for label, ddl in schema_sync.PATREON_COLUMN_PATCHES:
+        table, field = label.split(".")
+        assert field in _table_block(_read(PATREON_TABLES_SQL), table)
+        assert dict(schema_sync.COLUMN_PATCHES)[label] == ddl
 
 
 def test_no_per_user_patreon_token_columns_in_link_membership_or_entitlement_tables():

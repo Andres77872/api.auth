@@ -68,6 +68,7 @@ resolve_user_project = db_billing.resolve_user_project
 resolve_user_billing_group = db_billing.resolve_user_billing_group
 resolve_event_scope = db_billing.resolve_event_scope
 get_billing_group_by_hash = db_billing.get_billing_group_by_hash
+get_billing_group_operational_credentials = db_billing.get_billing_group_operational_credentials
 enqueue_sync_job = billing_sync.enqueue_sync_job
 classify_stripe_event = stripe_classifier.classify_stripe_event
 build_verified_provider_event = stripe_webhook_adapter.build_verified_provider_event
@@ -779,6 +780,17 @@ async def _resolve_event_scope(
     return scope, lookup
 
 
+async def _group_sync_enabled(billing_group_id: str) -> bool:
+    """Whether the group's own ``sync_enabled`` capability is on; fail-closed on any miss."""
+
+    try:
+        row = await _maybe_await(get_billing_group_operational_credentials(id=billing_group_id))
+    except Exception as exc:
+        logger.debug("Billing group sync capability unavailable: %s", type(exc).__name__)
+        return False
+    return _truthy(_plain_mapping(row).get("sync_enabled"))
+
+
 async def _enqueue_resync_for_event(
     *,
     event: VerifiedProviderEvent,
@@ -807,10 +819,10 @@ async def _enqueue_resync_for_event(
             job_type = billing_sync.JOB_TYPE_WEBHOOK_RESYNC
     try:
         billing_config = load_billing_config()
-        if not (billing_config.sync_enabled or load_stripe_config().sync_enabled):
-            # The worker completes jobs without running them while sync is off, so a job
-            # queued now would repair nothing.
-            logger.debug("Stripe webhook resync skipped: billing sync is disabled")
+        if not (billing_config.billing_enabled and await _group_sync_enabled(billing_group_id)):
+            # A group's jobs wait unrun while its sync is off, so a job queued now would
+            # repair nothing until then; Stripe retrying the event is the repair.
+            logger.debug("Stripe webhook resync skipped: billing sync is off for the group")
             return False
         secret = billing_config.id_hmac_secret
         if not secret:
@@ -1412,8 +1424,8 @@ async def _process_event(
         **_WEBHOOK_RESPONSES,
         503: {
             "description": (
-                "`{\"success\": false, \"message\": \"Webhook unavailable.\"}`: `BILLING_ENABLED` or "
-                "`STRIPE_WEBHOOKS_ENABLED` is off, `BILLING_ID_HMAC_SECRET` is not set, or the group is unknown, "
+                "`{\"success\": false, \"message\": \"Webhook unavailable.\"}`: `BILLING_ENABLED` is off, "
+                "`BILLING_ID_HMAC_SECRET` is not set, or the group is unknown, "
                 "not `active`, has its `webhooks_enabled` capability off, has inactive credentials, or has no usable "
                 "webhook secret. Unknown, disabled, and unconfigured groups are indistinguishable. Also returned "
                 "when ownership could not be checked, and while an earlier delivery of the same event is still "
@@ -1461,9 +1473,9 @@ async def receive_stripe_webhook_for_group(
 
     **Failures:** when a purchase cannot be written the answer is `500` and Stripe retries.
     When a subscription cannot be read from Stripe or written, a sync job reads it again
-    and the answer is `200`; if the job cannot be queued, or billing sync is off, the
-    answer is `500`. A purchase never moves backwards: a late `paid` event does not replace
-    a refund or a dispute.
+    and the answer is `200`; if the job cannot be queued, or the group has its
+    `sync_enabled` capability off, the answer is `500`. A purchase never moves backwards:
+    a late `paid` event does not replace a refund or a dispute.
     \f
     The group is taken from the URL, so its own webhook signing secret is selected
     deterministically (single-attempt, constant-time verification — no trial-verify).
@@ -1473,7 +1485,8 @@ async def receive_stripe_webhook_for_group(
     signature = request.headers.get(constants.STRIPE_WEBHOOK_SIGNATURE_HEADER)
     stripe_config = load_stripe_config()
 
-    if not (getattr(stripe_config, "billing_enabled", False) and getattr(stripe_config, "webhooks_enabled", False)):
+    # BILLING_ENABLED is the only global switch; the group's webhooks capability is checked below.
+    if not getattr(stripe_config, "billing_enabled", False):
         return _webhook_json_response(status_code=503, message=_GENERIC_UNAVAILABLE_MESSAGE)
 
     hmac_secret = _event_hmac_secret()

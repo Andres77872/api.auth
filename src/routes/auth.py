@@ -69,6 +69,7 @@ from src.Util.db.db_users import check_admin_multi_project_access, get_admin_pro
 from src.Util.auth_flow import require_recent_reauthentication, resolve_target_project
 from src.Util.session_issue import (
     project_is_auth_accessible as _project_is_auth_accessible,
+    record_sign_in as _record_sign_in,
     set_token_pair_cookies as _set_token_pair_cookies,
 )
 from src.Util.auth_cleanup import cleanup_committed_auth
@@ -1154,6 +1155,7 @@ async def login(
             remember_me=remember_me,
         )
         _set_token_pair_cookies(response, token_pair)
+        _record_sign_in(user_record.id)
 
         # Even for root we still expose list of projects for UI convenience
         accessible_projects = get_user_accessible_projects(user_record.id)
@@ -1223,6 +1225,7 @@ async def login(
             remember_me=remember_me,
         )
         _set_token_pair_cookies(response, token_pair)
+        _record_sign_in(user_record.id)
 
         return LoginResponse(
             success=True,
@@ -1307,6 +1310,7 @@ async def login(
         remember_me=remember_me,
     )
     _set_token_pair_cookies(response, token_pair)
+    _record_sign_in(user_record.id)
 
     from src.Util.session_plan import resolve_session_plan
     login_plan = resolve_session_plan(user_record.id, target_project.id)
@@ -1401,6 +1405,7 @@ async def platform_login(
         remember_me=remember_me,
     )
     _set_token_pair_cookies(response, token_pair)
+    _record_sign_in(user_record.id)
 
     return LoginResponse(
         success=True,
@@ -1571,7 +1576,7 @@ def _register_password_job(username: str, password: str, user_group_hash: str):
 @router.get("/validate", response_model=ValidateSessionResponse)
 @log_and_handle_errors(
     operation_name="validate_session",
-    activity_type=ActivityType.USER_LOGIN,
+    activity_type=None,  # Read-only session check: it writes no activity row.
     log_success=False
 )
 async def validate_user_session(
@@ -1826,7 +1831,9 @@ async def logout(
 @router.post("/refresh", response_model=LoginResponse)
 @log_and_handle_errors(
     operation_name="refresh_token",
-    activity_type=ActivityType.USER_LOGIN,
+    # No access token, so no user context to write an activity row with. The API audit log
+    # keeps failed refreshes (a 401 under /auth/ is a security event).
+    activity_type=None,
     log_success=False
 )
 async def refresh_token(
@@ -1882,7 +1889,9 @@ async def refresh_token(
 @router.post("/switch-project", response_model=SwitchProjectResponse)
 @log_and_handle_errors(
     operation_name="switch_project",
-    activity_type=ActivityType.USER_LOGIN,
+    # A refused switch is logged as project_switch_failed. The row has no affected project:
+    # a switch spans two projects, so only root reads it.
+    activity_type=ActivityType.PROJECT_SWITCHED,
     log_success=True
 )
 async def switch_project(

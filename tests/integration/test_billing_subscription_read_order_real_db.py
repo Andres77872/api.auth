@@ -313,7 +313,6 @@ def webhook(scopes, monkeypatch, real_db_conn):  # noqa: F811
 
     scope = scopes[0]
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
     monkeypatch.setattr(stripe_webhooks, "get_billing_group_by_hash",
                         lambda **_: {"id": scope["group"], "status": "active", "webhooks_enabled": True})
     monkeypatch.setattr(stripe_webhooks, "get_stripe_account_secrets_for_group",

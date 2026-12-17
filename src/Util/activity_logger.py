@@ -41,7 +41,10 @@ _request_context: ContextVar[Dict[str, Any]] = ContextVar('request_context', def
 class ActivityType(Enum):
     """Enum for different types of activities"""
     USER_LOGIN = "user_login"
+    USER_LOGIN_FAILED = "user_login_failed"
     USER_LOGOUT = "user_logout"
+    PROJECT_SWITCHED = "project_switched"
+    PROJECT_SWITCH_FAILED = "project_switch_failed"
     USER_REGISTRATION = "user_registration"
     USER_UPDATE = "user_update"
     USER_STATUS_CHANGE = "user_status_change"
@@ -165,6 +168,13 @@ EMAIL_ACTIVITY_CATALOG_RANGE = {
 
 PASSWORD_RECOVERY_ACTIVITY_CATALOG_RANGE = {
     "act-cat-063": ActivityType.PASSWORD_CHANGED.value,
+}
+
+# POST /auth/switch-project. act-cat-064..074 still hold the retired google_oauth_* rows
+# (inactive, kept for history), so these continue after the OAuth range.
+PROJECT_SWITCH_ACTIVITY_CATALOG_RANGE = {
+    "act-cat-128": ActivityType.PROJECT_SWITCHED.value,
+    "act-cat-129": ActivityType.PROJECT_SWITCH_FAILED.value,
 }
 
 

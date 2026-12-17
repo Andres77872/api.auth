@@ -1,14 +1,14 @@
 # Patreon Link Runbook
 
-Operational runbook for Patreon account linking, creator-token access, webhooks, tier-map seeding, source-of-truth resync, Magic Worlds S2S entitlement reads, retention, incident response, rollout, and non-destructive rollback.
+Operational runbook for Patreon account linking, creator-token access, webhooks, tier-map seeding, source-of-truth resync, session and optional S2S entitlement reads, retention, incident response, rollout, and non-destructive rollback.
 
-This runbook includes the Phase 11 deployment-order and rollback-readiness checklist. It is intentionally non-destructive: rollout enables one narrow behavior at a time, and rollback disables behavior without deleting Patreon link, snapshot, webhook, proof, unlink, audit, or activity history.
+Use the deployment order and non-destructive rollback below. Keep proof, account, webhook and observation evidence through the change.
 
 ## Scope and Safety Rules
 
 - Patreon is **entitlement/link only**. It is not a local login provider, must not issue local sessions, and must not mutate JWTs, refresh-token state, cookies, API keys, or `/auth/validate`.
 - `api.auth` owns Patreon link authority, proof lifecycle, webhook verification, source-of-truth resync, normalized snapshots, entitlement classification, retention, and redacted audit/activity evidence.
-- Magic Worlds is a companion consumer: it calls api.auth S2S entitlement endpoints and receives only normalized allow-listed fields.
+- Applications validate the session and expected project, then read `GET /auth/patreon/link/status` with the same bearer. The optional S2S credential is global and belongs only on trusted backends.
 - The feature is disabled by default. Enable only the narrow switch required for the current rollout step.
 - Never paste real Patreon IDs, real campaign/tier IDs, real member emails, real tokens, raw secrets, raw webhook payloads, signatures, HMAC hashes, hash prefixes, fingerprints, or audit rows into this runbook, tickets, logs, docs, or chat.
 
@@ -16,7 +16,7 @@ This runbook includes the Phase 11 deployment-order and rollback-readiness check
 
 Primary switches:
 
-- `PATREON_LINKING_ENABLED=false` — disables new user link/proof/unlink behavior.
+- `PATREON_LINKING_ENABLED=false` — disables proof requests and confirmations. Status and unlink remain available.
 - `PATREON_WEBHOOKS_ENABLED=false` — disables webhook processing behavior.
 - `PATREON_SYNC_ENABLED=false` — disables scheduled/source-of-truth provider sync work.
 - `PATREON_S2S_ENTITLEMENT_ENABLED=false` — disables companion S2S entitlement reads.
@@ -26,10 +26,60 @@ Secondary switches:
 - `PATREON_CREATOR_TOKEN_REFRESH_ENABLED=false` — disables automatic creator-token refresh/persistence.
 - `PATREON_RAW_PAYLOAD_CAPTURE_ENABLED=false` — keeps raw payload quarantine disabled; this should be the normal state.
 - Ingress controls can block `/webhooks/patreon` during incidents.
-- Stop `src/workers/patreon_sync_worker.py` to pause sync jobs.
-- Disable Magic Worlds S2S consumption in the companion service if api.auth needs isolation.
+- Drain the worker through the deployment manager. The combined entrypoint waits on any child, so killing the worker can stop the API too.
+- Suspend internal reads in trusted consumers if the service needs isolation.
 
 Do not use destructive schema rollback after live Patreon data exists.
+
+## Existing installations with the original Patreon schema
+
+Coordinate a maintenance window for the API and all workers. This upgrade
+replaces procedure signatures. Stop old writers, including generic external
+account mutations, webhooks and administrative retries. Disabling new links
+alone does not stop those paths. Save the prior definitions and confirm a
+recovery plan before applying DDL.
+
+Use the schema operator's existing connection settings. An account that can
+run the API may lack permission to replace routines owned by another definer.
+Review the preflight output and resolve ownership with the operator before
+applying. Do not elevate the normal application user.
+
+```bash
+python scripts/migrations/patreon_link_upgrade.py --env-file .env --dry-run
+python scripts/migrations/patreon_link_upgrade.py --env-file .env --apply --backup-dir ".migration-backups/patreon-$(date -u +%Y%m%dT%H%M%SZ)"
+python scripts/migrations/patreon_link_upgrade.py --env-file .env --verify
+python scripts/migrations/patreon_repair.py --env-file .env --dry-run
+```
+
+The operator creates a new private directory with DDL and a SHA-256 manifest.
+Keep a separate recoverable database backup. The targeted upgrade requires the
+OAuth namespace and catalog. It adds `observation_version`,
+`expected_external_account_id` and `claim_version`, installs the effective
+view and 18 procedures including five shared guards, and removes incompatible
+signatures. It checks a named maintenance lock and rejects active reservations.
+MySQL can commit partway through DDL. After an interruption, keep all writers
+drained and replay the compatible upgrade with a fresh backup directory.
+A general billing or schema refresh is unnecessary.
+
+Review `before` and `actions` in the read-only report. A missing projection
+can be rebuilt as pending only for an existing linked account. Obsolete jobs,
+orphan levels, detached memberships and proofs predating closure can be
+retired. A spent retry budget stays spent. Investigate quarantined owners
+separately. Once the proposed changes are understood, run the bounded
+repair and check that the second preview has no actions.
+
+```bash
+python scripts/migrations/patreon_repair.py --env-file .env --apply
+python scripts/migrations/patreon_repair.py --env-file .env --dry-run
+python scripts/migrations/patreon_link_upgrade.py --env-file .env --verify
+```
+
+Check the effective view using the normal application connection. Confirm
+terminal links expose no tier or dates. Handle `past_freshness` by fetching
+new evidence. Never extend timestamps as a repair. Reapply a **compatible**
+set of routines and its matching code during rollback. The DDL backup is for
+inspection and recovery rehearsal, not permission to restore obsolete writers
+over newer links, closures or token rotations.
 
 ## Prerequisites
 
@@ -74,9 +124,9 @@ PATREON_PROVIDER_TOKEN_ENCRYPTION_KEY
 PATREON_PROVIDER_TOKEN_ENCRYPTION_KEY_ID
 ```
 
-`PATREON_WEBHOOK_ID` is inventory only: the loader parses it, but no code path
-reads the parsed value, so setting it has no runtime effect today. Webhook
-verification uses `PATREON_WEBHOOK_SECRET`.
+`PATREON_WEBHOOK_ID` is optional inventory. Health reports only whether
+it is present. The receiver verifies signatures using `PATREON_WEBHOOK_SECRET`.
+Confirm the actual target and events in the creator account.
 
 Tier-map keys:
 
@@ -87,7 +137,7 @@ PATREON_TIER_MAP_FILE
 PATREON_CAMPAIGN_IDS
 ```
 
-Use `PATREON_CAMPAIGN_TIER_MAP`, `PATREON_TIER_MAP_JSON`, or `PATREON_TIER_MAP_FILE` as the production source of truth for raw campaign/tier IDs and normalized plan/tier codes. `PATREON_CAMPAIGN_IDS` is only an optional server-only allow-list for campaign discovery/sweeps; it does not replace the tier map and does not make entitlement projection ready by itself.
+Use `PATREON_CAMPAIGN_TIER_MAP`, `PATREON_TIER_MAP_JSON`, or `PATREON_TIER_MAP_FILE` as the production source of truth for raw campaign/tier IDs and normalized plan/tier codes. `PATREON_CAMPAIGN_IDS` adds campaigns to discovery and sweeps; it does not replace the tier map and does not make entitlement projection ready by itself.
 
 Retention defaults:
 
@@ -118,12 +168,19 @@ Storage rules:
 - Store creator access/refresh token material only in server-side secret management or the optional encrypted global provider-token state.
 - Never store creator tokens in `user_external_accounts`, user rows, membership rows, audit rows, activity details, browser-visible responses, or S2S DTOs.
 - Never store per-user Patreon access or refresh tokens. This integration is creator-owned, not member OAuth.
+- Keep the encryption key and its version available after a restart. Once a
+  rotated pair exists, the process must be able to decrypt both values. A
+  storage failure, incomplete pair, swapped token types or mismatched key
+  version blocks provider calls. Repair access to the latest encrypted state
+  before retrying. A previous environment file may contain spent credentials.
 
 Rotation/refresh checklist:
 
 1. Prepare new creator token material in secret management.
 2. If automatic refresh is enabled, verify `PATREON_CREATOR_REFRESH_TOKEN`, `PATREON_CLIENT_ID`, `PATREON_CLIENT_SECRET`, `PATREON_PROVIDER_TOKEN_ENCRYPTION_KEY`, and `PATREON_PROVIDER_TOKEN_ENCRYPTION_KEY_ID` are present by key name only.
-3. Deploy/reload api.auth workers with the new secret version.
+3. Coordinate the deployment of matching key versions and encrypted state
+   across replicas. Changing the environment alone cannot replace a stored
+   pair. Stop rotations during any authorized re-encryption or rebootstrap.
 4. Check `components.patreon.creator_token.status`, `configured`, `degraded`, `expires_at`, `refreshed_at`, and `rotated_at`.
 5. Run a controlled resync after token health is healthy.
 6. Revoke old token material only after validation passes.
@@ -145,7 +202,7 @@ Required posture:
 - Verify `X-Patreon-Signature` with HMAC-MD5 over exact raw request bytes before JSON parsing.
 - Reject invalid signatures before any mutation.
 - Keep raw body excluded from unsafe audit capture.
-- Treat webhooks as fast path. Scheduled/manual resync is source of truth.
+- Start the worker before accepting notifications. A successful receipt confirms a durable decision. Only the subsequent read can grant a changed tier.
 
 Validation:
 
@@ -181,7 +238,7 @@ Operational rules:
 - `PATREON_ID_HMAC_SECRET` is required for stable campaign/member/tier HMACs.
 - Validate ambiguity before enabling entitlement projection.
 - Unknown active tiers must fail safe and produce `patreon_tier_map_miss` / `act-cat-087`.
-- Do not expose raw Patreon campaign or tier IDs to Magic Worlds or the browser.
+- Do not expose raw Patreon campaign or tier IDs to a project or browser.
 
 Fixture names such as `magic_worlds_plus`, `artisan`, `pro`, `campaign-mw-alpha`, and `tier-mw-alpha-artisan` are synthetic fixtures, not production values.
 
@@ -206,15 +263,23 @@ Inspect the Patreon component only for non-secret posture:
 - `tier_map` — configured entries, 24h miss count, and `healthy`/`degraded`/`not_ready`.
 - `proof_delivery` — aggregate proof email delivery status.
 - `s2s` — enablement, ready status, S2S rate counters.
-- `worker` — sync worker heartbeat and latest safe counters.
+- `worker` — sync worker heartbeat and latest safe counters. Check process activity independently of coverage.
+- `reconciliation` — last complete sweep and last attempt, pages, members, duration, campaign count and UTC daily errors. Investigate a missing success or an age greater than the configured interval plus jitter and sweep duration.
+- `snapshots.divergent_count` — stored levels contradicted by the effective reading. Inspect `linked_without_projection_count` separately and use the dry-run report.
+- `sync_queue.oldest_ready_age_seconds` — time since eligible work became due. Investigate delays beyond one lease, expired leases and exhausted jobs. Delayed retries are excluded.
 - `sync_queue` — pending/running/retry jobs and failed jobs in the last 24 hours, plus retention status.
 - `database_clock` — the DB session's offset from UTC. Patreon SQL compares `NOW()` with UTC times written by the application, so any offset skews proof expiry, staleness and every time window; a non-zero offset adds `db_session_timezone_not_utc` to `readiness.degraded`. Run MySQL (or the connection) in UTC.
 
 Disabled Patreon should not degrade unrelated local authentication health. Enabled but not-ready/degraded Patreon should be visible as a separate component.
 
+A completed sweep covers one creator, the configured campaigns and their
+tier map. A changed mapping needs fresh coverage. Redis expiry or loss of
+this signal calls for a verified new scan. Keep shared budget and rotation
+locks intact through worker restarts.
+
 ## Resync Operations
 
-Resync is the final correction path for entitlement. Webhooks are fast path only.
+A webhook requests reconciliation against the current provider state. A queued request requires a working sync process.
 
 Manual S2S resync enqueue:
 
@@ -308,7 +373,7 @@ Rules:
 ### Companion S2S failures
 
 1. Check `PATREON_S2S_ENTITLEMENT_ENABLED` and `PATREON_S2S_BEARER_TOKEN` presence by key name only.
-2. Confirm Magic Worlds is using dedicated bearer auth, not browser cookies or `/auth/validate` entitlement fields.
+2. Confirm the trusted service uses the dedicated bearer. A user session must use the holder route.
 3. Check S2S rate counters.
 4. Confirm response DTO contains only normalized allow-listed fields.
 
@@ -341,27 +406,61 @@ Never use retention purge to erase live link/snapshot/unlink history or audit ev
 
 ## Deployment Order
 
-Run these steps in order. Do not enable broad production exposure until static no-login checks, S2S safe-field checks, webhook verification checks, sync/retention checks, and rollback rehearsal pass.
+1. Verify normal login, project switching and session renewal. Drain writers
+   and follow the installation or upgrade procedure above. Inspect all
+   integrity counts and rehearse recovery on a separate copy.
+2. Configure one creator and the approved tier map consistently on every
+   replica. Keep raw capture off. Start the compatible worker with
+   `PATREON_SYNC_ENABLED=true`. Verify the first complete sweep before
+   enabling deferred changes. Confirm pending work survives a restart.
+3. Check the session reader and, if required, S2S. An unknown hash receives
+   a neutral free result. A technical read failure is `503`. A project
+   must verify its own session and apply its own benefit policy.
+4. Verify signed fixtures, duplicate handling and recovery after a forced
+   enqueue failure. Enable the receiver, register the approved HTTPS target
+   and test delivery. Never expose a development mailbox or loopback API to
+   register a webhook.
+5. Enable proof delivery and linking. Restrict the pilot through the
+   participating applications. The server switches affect all projects.
+   Test an e-mail return from A, confirmation in B, a control account,
+   a membership change and global unlink. Verify no new local session.
+6. Expand only after measuring actual mail delivery, event receipt and a
+   successful later observation. Local Mailpit and signed fixtures cover
+   behavior in development. Keep external acceptance separate.
 
-1. **Deploy disabled**: deploy api.auth code, additive schema, docs, worker artifact, and health metrics with every primary Patreon flag disabled: `PATREON_LINKING_ENABLED=false`, `PATREON_WEBHOOKS_ENABLED=false`, `PATREON_SYNC_ENABLED=false`, and `PATREON_S2S_ENTITLEMENT_ENABLED=false`.
-2. **Validate disabled/not-ready health**: confirm `/system/health` reports Patreon as `disabled` or `not_ready` in the Patreon component only. Existing local auth, Google OAuth, sessions, refresh, and `/auth/validate` must remain unaffected and must not receive Patreon entitlement fields.
-3. **Seed and validate tier map**: configure server-only creator credentials, HMAC peppers, S2S token material, webhook secret, and campaign/tier map inputs by key name only. Dry-run and then seed the tier map with `scripts/migrations/patreon_tier_map_seed.py`; validate ambiguity/unknown-tier behavior without printing raw campaign IDs, tier IDs, member IDs, hashes, fingerprints, tokens, or secrets.
-4. **Enable S2S for no linked users**: set only `PATREON_S2S_ENTITLEMENT_ENABLED=true` in a controlled environment. Verify Magic Worlds S2S reads use the dedicated bearer credential, not browser cookies, sessions, or `/auth/validate`, and that users with no current Patreon entitlement row receive a safe free/no-Patreon normalized response.
-5. **Enable test linking**: set `PATREON_LINKING_ENABLED=true` only for a controlled test account or constrained rollout cohort. Complete the email-loop proof path, confirm no local session/token/API key is issued by Patreon proof, and verify status responses expose only normalized link/entitlement fields.
-6. **Register webhook while processing stays disabled**: register `POST /webhooks/patreon` with Patreon using only allowed member/pledge events. Keep `PATREON_WEBHOOKS_ENABLED=false` until signed sanitized fixtures or explicitly approved live smoke prove exact raw-body HMAC-MD5 verification and invalid-signature rejection.
-7. **Enable webhooks**: set `PATREON_WEBHOOKS_ENABLED=true` only after receiver health, signature validation, idempotent replay behavior, and redacted activity/audit evidence are confirmed. Treat webhooks as a fast path; scheduled/manual resync remains the source of truth.
-8. **Enable scheduled sync last**: set `PATREON_SYNC_ENABLED=true` and start `src/workers/patreon_sync_worker.py` only after creator-token health, tier-map validation, webhook behavior, S2S contract checks, rate-limit settings, and rollback drill evidence are acceptable. Confirm provider 429/outage/token failures mark snapshots stale/degraded instead of destructive downgrade.
+### Verify a pilot
 
-At every step, keep Patreon entitlement/link only. Do not add Patreon login routes, do not issue local sessions from Patreon proof/webhooks/API reads, do not mutate JWTs or refresh-token state, and do not expose raw Patreon internals to Magic Worlds or browser-visible responses.
+```bash
+.venv/bin/python -m scripts.patreon_pilot --provider
+```
+
+The provider check reads the configured campaigns and prints counts only.
+It fails for an invalid page or missing mappings. It does not create links.
+For a controlled, already linked test account, configure
+`PATREON_LIVE_API_BASE_URL`, `PATREON_LIVE_TEST_USER_HASH`,
+`PATREON_EXPECTED_TIER_CODE` and the dedicated S2S bearer privately.
+Use an approved HTTPS authentication origin or HTTP on loopback only.
+
+```bash
+RUN_PATREON_E2E=1 .venv/bin/python -m scripts.patreon_pilot --resync
+```
+
+The check compares the previous observation, a durable `202 queued` receipt
+and a subsequent `linked/active` read with the expected tier, a newer UTC
+timestamp and unexpired freshness. It waits up to three minutes for that
+change. Separately verify the real e-mail, membership change, signed event
+and global closure. Record only aggregate evidence.
 
 ## Non-Destructive Rollback
 
-Preferred rollback disables behavior and preserves evidence:
+Keep the effective reader available and preserve evidence. The backup
+directory contains previous DDL, which can include obsolete signatures.
+Never reinstall a writer that lacks owner, version or lease checks.
 
 1. **Flip kill switches closed**: set `PATREON_LINKING_ENABLED=false`, `PATREON_WEBHOOKS_ENABLED=false`, `PATREON_SYNC_ENABLED=false`, and `PATREON_S2S_ENTITLEMENT_ENABLED=false`. Keep `PATREON_RAW_PAYLOAD_CAPTURE_ENABLED=false` unless an approved incident process explicitly requires bounded quarantine.
 2. **Disable ingress/webhook intake**: block `/webhooks/patreon` at ingress and/or rotate/revoke the Patreon webhook secret. Invalid or paused deliveries must not mutate entitlement state, and received delivery/snapshot evidence remains preserved.
 3. **Stop sync execution**: stop `src/workers/patreon_sync_worker.py` and any scheduler/one-shot job that can claim Patreon sync, retention, manual resync, creator-token refresh, or full-campaign sweep work.
-4. **Disable companion consumption**: disable Magic Worlds S2S entitlement pulls and any companion cache refresh that depends on `GET /internal/users/{user_hash}/entitlements`; Magic Worlds should fall back to existing local membership behavior without reading Patreon entitlement from api.auth.
+4. **Pause benefit decisions.** Stop affected consumers from making new grants. A temporary error must not be persisted as an unlink.
 5. **Clear only Patreon Redis namespaces when approved**: remove Patreon proof/rate/dedupe/sync lock keys only if immediate cleanup is required in local/test or approved incident response. Never clear local auth session, refresh-token, user-session, or unrelated Redis namespaces as part of Patreon rollback.
 6. **Preserve additive schema and history**: leave Patreon schema, link rows, current snapshots, entitlement history, webhook delivery history, proof rows within retention policy, unlink history, audit evidence, and activity rows intact once live data exists. Destructive schema rollback is refused unless preflight/dev checks prove no Patreon data or evidence exists.
 

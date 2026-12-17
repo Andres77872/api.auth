@@ -63,7 +63,11 @@ END$$
 DROP PROCEDURE IF EXISTS sp_update_last_login$$
 CREATE PROCEDURE sp_update_last_login(IN p_user_id VARCHAR(64))
 BEGIN
-    UPDATE users SET last_login = NOW() WHERE id = p_user_id;
+    -- Called after every successful sign-in. Skipping a row that already holds this
+    -- second keeps UPDATE triggers from firing on an update that changes nothing.
+    UPDATE users SET last_login = NOW()
+    WHERE id = p_user_id
+      AND NOT (last_login <=> NOW());
 END$$
 
 -- ===================================================================================

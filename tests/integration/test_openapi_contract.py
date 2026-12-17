@@ -119,3 +119,23 @@ def test_retired_routes_are_absent(app):
     schema = _schema(app)
     assert "/webhooks/stripe" not in schema["paths"]
     assert not any(path.startswith("/auth/google/") for path in schema["paths"])
+
+
+def test_patreon_documents_holder_access_freshness_and_durable_webhooks(app):
+    schema = _schema(app)
+    paths = schema["paths"]
+    groups = {group["name"]: group["tags"] for group in schema["x-tagGroups"]}
+    assert "Patreon Link" in groups["Integrations"]
+    holder = paths["/auth/patreon/link/status"]["get"]
+    assert {"200", "401", "429", "503"} <= holder["responses"].keys()
+    assert "historical tier" in holder["description"]
+    for path in ("/auth/patreon/link/request", "/auth/patreon/link/confirm", "/auth/patreon/link"):
+        method = "delete" if path.endswith("/link") else "post"
+        assert "AUTH_1008" in paths[path][method]["responses"]["401"]["description"]
+    webhook = paths["/webhooks/patreon"]["post"]
+    assert {"200", "401", "429", "500", "503"} <= webhook["responses"].keys()
+    assert "only after persisting" in webhook["description"]
+    health = paths["/admin/patreon/status"]["get"]
+    assert "last_complete_at" in health["description"] and "reconciliation" in health["description"]
+    assert {"401", "403"} <= health["responses"].keys()
+    assert "503" in paths["/internal/users/{user_hash}/entitlements"]["get"]["responses"]

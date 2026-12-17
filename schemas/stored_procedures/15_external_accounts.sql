@@ -1,9 +1,9 @@
 -- ===================================================================================
 -- External Account Stored Procedures
 -- ===================================================================================
--- Consumer external-account identity lifecycle. Generic link/unlink/get/touch
--- procedures accept Google and Patreon provider subjects represented as HMACs and
--- masked snapshots from application code. Google-only auto-create/login procedures
+-- Consumer external-account identity lifecycle. Patreon link creation requires
+-- the dedicated proof transaction. Generic unlink delegates to the same global
+-- close operation as the consumer API. Google-only auto-create/login procedures
 -- remain Google-only because Patreon is entitlement/link authority only and never a
 -- local session issuer. Provider token material is never persisted here.
 -- ===================================================================================
@@ -69,7 +69,7 @@ BEGIN
 END$$
 
 -- ===================================================================================
--- Link a Google or Patreon external account to an existing active consumer.
+-- Link a Google account. Patreon creation requires the dedicated proof transaction.
 -- ===================================================================================
 DROP PROCEDURE IF EXISTS sp_link_external_account$$
 CREATE PROCEDURE sp_link_external_account(
@@ -107,6 +107,10 @@ BEGIN
 
     IF p_provider_sub_fingerprint IS NULL OR CHAR_LENGTH(p_provider_sub_fingerprint) <> 12 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'External account fingerprint must be 12 characters';
+    END IF;
+
+    IF p_provider = 'patreon' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Patreon requires a verified link proof';
     END IF;
 
     START TRANSACTION;
@@ -199,9 +203,14 @@ CREATE PROCEDURE sp_unlink_external_account(
     IN p_unlinked_by VARCHAR(64),
     IN p_reason VARCHAR(64)
 )
-BEGIN
+unlink_account: BEGIN
     IF p_provider NOT IN ('google','patreon') THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unsupported external account provider';
+    END IF;
+
+    IF p_provider = 'patreon' THEN
+        CALL sp_patreon_unlink_account(p_user_id, p_unlinked_by, p_reason, NULL);
+        LEAVE unlink_account;
     END IF;
 
     UPDATE user_external_accounts

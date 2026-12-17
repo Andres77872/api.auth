@@ -35,12 +35,16 @@ End-to-end cases chaining several calls. Request fields and bodies are in
    `200` with `link_status: linked` and the entitlement (`patreon_linked`). If the
    Patreon read right after linking fails, the entitlement is `pending` and a resync is
    queued.
-4. The companion reads the entitlement server-to-server:
+4. A second project validates its own session for the same holder and reads
+   the shared state.
 
    ```bash
-   curl "$AUTH/internal/users/$USER_HASH/entitlements" \
-     -H "Authorization: Bearer $S2S_TOKEN"
+   curl "$AUTH/auth/patreon/link/status" \
+     -H "Authorization: Bearer $SECOND_PROJECT_ACCESS_TOKEN"
    ```
+
+   Both projects see the same tier. Each backend recognizes its own set of
+   levels. The S2S switch may remain off throughout this flow.
 
 If the recent-authentication window runs out between steps 2 and 3, confirm answers
 `401` `AUTH_1008`; the user reauthenticates and posts the same token again while it is
@@ -64,40 +68,40 @@ Patreon login. The link cannot be completed until Patreon returns an e-mail.
 ## Patreon account linked to someone else
 
 User B completes a proof for a Patreon account already linked to user A. Confirm answers
-the neutral `202` (`provider_identity_unavailable`). B learns nothing about A: no
-identity, plan, tier or link state. Only A unlinking frees the Patreon account.
+the neutral `202` (`link_conflict`). B learns nothing about A’s identity, plan or tier. Only A unlinking frees the Patreon account.
 
 ## Switching to another Patreon account
 
 A user with an active link who confirms a proof (for any Patreon account) gets the
-neutral `202` (`active_patreon_link_exists`). To switch:
+neutral `202` (`link_conflict`). To switch to a different account, follow these steps.
 
 1. `DELETE /auth/patreon/link` (recent authentication required). The entitlement becomes
-   `free`, history is kept, sessions are untouched.
+   `free` in every project, outstanding codes are revoked and sessions stay active.
 2. Request and confirm a proof for the new account as in [First link](#first-link).
 
 ## Tier upgrade or downgrade
 
-Patreon sends `members:pledge:update` with the full member document. The webhook verifies
-the signature, finds the linked user, classifies the new tier and stores it at once
-(`patreon_entitlement_changed`). The next S2S read reflects it. A downgrade is applied the
-same way, because a complete signed document is Patreon's own statement of the member's
-state.
+Patreon sends `members:pledge:update`. A signed notification invalidates
+the previous observation and schedules a fresh read. A project may see
+`linked/pending` and the previous code before the worker completes. It
+must wait for `active` and check the current code against its own policy.
+When two campaigns qualify, losing the winner exposes the other eligible
+tier in the same publication. Reversing campaign order has no effect.
 
 ## Cancellation or removal
 
-A `members:delete` or `members:pledge:delete` event never changes the entitlement
-directly: it queues a resync. The worker re-reads the member; once a complete read shows
-no active mapped tier the entitlement becomes `former` with plan `free`. If Patreon no
-longer returns the member at all, the next complete sweep downgrades them the same way.
-The link stays, so the user can pledge again without relinking.
+A `members:delete` or `members:pledge:delete` event requests reconciliation.
+A complete read without a remaining eligible tier produces `linked/former`
+with plan `free`. An explicitly free member can have `linked/free` with a
+zero-cost tier in Patreon. Both cases retain the link. A new pledge can
+restore an active tier without another e-mail proof.
 
 ## Unknown tier
 
-An active member holds a tier that is not in the tier map. Nothing is granted from it:
-the entitlement becomes `pending` (a paid plan already on record is kept) and a resync is
-requested. Webhook deliveries record `patreon_tier_map_miss`. Fix: add the mapping to the
-tier-map source, restart the API and the worker so they read it, and queue a resync.
+An active member holds an unmapped tier. A known eligible tier can still win.
+Without one, the level remains `pending` or `stale`. Treat any previous code
+as historical. The worker records the missing map. Correct the server
+configuration in every replica, refresh the catalog and queue a new read.
 
 ## Patreon outage or expired creator token
 
@@ -111,9 +115,11 @@ recovery, the next sweep refreshes every linked member.
 
 ## Webhook redelivery
 
-Patreon retries a delivery after a timeout. The ledger recognizes the delivery hash and
-answers `200` without reprocessing. A delivery whose earlier attempt `failed`, or that
-has been stuck in `received` for over 10 minutes, is processed again.
+A redelivery after a timeout can match a committed job or an intentional
+discard. In that case the receiver returns `200` without applying the event
+again. Unfinished receipts can be retried immediately. A failed transaction
+returns `500`. A delayed update cannot restore access removed by the current
+provider state.
 
 ## Support asks for a fresh read
 

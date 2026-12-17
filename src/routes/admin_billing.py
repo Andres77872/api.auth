@@ -54,7 +54,7 @@ from src.Util.Models import (
 )
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.admin_scope import AdminScope, require_admin_scope, require_project_in_scope, resolve_admin_scope
-from src.Util.billing.config import load_billing_config
+from src.Util.billing.config import BILLING_ENABLED_ENV, BILLING_RETURN_URL_ALLOWLIST_ENV, load_billing_config
 from src.Util.billing.security import decrypt_provider_ref, encrypt_provider_ref, hmac_provider_ref, provider_ref_fingerprint
 from src.Util.db import db_billing, get_project_by_hash, is_root_user, validate_session
 from src.Util.db_error_wrapper import handle_db_operation
@@ -326,6 +326,7 @@ def _group_info(row: Mapping[str, Any]) -> BillingGroupInfo:
         portal_enabled=bool(row.get("portal_enabled")),
         provisioning_enabled=bool(row.get("provisioning_enabled")),
         webhooks_enabled=bool(row.get("webhooks_enabled")),
+        sync_enabled=bool(row.get("sync_enabled")),
         credential_status=row.get("credential_status") or "absent",
         has_secret_key=bool(row.get("has_secret_key")),
         has_webhook_secret=bool(row.get("has_webhook_secret")),
@@ -389,28 +390,17 @@ def _credentials_status(row: Mapping[str, Any]) -> BillingCredentialsStatus:
 
 
 def _global_billing_gate_missing(*, capability: str) -> list[str]:
+    """Server-wide prerequisites of ``capability``: the kill switch, plus return URLs for hosted pages.
+
+    ``BILLING_ENABLED`` is the only global switch; everything else is the group's own flag.
+    """
+
     billing_config = load_billing_config()
-    stripe_config = load_stripe_config()
     missing: list[str] = []
     if not getattr(billing_config, "billing_enabled", False):
-        missing.append("BILLING_ENABLED")
-    if not getattr(stripe_config, "stripe_billing_enabled", False):
-        missing.append("STRIPE_BILLING_ENABLED")
-    if capability == "checkout":
-        if not getattr(billing_config, "checkout_enabled", False):
-            missing.append("BILLING_CHECKOUT_ENABLED")
-        if not getattr(stripe_config, "checkout_enabled", False):
-            missing.append("STRIPE_CHECKOUT_ENABLED")
-    elif capability == "portal":
-        if not getattr(billing_config, "portal_enabled", False):
-            missing.append("BILLING_PORTAL_ENABLED")
-        if not getattr(stripe_config, "portal_enabled", False):
-            missing.append("STRIPE_PORTAL_ENABLED")
-    elif capability == "webhooks":
-        if not getattr(stripe_config, "webhooks_enabled", False):
-            missing.append("STRIPE_WEBHOOKS_ENABLED")
-    elif capability == "provisioning":
-        pass
+        missing.append(BILLING_ENABLED_ENV)
+    if capability in {"checkout", "portal"} and not getattr(billing_config, "return_url_allowlist", ()):
+        missing.append(BILLING_RETURN_URL_ALLOWLIST_ENV)
     return missing
 
 
@@ -463,6 +453,17 @@ def _assert_capability_enable_allowed(group: Mapping[str, Any], *, capability: s
         )
 
 
+def _group_prerequisites_missing(group: Mapping[str, Any], *, capability: str) -> list[str]:
+    """Prerequisites of provisioning and sync: billing on, and an active group with active credentials."""
+
+    missing = _global_billing_gate_missing(capability=capability)
+    if str(group.get("status") or "").strip().lower() != "active":
+        missing.append("billing_group_active")
+    if str(group.get("credential_status") or "").strip().lower() != "active":
+        missing.append("billing_group_credentials_active")
+    return list(dict.fromkeys(missing))
+
+
 def _readiness_for_group(group: Mapping[str, Any]) -> BillingGroupReadiness:
     missing: list[str] = []
     for capability in ("checkout", "portal", "webhooks"):
@@ -478,6 +479,7 @@ def _readiness_for_group(group: Mapping[str, Any]) -> BillingGroupReadiness:
             "portal": bool(group.get("portal_enabled")),
             "provisioning": bool(group.get("provisioning_enabled")),
             "webhooks": bool(group.get("webhooks_enabled")),
+            "sync": bool(group.get("sync_enabled")),
         },
         webhook_endpoint_path=f"{constants.STRIPE_WEBHOOK_ROUTE}/{group.get('billing_group_hash')}",
     )
@@ -501,7 +503,7 @@ async def list_groups(
 
     **Responses:**
     - `200`: `billing_groups` plus `pagination`. Each row carries the same group fields as
-      `GET /admin/billing/{group_hash}`, including the four capability flags,
+      `GET /admin/billing/{group_hash}`, including the five capability flags,
       `has_webhook_secret`, `catalog_sync_status`, and `last_catalog_synced_at`.
     - A database failure returns an empty list instead of an error.
     """
@@ -610,12 +612,13 @@ async def get_group(group_hash: _GroupHash, scope: AdminScope = Depends(require_
     **Responses:** `200` with:
     - `projects`: currently attached projects; `catalog`: every item, archived ones included.
     - `credentials`: presence flags and fingerprints only, never secret values.
-    - `readiness`: `missing` lists unmet prerequisites for checkout, portal, and webhooks,
-      as global flag names (for example `BILLING_ENABLED`, `STRIPE_WEBHOOKS_ENABLED`) and group
+    - `readiness`: `missing` lists unmet prerequisites for checkout, portal, and webhooks:
+      server settings (`BILLING_ENABLED`, `BILLING_RETURN_URL_ALLOWLIST`) and group
       prerequisites (`billing_group_active`, `billing_group_credentials_active`,
       `stripe_secret_key`, `active_catalog_price`, `stripe_portal_configuration_id`,
-      `stripe_webhook_secret`). `webhook_endpoint_path` is the per-group Stripe webhook path
-      to register in the group's Stripe account.
+      `stripe_webhook_secret`). `capabilities` has the five group flags, `sync` included.
+      `webhook_endpoint_path` is the per-group Stripe webhook path to register in the group's
+      Stripe account.
     - `billing_group.catalog_sync_status` and `last_catalog_synced_at` record the last
       `POST .../catalog/sync`: `never` until the first sync, then `ok` or `drift`.
     """
@@ -659,7 +662,7 @@ async def update_group(
     **Request:** form fields; omitted or empty fields keep their current value, so a
     description cannot be cleared. `status` is not validated here: a value other than
     `active`, `suspended`, or `archived` fails in the database with `500`. While a group is
-    not `active`, the database forces all four capability flags off.
+    not `active`, the database forces all five capability flags off.
 
     **Responses:** `200` with the updated group.
     """
@@ -679,8 +682,9 @@ async def update_group(
         **_GROUP_404,
         400: {
             "description": (
-                "A prerequisite for a capability being turned on is missing (`details.missing`, "
-                "`details.capability`), or the body failed validation."
+                "A prerequisite for a capability being turned on is missing, or the body failed "
+                "validation. The message names the capability but the body does not list the "
+                "prerequisites: `readiness.missing` in `GET /admin/billing/{group_hash}` does."
             )
         },
     },
@@ -692,7 +696,10 @@ async def update_capabilities(
     ),
     scope: AdminScope = Depends(require_billing_scope),
 ) -> BillingGroupResponse:
-    """Turn a billing group's checkout, portal, provisioning, and webhooks capabilities on or off.
+    """Turn a billing group's checkout, portal, provisioning, webhooks, and sync capabilities on or off.
+
+    Each capability takes effect on the next request, with no restart: `BILLING_ENABLED` is
+    the only server-wide switch.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie)
     of a root or admin user whose session has the `admin` or `manage_billing` permission;
@@ -702,16 +709,24 @@ async def update_capabilities(
 
     **Request:** JSON. Turning a flag off is always allowed. Turning one on checks, for that
     capability only:
-    - every capability: `BILLING_ENABLED` and `STRIPE_BILLING_ENABLED` on, group `status`
-      `active`, `credential_status` `active`;
-    - checkout: `BILLING_CHECKOUT_ENABLED` and `STRIPE_CHECKOUT_ENABLED` on, a stored secret
-      key, and at least one active, provisioned catalog price;
-    - portal: `BILLING_PORTAL_ENABLED` and `STRIPE_PORTAL_ENABLED` on, a stored secret key, and
-      a stored portal configuration id;
-    - webhooks: `STRIPE_WEBHOOKS_ENABLED` on, a stored secret key, and a stored webhook secret.
+    - every capability: `BILLING_ENABLED` on, group `status` `active`, `credential_status`
+      `active`;
+    - checkout: a stored secret key, at least one active, provisioned catalog price, and a
+      non-empty `BILLING_RETURN_URL_ALLOWLIST`;
+    - portal: a stored secret key, a stored portal configuration id, and a non-empty
+      `BILLING_RETURN_URL_ALLOWLIST`;
+    - webhooks: a stored secret key and a stored webhook secret;
+    - provisioning and sync: nothing more.
+
+    Sync lets the billing sync worker run this group's jobs: the resyncs that webhooks queue
+    when a subscription cannot be read or written, and the S2S resync route. While it is off
+    the group's queued jobs wait unrun and none is queued: a webhook that needed one is
+    answered `500` so Stripe retries it. Turning it back on resumes the waiting jobs.
 
     **Responses:** `200` with the updated group. The database also forces every flag off
-    while the group or its credentials are not `active`.
+    while the group or its credentials are not `active`. `400` `VAL_3001` when a prerequisite
+    is missing: the message names the capability, and `readiness.missing` in
+    `GET /admin/billing/{group_hash}` names the prerequisites.
     """
     group = _require_scoped_group(group_hash, scope)
     requested = {
@@ -719,33 +734,36 @@ async def update_capabilities(
         "portal": body.portal_enabled,
         "provisioning": body.provisioning_enabled,
         "webhooks": body.webhooks_enabled,
+        "sync": body.sync_enabled,
     }
     for capability, enabled in requested.items():
         if enabled is True:
-            if capability == "provisioning":
-                missing = _global_billing_gate_missing(capability="provisioning")
-                if str(group.get("status") or "").strip().lower() != "active":
-                    missing.append("billing_group_active")
-                if str(group.get("credential_status") or "").strip().lower() != "active":
-                    missing.append("billing_group_credentials_active")
+            if capability in {"provisioning", "sync"}:
+                missing = _group_prerequisites_missing(group, capability=capability)
                 if missing:
                     raise ValidationError(
-                        message="Cannot enable billing provisioning; prerequisites are missing",
+                        message=f"Cannot enable billing {capability}; prerequisites are missing",
                         error_code=ErrorCode.INVALID_INPUT,
-                        details={"missing": list(dict.fromkeys(missing)), "capability": capability},
+                        details={"missing": missing, "capability": capability},
                     )
             else:
                 _assert_capability_enable_allowed(group, capability=capability)
-    handle_db_operation(
-        lambda: db_billing.set_billing_group_capabilities(
-            id=group["id"],
-            checkout_enabled=body.checkout_enabled,
-            portal_enabled=body.portal_enabled,
-            provisioning_enabled=body.provisioning_enabled,
-            webhooks_enabled=body.webhooks_enabled,
-        ),
-        error_context="update billing group capabilities",
-    )
+    if any(value is not None for name, value in requested.items() if name != "sync"):
+        handle_db_operation(
+            lambda: db_billing.set_billing_group_capabilities(
+                id=group["id"],
+                checkout_enabled=body.checkout_enabled,
+                portal_enabled=body.portal_enabled,
+                provisioning_enabled=body.provisioning_enabled,
+                webhooks_enabled=body.webhooks_enabled,
+            ),
+            error_context="update billing group capabilities",
+        )
+    if body.sync_enabled is not None:
+        handle_db_operation(
+            lambda: db_billing.set_billing_group_sync_enabled(id=group["id"], sync_enabled=body.sync_enabled),
+            error_context="update billing group sync capability",
+        )
     return BillingGroupResponse(
         success=True,
         message="Billing group capabilities updated",

@@ -613,7 +613,7 @@ class PatreonUnlinkResponse(BaseResponse):
 
 
 class PatreonEntitlementS2SResponse(BaseResponse):
-    """Dedicated Magic Worlds S2S entitlement response.
+    """Shared entitlement response for authorized service-to-service callers.
 
     The contract is a normalized projection only. It intentionally excludes raw
     provider identifiers, provider emails, webhook data, hashes/fingerprints,
@@ -2067,6 +2067,7 @@ class BillingGroupInfo(BaseModelConfig):
     portal_enabled: bool = False
     provisioning_enabled: bool = False
     webhooks_enabled: bool = False
+    sync_enabled: bool = False
     credential_status: str = "absent"
     has_secret_key: bool = False
     has_webhook_secret: bool = False
@@ -2152,6 +2153,7 @@ class BillingCapabilitiesUpdate(BaseModelConfig):
     portal_enabled: Optional[bool] = None
     provisioning_enabled: Optional[bool] = None
     webhooks_enabled: Optional[bool] = None
+    sync_enabled: Optional[bool] = None
 
 
 class BillingGroupReadiness(BaseModelConfig):

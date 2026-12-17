@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from src.Util.billing.provider import BillingHostedSession
 from src.Util.billing.security import encrypt_provider_ref
 from src.Util.billing.config import load_billing_config
+from src.middleware.error_handler import register_exception_handlers
 
 
 ROUTE_MODULE = "src.routes.internal_billing"
@@ -79,6 +80,7 @@ def _future_route_module():
 async def _billing_client():
     route_module = _future_route_module()
     app = FastAPI(title="Billing S2S RED Contract Test App")
+    register_exception_handlers(app)  # as in the app: an unknown user or project answers 404
     app.include_router(route_module.router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         yield client
@@ -162,6 +164,7 @@ def _patch_ready_group(monkeypatch) -> Any:
             "credential_status": "active",
             "checkout_enabled": True,
             "portal_enabled": True,
+            "sync_enabled": True,
             "stripe_secret_key_ciphertext": b"encrypted-secret",
             "stripe_portal_configuration_id_ciphertext": b"encrypted-portal",
         },
@@ -196,7 +199,6 @@ def _patch_ready_group(monkeypatch) -> Any:
 @pytest.mark.asyncio
 async def test_billing_s2s_read_requires_dedicated_bearer_and_rejects_cookie_or_jwt_authority(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     async with _billing_client() as client:
         no_auth = await client.get(READ_PATH, headers={"User-Agent": "billing-s2s-red-contract-test"})
@@ -217,7 +219,6 @@ async def test_billing_s2s_read_requires_dedicated_bearer_and_rejects_cookie_or_
 @pytest.mark.asyncio
 async def test_authorized_billing_read_returns_project_scoped_free_default_and_safe_allow_list(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     async with _billing_client() as client:
         response = await client.get(READ_PATH, headers=_auth_headers())
@@ -234,7 +235,6 @@ async def test_authorized_billing_read_returns_project_scoped_free_default_and_s
 @pytest.mark.parametrize("route", ["checkout", "portal", "resync"])
 async def test_mutating_billing_s2s_routes_require_dedicated_bearer(monkeypatch, route: str):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     # Each body is valid for its route, so the only thing wrong with the request
     # is the missing bearer: a 422 here would mean validation ran instead of auth.
@@ -252,12 +252,6 @@ async def test_mutating_billing_s2s_routes_require_dedicated_bearer(monkeypatch,
 @pytest.mark.asyncio
 async def test_checkout_and_portal_responses_are_url_plus_opaque_refs_only(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
-    monkeypatch.setenv("BILLING_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("BILLING_PORTAL_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_PORTAL_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", RETURN_ORIGIN)
     _patch_ready_group(monkeypatch)
@@ -289,12 +283,6 @@ async def test_checkout_and_portal_responses_are_url_plus_opaque_refs_only(monke
 @pytest.mark.asyncio
 async def test_checkout_and_portal_fail_closed_without_ready_group_or_customer(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
-    monkeypatch.setenv("BILLING_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("BILLING_PORTAL_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_PORTAL_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", RETURN_ORIGIN)
     route_module = _future_route_module()
@@ -328,10 +316,6 @@ async def test_checkout_and_portal_fail_closed_without_ready_group_or_customer(m
 @pytest.mark.asyncio
 async def test_checkout_idempotent_retry_and_conflict_are_neutral(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
-    monkeypatch.setenv("BILLING_CHECKOUT_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_BILLING_ENABLED", "true")
-    monkeypatch.setenv("STRIPE_CHECKOUT_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     monkeypatch.setenv("BILLING_RETURN_URL_ALLOWLIST", RETURN_ORIGIN)
     _patch_ready_group(monkeypatch)
@@ -360,7 +344,6 @@ async def test_checkout_idempotent_retry_and_conflict_are_neutral(monkeypatch):
 @pytest.mark.asyncio
 async def test_purchase_status_read_and_resync_are_safe_s2s_only(monkeypatch):
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
     async with _billing_client() as client:
         purchase = await client.get(PURCHASE_PATH, headers=_auth_headers())
@@ -378,7 +361,6 @@ STORED_PURCHASE_PATH = f"/internal/users/{USER_HASH}/billing/purchases/{PURCHASE
 
 def _enable_s2s(monkeypatch) -> None:
     monkeypatch.setenv("BILLING_ENABLED", "true")
-    monkeypatch.setenv("BILLING_S2S_ENABLED", "true")
     monkeypatch.setenv("BILLING_S2S_BEARER_TOKEN", S2S_TOKEN)
 
 
@@ -543,14 +525,6 @@ def _checkout_body(project_hash: str = PROJECT_HASH) -> dict[str, Any]:
 
 
 def _enable_hosted_flows(monkeypatch) -> Any:
-    for name in (
-        "BILLING_CHECKOUT_ENABLED",
-        "BILLING_PORTAL_ENABLED",
-        "STRIPE_BILLING_ENABLED",
-        "STRIPE_CHECKOUT_ENABLED",
-        "STRIPE_PORTAL_ENABLED",
-    ):
-        monkeypatch.setenv(name, "true")
     _enable_s2s(monkeypatch)
     route_module = _patch_ready_group(monkeypatch)
     sessions: list[str] = []
@@ -588,20 +562,34 @@ async def test_checkout_and_portal_reject_a_return_url_outside_the_allowlist(mon
     assert sessions == []
 
 
-@pytest.mark.asyncio
-async def test_resync_request_queues_a_user_level_job_the_worker_can_resolve(monkeypatch):
-    """The job carries the user and billing group; the worker resolves the Stripe refs from them."""
+def _patch_resync_group(monkeypatch, *, sync_enabled: Any, billing_group_id: str | None = "bg-1"):
+    """S2S on, a resolvable user and project, and a group whose `sync_enabled` is the given value."""
 
     _enable_s2s(monkeypatch)
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")
     route_module = _future_route_module()
     monkeypatch.setattr(
         route_module,
         "resolve_user_billing_group",
-        lambda **_: {"user_id": "usr-1", "project_id": "prj-1", "billing_group_id": "bg-1"},
+        lambda **_: {"user_id": "usr-1", "project_id": "prj-1", "billing_group_id": billing_group_id},
     )
+    monkeypatch.setattr(route_module, "resolve_user_project", lambda **_: {"user_id": "usr-1", "project_id": "prj-1"})
+    lookups: list[str] = []
+
+    def _group(*, id):
+        lookups.append(id)
+        return {"id": id, "status": "active", "credential_status": "active", "sync_enabled": sync_enabled}
+
+    monkeypatch.setattr(route_module.db_billing, "get_billing_group_operational_credentials", _group)
     jobs: list[dict[str, Any]] = []
     monkeypatch.setattr(route_module, "enqueue_sync_job", lambda **kwargs: jobs.append(kwargs) or {"job_id": kwargs["job_id"]})
+    return jobs, lookups
+
+
+@pytest.mark.asyncio
+async def test_resync_request_queues_a_user_level_job_the_worker_can_resolve(monkeypatch):
+    """The job carries the user and billing group; the worker resolves the Stripe refs from them."""
+
+    jobs, _ = _patch_resync_group(monkeypatch, sync_enabled=True)
     async with _billing_client() as client:
         response = await client.post(
             f"/internal/users/{REAL_USER_HASH}/billing/resync",
@@ -615,3 +603,56 @@ async def test_resync_request_queues_a_user_level_job_the_worker_can_resolve(mon
     [job] = jobs
     assert job["job_type"] == "webhook_resync"
     assert job["user_id"] == "usr-1" and job["billing_group_id"] == "bg-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_enabled", [False, 0, None])
+async def test_resync_queues_nothing_while_the_group_has_sync_off(monkeypatch, sync_enabled):
+    """Sync is the group's own capability, set from the panel; no environment switch turns it on."""
+
+    jobs, lookups = _patch_resync_group(monkeypatch, sync_enabled=sync_enabled)
+    async with _billing_client() as client:
+        response = await client.post(
+            f"/internal/users/{REAL_USER_HASH}/billing/resync",
+            headers=_auth_headers(),
+            json={"project_hash": REAL_PROJECT_HASH, "reason": "support_ticket"},
+        )
+
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "disabled" and response.json()["accepted"] is False
+    assert jobs == [] and lookups == ["bg-1"]
+
+
+@pytest.mark.asyncio
+async def test_resync_queues_nothing_for_a_project_without_a_billing_group(monkeypatch):
+    jobs, lookups = _patch_resync_group(monkeypatch, sync_enabled=True, billing_group_id=None)
+    async with _billing_client() as client:
+        response = await client.post(
+            f"/internal/users/{REAL_USER_HASH}/billing/resync",
+            headers=_auth_headers(),
+            json={"project_hash": REAL_PROJECT_HASH, "reason": "support_ticket"},
+        )
+
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "disabled"
+    assert jobs == [] and lookups == []
+
+
+@pytest.mark.asyncio
+async def test_resync_group_lookup_failure_queues_nothing(monkeypatch):
+    jobs, _ = _patch_resync_group(monkeypatch, sync_enabled=True)
+
+    def _down(**_):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(_future_route_module().db_billing, "get_billing_group_operational_credentials", _down)
+    async with _billing_client() as client:
+        response = await client.post(
+            f"/internal/users/{REAL_USER_HASH}/billing/resync",
+            headers=_auth_headers(),
+            json={"project_hash": REAL_PROJECT_HASH, "reason": "support_ticket"},
+        )
+
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "disabled"
+    assert jobs == []

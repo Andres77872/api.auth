@@ -91,6 +91,25 @@ async def client(monkeypatch) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.mark.asyncio
+async def test_detail_reports_unknown_user_and_unavailable_storage_separately(client):
+    path = "/admin/patreon/entitlements/usr-example"
+    with patch.object(admin_patreon.db_patreon, "get_entitlement_by_user_hash", return_value=None) as get:
+        assert (await client.get(path, headers=AUTH_HEADERS)).status_code == 404
+        get.return_value = {}
+        assert (await client.get(path, headers=AUTH_HEADERS)).status_code == 503
+        get.side_effect = RuntimeError("private-error-details")
+        response = await client.get(path, headers=AUTH_HEADERS)
+    assert response.status_code == 503
+    assert "private-error-details" not in response.text
+    with patch.object(admin_patreon.db_patreon, "list_patreon_entitlements_admin", side_effect=RuntimeError("db")):
+        listing = await client.get("/admin/patreon/entitlements", headers=AUTH_HEADERS)
+    assert listing.status_code == 503
+    with patch.object(admin_patreon.db_patreon, "list_patreon_entitlements_admin", return_value=([{}], 1)):
+        listing = await client.get("/admin/patreon/entitlements", headers=AUTH_HEADERS)
+    assert listing.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_entitlements_list_contract_and_redaction(client, monkeypatch):
     rows = [
         {
@@ -122,8 +141,8 @@ async def test_resync_user_returns_correlation_id(client, monkeypatch):
     monkeypatch.setattr(admin_patreon, "get_user_by_hash", lambda h: _FakeUser())
     monkeypatch.setattr(
         admin_patreon.db_patreon,
-        "list_active_patreon_memberships",
-        lambda **kwargs: [{"membership_id": "pmem-1", "user_id": kwargs.get("user_id")}],
+        "get_patreon_scan_targets",
+        lambda **kwargs: [{"membership_id": "pmem-1", "user_id": kwargs.get("user_id"), "external_account_id": "uea-1"}],
     )
 
     captured: dict[str, Any] = {}
@@ -147,6 +166,7 @@ async def test_resync_user_returns_correlation_id(client, monkeypatch):
     assert body["status"] == "queued"
     assert body["correlation_id"]
     assert captured["user_id"] == "internal-uid-1"
+    assert captured["expected_external_account_id"] == "uea-1"
 
 
 @pytest.mark.asyncio

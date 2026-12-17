@@ -19,8 +19,9 @@
 # writing only a heartbeat, so it is safe to run unconditionally. Set
 # PATREON_SYNC_WORKER_ENABLED=0 to skip the process entirely.
 # The billing worker drains the billing sync queue (Stripe-webhook and S2S resync
-# jobs) and runs the bounded billing retention purge. It self-disables unless
-# BILLING_SYNC_ENABLED or STRIPE_SYNC_ENABLED is on, writing only a heartbeat. Set
+# jobs) and runs the bounded billing retention purge. It runs no job while
+# BILLING_ENABLED is off, and leaves waiting the jobs of a billing group whose
+# sync_enabled capability is off; retention runs either way. Set
 # BILLING_SYNC_WORKER_ENABLED=0 to skip the process entirely.
 #
 # SIGTERM/SIGINT are forwarded to all children, and the container exits as soon

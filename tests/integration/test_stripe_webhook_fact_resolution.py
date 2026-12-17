@@ -97,7 +97,6 @@ class _Seams:
 
     def __init__(self, monkeypatch, *, metadata_scope: dict[str, Any] | None = None, lookup: dict[str, Any] | None = None):
         module = _route_module()
-        monkeypatch.setenv("STRIPE_WEBHOOKS_ENABLED", "true")
         monkeypatch.setenv("BILLING_ENABLED", "true")
         self.stripe = stripe_subscriptions.install(monkeypatch)
         monkeypatch.setattr(module, "record_webhook_delivery", lambda **_: {"delivery_status": "accepted"})

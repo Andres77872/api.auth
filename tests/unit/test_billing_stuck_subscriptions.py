@@ -20,10 +20,11 @@ from scripts.migrations import billing_stuck_subscriptions as repair
 CREATED = datetime(2030, 1, 1, 12, 0, 0)
 
 
-def _row(number: int, *, group: str = "bg-1", status: str = "incomplete", has_stripe_id: int = 1) -> dict:
+def _row(number: int, *, group: str = "bg-1", status: str = "incomplete", has_stripe_id: int = 1,
+         group_sync_enabled: int = 1) -> dict:
     return {"subscription_id": f"bsubrow-{number}", "user_id": f"usr-{number}", "billing_group_id": group,
             "customer_id": f"bcustrow-{number}", "status": status, "created_at": CREATED,
-            "last_synced_at": CREATED, "has_stripe_id": has_stripe_id}
+            "last_synced_at": CREATED, "has_stripe_id": has_stripe_id, "group_sync_enabled": group_sync_enabled}
 
 
 def _connection(rows: list[dict], *, failing_user: str | None = None):
@@ -81,7 +82,8 @@ def test_dry_run_lists_the_stuck_rows_and_changes_nothing(monkeypatch, capsys):
     assert report["without_stripe_id"] == 1
     assert report["rows"][0] == {"subscription_id": "bsubrow-1", "user_id": "usr-1", "billing_group_id": "bg-1",
                                  "status": "incomplete", "created_at": "2030-01-01 12:00:00",
-                                 "last_synced_at": "2030-01-01 12:00:00", "has_stripe_id": True}
+                                 "last_synced_at": "2030-01-01 12:00:00", "has_stripe_id": True,
+                                 "group_sync_enabled": True}
     assert _queued(cursor) == []
     connection.commit.assert_not_called()
 
@@ -176,15 +178,15 @@ def test_running_twice_sends_the_same_dedupe_keys_so_queued_jobs_are_not_duplica
     assert all(isinstance(key, bytes) and len(key) == 32 for key in keys[0])
 
 
-def test_apply_refuses_to_queue_while_sync_is_off(monkeypatch, capsys):
-    """With sync off the worker closes every job without running it: the repair would be lost."""
+def test_apply_refuses_to_queue_while_billing_is_off(monkeypatch, capsys):
+    """With BILLING_ENABLED off the worker closes every job without running it: the repair would be lost."""
 
     connection, cursor = _connection([_row(1)])
 
     code, report, error = _run(monkeypatch, capsys, connection, "--apply", sync_enabled=False)
 
     assert code == 1 and report is None
-    assert "Sync is off" in json.loads(error)["reason"]
+    assert "BILLING_ENABLED" in json.loads(error)["reason"]
     assert _queued(cursor) == []
     connection.commit.assert_not_called()
 
@@ -195,6 +197,29 @@ def test_dry_run_works_with_sync_off_and_says_so(monkeypatch, capsys):
     code, report, _ = _run(monkeypatch, capsys, connection, sync_enabled=False)
 
     assert code == 0 and report["sync_enabled"] is False and report["stuck_subscriptions"] == 1
+
+
+def test_apply_skips_rows_of_a_group_whose_sync_is_off(monkeypatch, capsys):
+    """The worker closes that group's jobs without running them, so none is queued for it."""
+
+    connection, cursor = _connection([_row(1), _row(2, group="bg-2", group_sync_enabled=0)])
+
+    code, report, _ = _run(monkeypatch, capsys, connection, "--apply")
+
+    assert code == 0
+    assert report["rows_skipped_group_sync_off"] == 1 and report["rows_not_queued"] == 0
+    assert report["rows"][1]["queued"] == [] and report["rows"][1]["skipped"] == "group_sync_disabled"
+    assert {params[GROUP] for params in _queued(cursor)} == {"bg-1"}
+
+
+def test_query_reads_each_rows_group_sync_capability(monkeypatch, capsys):
+    connection, cursor = _connection([])
+
+    _run(monkeypatch, capsys, connection)
+
+    statement, _ = _select(cursor)
+    assert "COALESCE(bg.sync_enabled, 0) AS group_sync_enabled" in statement
+    assert "LEFT JOIN billing_groups bg ON bg.id = bs.billing_group_id" in statement
 
 
 def test_apply_refuses_without_the_secret_that_keys_job_dedupe(monkeypatch, capsys):

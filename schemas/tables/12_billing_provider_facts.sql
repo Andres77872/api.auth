@@ -55,8 +55,9 @@ CREATE TABLE IF NOT EXISTS billing_providers (
 
 -- =================== BILLING GROUPS ===================
 -- The billing unit. Owns one provider account (encrypted credentials) + one catalog and
--- can span multiple projects. Effective capability = global provider flag AND global
--- config flag AND per-group flag AND credential_status='active' (enforced in app + trigger).
+-- can span multiple projects. Effective capability = BILLING_ENABLED (the one global kill
+-- switch, checked in the app) AND the per-group flag. The trigger forces every per-group
+-- flag off unless status='active' AND credential_status='active'.
 CREATE TABLE IF NOT EXISTS billing_groups (
     id VARCHAR(64) NOT NULL,
     billing_group_hash VARCHAR(255) NOT NULL,
@@ -71,6 +72,8 @@ CREATE TABLE IF NOT EXISTS billing_groups (
     portal_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     provisioning_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     webhooks_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    -- the billing sync worker runs this group's jobs (resyncs from the provider)
+    sync_enabled BOOLEAN NOT NULL DEFAULT FALSE,
 
     -- per-account Stripe credentials (LOCKED DECISION 1): each group its own keys
     stripe_account_label VARCHAR(120) NULL,

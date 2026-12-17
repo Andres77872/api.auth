@@ -10,8 +10,8 @@ statuses in the [reference](reference.md).
 2. Create the group, store its credentials, attach the project
    ([usage](usage.md#create-a-billing-group)).
 3. Enable provisioning and create the catalog items ([usage](usage.md#build-the-catalog)).
-4. Register the webhook endpoint, save its signing secret, enable `webhooks_enabled`
-   ([usage](usage.md#connect-the-stripe-webhook)).
+4. Register the webhook endpoint, save its signing secret, enable `webhooks_enabled` and
+   `sync_enabled` ([usage](usage.md#connect-the-stripe-webhook)).
 5. Enable `checkout_enabled` and, when a restricted portal configuration is stored,
    `portal_enabled` ([usage](usage.md#enable-checkout-and-portal)).
 
@@ -149,6 +149,8 @@ There is no dual-key window: the previous key is discarded at once. Rotating the
 
 ## Roll back billing
 
-Turn off the `STRIPE_*` and `BILLING_*` flags; routes answer `401`, `503`, or `disabled` and
-stored facts stay in place. With `BILLING_ENABLED` off every `plan` reads `none`. The
+Turn off the group's capabilities: Checkout and Portal answer `422`, the webhook `503`, and
+resync `disabled`. Or set `BILLING_ENABLED=false` to stop billing everywhere: the S2S routes
+answer `401` and the webhook `503`. Stored facts stay in place. With `BILLING_ENABLED` off
+every `plan` reads `none`. The
 [runbook](../../RUNBOOKS/stripe-billing.md#non-destructive-rollback) has the full procedure.

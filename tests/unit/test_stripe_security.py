@@ -153,23 +153,18 @@ def test_stripe_sdk_and_api_version_pins_are_contractual_and_mismatch_fails_clos
         installed_sdk_version="15.2.0",  # one patch below the supported pin
         configured_api_version=SUPPORTED_API_VERSION,
         stripe_enabled=True,
-        checkout_enabled=True,
     )
     assert readiness.status == "not_ready"
     assert readiness.critical_mismatches
 
 
-def test_all_flags_enabled_without_env_secrets_is_ready():
+def test_billing_enabled_without_env_secrets_is_ready():
     """Readiness is per billing group: absent env Stripe secrets do not gate it."""
     config = _future_module(CONFIG_MODULE)
     readiness = config.validate_stripe_runtime_readiness(
         installed_sdk_version=SUPPORTED_SDK_VERSION,
         configured_api_version=SUPPORTED_API_VERSION,
         stripe_enabled=True,
-        webhooks_enabled=True,
-        checkout_enabled=True,
-        portal_enabled=True,
-        sync_enabled=True,
         # deliberately no secret_key / webhook_secret / portal_configuration_id
     )
 

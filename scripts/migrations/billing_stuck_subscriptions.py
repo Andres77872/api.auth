@@ -15,10 +15,12 @@ sync jobs per row and changes nothing else:
    lists the customer's subscriptions and stores the current one. This is the job that
    registers a subscription the user paid for while the slot was taken.
 
-The sync worker runs the jobs, so it must be running with BILLING_SYNC_ENABLED or
-STRIPE_SYNC_ENABLED on: with both off it closes every job without running it, and --apply
-refuses to queue. Running --apply twice is safe: a job that is still queued is not queued
-again. Rows are never edited here, and Stripe ids are neither read nor printed.
+The sync worker runs the jobs, so BILLING_ENABLED must be on (with it off --apply refuses to
+queue), and so must the `sync_enabled` capability of each row's billing group: the worker
+runs none of a group's jobs while it is off, so --apply skips those rows and reports them as
+`skipped: group_sync_disabled`. Running --apply twice is safe: a job that is
+still queued is not queued again. Rows are never edited here, and Stripe ids are neither
+read nor printed.
 
 Run it once per billing group (--billing-group-id), and run the dry-run again afterwards:
 a row that is still listed was not repaired (see the job's `last_error_redacted`).
@@ -74,8 +76,10 @@ def find_stuck(connection, *, min_age_hours: int, billing_group_id: str | None, 
         cursor.execute(
             f"""SELECT bs.id AS subscription_id, bs.user_id, bs.billing_group_id, bs.customer_id,
                        bs.status, bs.created_at, bs.last_synced_at,
-                       (bs.provider_subscription_id_ciphertext IS NOT NULL) AS has_stripe_id
+                       (bs.provider_subscription_id_ciphertext IS NOT NULL) AS has_stripe_id,
+                       COALESCE(bg.sync_enabled, 0) AS group_sync_enabled
                 FROM billing_subscriptions bs
+                LEFT JOIN billing_groups bg ON bg.id = bs.billing_group_id
                 WHERE bs.provider = %s
                   AND bs.status IN ({statuses})
                   AND bs.created_at < NOW() - INTERVAL %s HOUR
@@ -144,13 +148,15 @@ def queue_repair(connection, row: dict, *, secret: str, resync_delay_minutes: in
 
 
 def _sync_settings() -> tuple[bool, str | None]:
-    """Whether the worker of this environment runs sync jobs, and the secret that keys job dedupe."""
+    """Whether the worker of this environment runs jobs (BILLING_ENABLED), and the secret that keys job dedupe.
+
+    Each group's own `sync_enabled` capability is read with the rows.
+    """
 
     from src.Util.billing.config import load_billing_config
-    from src.Util.stripe.config import load_stripe_config
 
     billing = load_billing_config()
-    return bool(billing.sync_enabled or load_stripe_config().sync_enabled), billing.id_hmac_secret
+    return bool(billing.billing_enabled), billing.id_hmac_secret
 
 
 def _listed(row: dict) -> dict:
@@ -162,6 +168,7 @@ def _listed(row: dict) -> dict:
         "created_at": row["created_at"].isoformat(sep=" ") if row["created_at"] else None,
         "last_synced_at": row["last_synced_at"].isoformat(sep=" ") if row["last_synced_at"] else None,
         "has_stripe_id": bool(row["has_stripe_id"]),
+        "group_sync_enabled": bool(row.get("group_sync_enabled")),
     }
 
 
@@ -195,7 +202,7 @@ def main(argv=None):
             raise ValueError("Database target does not match the requested host and magic_auth database")
         sync_enabled, secret = _sync_settings()
         if args.apply and not sync_enabled:
-            raise ValueError("Sync is off in this environment: the worker would close the jobs without running them")
+            raise ValueError("Billing is off in this environment (BILLING_ENABLED): the worker would close the jobs without running them")
         if args.apply and not secret:
             raise ValueError("BILLING_ID_HMAC_SECRET is required to queue jobs")
         connection = _connect()
@@ -221,7 +228,13 @@ def main(argv=None):
         failed = 0
         if args.apply:
             queued = {"subscription": 0, "user_resync": 0}
+            skipped = 0
             for row, item in zip(rows, listed):
+                if not item["group_sync_enabled"]:
+                    # The worker would close these jobs without running them.
+                    item["queued"], item["skipped"] = [], "group_sync_disabled"
+                    skipped += 1
+                    continue
                 try:
                     item["queued"] = queue_repair(connection, row, secret=secret, resync_delay_minutes=args.resync_delay_minutes)
                 except Exception as exc:
@@ -232,7 +245,7 @@ def main(argv=None):
                 for name in item["queued"]:
                     queued[name] += 1
             report.update(applied=True, queued_jobs=queued, rows_not_queued=failed,
-                          resync_delay_minutes=args.resync_delay_minutes)
+                          rows_skipped_group_sync_off=skipped, resync_delay_minutes=args.resync_delay_minutes)
         connection.rollback()
         print(json.dumps(report, indent=2))
         return 1 if failed else 0

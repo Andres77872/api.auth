@@ -328,14 +328,9 @@ BEGIN
     END IF;
 END$$
 
--- Auto-update timestamps
-CREATE TRIGGER tr_users_updated_at
-BEFORE UPDATE ON users
-FOR EACH ROW
-BEGIN
-    SET NEW.updated_at = NOW();
-END$$
-
+-- Auto-update timestamps. tr_users_updated_at is in
+-- triggers/01_activity_logging_triggers.sql: it skips sign-in stamps, and
+-- scripts/schema_sync.py re-applies that file.
 CREATE TRIGGER tr_projects_updated_at
 BEFORE UPDATE ON projects
 FOR EACH ROW

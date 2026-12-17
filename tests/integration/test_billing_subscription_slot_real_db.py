@@ -49,6 +49,23 @@ from tests.integration.test_billing_subscription_read_order_real_db import (  # 
 pytestmark = pytest.mark.real_db
 
 
+@pytest.fixture(autouse=True)
+def group_sync_on(scopes):  # noqa: F811
+    """Each group runs its own jobs: active credentials and `sync_enabled` on, as set from the panel."""
+
+    with _real_db():
+        for scope in scopes:
+            db_billing.set_billing_group_credentials(
+                id=scope["group"], stripe_account_label="acct", stripe_account_fingerprint="acctfp000001",
+                stripe_secret_key_ciphertext=b"ct-secret", stripe_secret_key_hmac=os.urandom(32),
+                stripe_secret_key_fingerprint="skfp00000001", stripe_webhook_secret_ciphertext=None,
+                stripe_webhook_secret_hmac=None, stripe_webhook_secret_fingerprint=None,
+                stripe_portal_configuration_id_ciphertext=None, credential_key_id="k1",
+            )
+            row = db_billing.set_billing_group_sync_enabled(id=scope["group"], sync_enabled=True)
+            assert row["sync_enabled"], "the group's jobs would be closed without running"
+
+
 @pytest.fixture
 def user(scopes):  # noqa: F811
     """A user with a Stripe customer whose id is stored encrypted, as the API stores it."""
@@ -239,7 +256,7 @@ def _jobs(real_db_conn, user) -> list[dict]:
 async def _worker_pass(stripe: _Stripe) -> None:
     """One pass of the real worker over every job that is due, with `stripe` in place of the API."""
 
-    config = load_billing_config(env={**os.environ, "BILLING_SYNC_ENABLED": "true"})
+    config = load_billing_config(env={**os.environ, "BILLING_ENABLED": "true"})
     worker = BillingSyncWorker(client=stripe, db_module=db_billing, config=config, redis=MagicMock())
     with _real_db():
         await worker.process_queued_jobs(limit=100)
@@ -392,7 +409,7 @@ def test_script_run_from_the_command_line_lists_first_and_queues_only_with_apply
     for name, key in (("DB_HOST", "host"), ("DB_PORT", "port"), ("DB_USER", "user"),
                       ("DB_MYSQL_PASSWORD", "password"), ("DB_NAME", "database")):
         monkeypatch.setenv(name, str(_REAL_DB_CONFIG[key]))
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")
+    monkeypatch.setenv("BILLING_ENABLED", "true")
     argv = ["--expected-host", str(_REAL_DB_CONFIG["host"]), "--billing-group-id", user.scope["group"]]
 
     assert repair.main(argv) == 0
@@ -458,7 +475,6 @@ def test_subscription_job_that_stores_the_end_queues_the_job_that_registers_the_
 async def test_subscription_paid_while_the_slot_was_taken_is_stored_when_the_first_one_ends(webhook, real_db_conn, monkeypatch):  # noqa: F811
     """From Stripe's events to the plan a consumer reads: the real route, procedures and worker."""
 
-    monkeypatch.setenv("BILLING_SYNC_ENABLED", "true")  # as where a worker runs: the route queues jobs
     user = SimpleNamespace(scope=webhook.scope)
     unpaid = webhook.subscription(status="incomplete", created=1_000)
     paid = webhook.subscription(id=_id("sub"), created=2_000)

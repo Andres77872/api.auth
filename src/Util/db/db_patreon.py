@@ -24,12 +24,12 @@ import base64
 import hashlib
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from src.Util import auth_constants as constants
 from src.Util.db_config import get_connection
-from src.Util.db_error_wrapper import handle_db_operation
+from src.Util.db_error_wrapper import handle_db_operation, is_deadlock
 from src.Util.email.security import encrypt_render_payload
 from src.Util.patreon.security import redact_patreon_mapping, sanitize_patreon_log_value
 
@@ -185,7 +185,7 @@ def _callproc_all(proc_name: str, args: list[Any], *, context: str, commit: bool
                 con.commit()
             return result
 
-    return handle_db_operation(_operation, error_context=context, default_return=[])
+    return handle_db_operation(_operation, error_context=context)
 
 
 def _callproc_rows_and_total(proc_name: str, args: list[Any], *, context: str) -> tuple[list[dict[str, Any]], int]:
@@ -284,27 +284,44 @@ def create_patreon_proof(
     )
 
 
+def _attempt_limit(max_attempts: int | None) -> int:
+    if max_attempts is None:
+        from src.Util.patreon.config import load_patreon_config
+
+        max_attempts = load_patreon_config().sync_max_attempts
+    if not 1 <= max_attempts <= 100:
+        raise ValueError("Invalid Patreon retry limit")
+    return max_attempts
+
+
 def consume_patreon_proof(
     *,
     lookup_id: str,
     token_hash: bytes,
     consumed_ip_hash: bytes | None,
     consumed_user_agent_hash: bytes | None,
-    user_id: str | None = None,
+    user_id: str,
+    max_attempts: int | None = None,
 ) -> dict[str, Any] | None:
-    """Call `sp_patreon_proof_consume` without logging proof token material.
+    """Consume a proof and atomically establish its link and recovery.
 
     ``user_id`` binds the atomic consume attempt to the already-authenticated
     local user. The procedure returns only server-side HMAC/fingerprint context
     needed by the confirm route; callers must not serialize those values.
     """
 
-    return _callproc_one(
-        "sp_patreon_proof_consume",
-        [lookup_id, token_hash, consumed_ip_hash, consumed_user_agent_hash, user_id],
-        context="consume_patreon_proof(lookup_id=[REDACTED])",
-        commit=True,
-    )
+    # MySQL rolls back deadlock victims in full. Never repeat an ambiguous commit.
+    for attempt in range(3):
+        try:
+            return _callproc_one(
+                "sp_patreon_proof_consume_v3",
+                [lookup_id, token_hash, consumed_ip_hash, consumed_user_agent_hash, user_id, _attempt_limit(max_attempts)],
+                context="consume_patreon_proof(lookup_id=[REDACTED])",
+                commit=True,
+            )
+        except Exception as exc:
+            if not is_deadlock(exc) or attempt == 2:
+                raise
 
 
 # =============================================================================
@@ -319,46 +336,6 @@ def check_patreon_link_conflict(*, user_id: str, provider_sub_hash: bytes) -> di
         "sp_patreon_link_conflict_check",
         [user_id, provider_sub_hash],
         context=f"check_patreon_link_conflict(user_id={user_id})",
-    )
-
-
-def link_patreon_account(
-    *,
-    external_account_id: str,
-    user_id: str,
-    provider_sub_hash: bytes,
-    provider_sub_fingerprint: str,
-    provider_email_hash: bytes | None,
-    provider_email_masked: str | None,
-    linked_by: str | None,
-    proof_id: str | None,
-    campaign_id: str | None,
-    membership_id: str | None,
-    member_id_hash: bytes | None,
-    member_id_fingerprint: str | None,
-    metadata: JsonParam = None,
-) -> dict[str, Any] | None:
-    """Call `sp_patreon_link_account` with provider HMAC authority only."""
-
-    return _callproc_one(
-        "sp_patreon_link_account",
-        [
-            external_account_id,
-            user_id,
-            provider_sub_hash,
-            provider_sub_fingerprint,
-            provider_email_hash,
-            provider_email_masked,
-            linked_by,
-            proof_id,
-            campaign_id,
-            membership_id,
-            member_id_hash,
-            member_id_fingerprint,
-            _json_param(metadata),
-        ],
-        context=f"link_patreon_account(user_id={user_id}, external_account_id={external_account_id})",
-        commit=True,
     )
 
 
@@ -384,38 +361,24 @@ def unlink_patreon_account(
 # =============================================================================
 
 
-def observe_patreon_membership(
-    *,
-    membership_id: str,
-    user_id: str,
-    external_account_id: str,
-    campaign_id: str,
-    member_id_hash: bytes,
-    member_id_fingerprint: str,
-    patreon_user_id_hash: bytes,
-    patreon_user_id_fingerprint: str,
-    status: str | None,
-    metadata: JsonParam = None,
-) -> dict[str, Any] | None:
-    """Call `sp_patreon_membership_observe`."""
-
-    return _callproc_one(
-        "sp_patreon_membership_observe",
-        [
-            membership_id,
-            user_id,
-            external_account_id,
-            campaign_id,
-            member_id_hash,
-            member_id_fingerprint,
-            patreon_user_id_hash,
-            patreon_user_id_fingerprint,
-            status,
-            _json_param(metadata),
-        ],
-        context=f"observe_patreon_membership(user_id={user_id}, membership_id={membership_id})",
-        commit=True,
-    )
+def _observation_json(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Allowlist each observation. Only local keys and HMACs cross this boundary."""
+    member = row.get("observation") or {}
+    next_charge = row.get("next_charge_at")
+    if next_charge and next_charge.tzinfo is not None:
+        next_charge = next_charge.astimezone(timezone.utc).replace(tzinfo=None)
+    return {
+        "membership_id": row["membership_id"], "snapshot_id": row["snapshot_id"],
+        "campaign_id": member.get("campaign_id"), "membership_status": member.get("status"),
+        "member_hash": member["member_id_hash"].hex() if member else None,
+        "member_fp": member.get("member_id_fingerprint"),
+        "subject_hash": member["patreon_user_id_hash"].hex() if member else None,
+        "subject_fp": member.get("patreon_user_id_fingerprint"),
+        "status": row.get("entitlement_status"), "patron_status": row.get("patron_status_normalized"),
+        "payload_hash": row["payload_hash"].hex() if row.get("payload_hash") else None,
+        "tiers": row.get("tier_hashes_json") or [], "charge": row.get("last_charge_status_normalized"),
+        "next_charge": next_charge, "resync": int(bool(row.get("requires_resync"))),
+    }
 
 
 def upsert_patreon_entitlement_snapshot(
@@ -444,42 +407,41 @@ def upsert_patreon_entitlement_snapshot(
     grace_period_until: datetime | None,
     stale_after: datetime | None,
     reason: str | None,
+    expected_version: int,
+    observation: Mapping[str, Any] | None = None,
+    recovery_job_id: str | None = None,
+    job_id: str | None = None,
+    claim_version: int | None = None,
+    worker_id: str | None = None,
+    all_campaigns: bool = False,
+    other_observations: Sequence[Mapping[str, Any]] = (),
+    level_synced_at: datetime | None = None,
     safe_metadata: JsonParam = None,
 ) -> dict[str, Any] | None:
-    """Call `sp_patreon_entitlement_snapshot_upsert`.
+    """Publish only against the external account and version captured before I/O.
 
     The SQL procedure appends snapshot/history evidence and upserts the current
     normalized entitlement in one transaction.
     """
 
+    if not is_complete:
+        raise ValueError("Incomplete Patreon observations cannot be published")
+    primary = _observation_json({
+        "membership_id": membership_id, "snapshot_id": snapshot_id, "observation": observation,
+        "entitlement_status": entitlement_status, "patron_status_normalized": patron_status_normalized,
+        "payload_hash": payload_hash, "tier_hashes_json": tier_hashes_json,
+        "last_charge_status_normalized": last_charge_status_normalized, "next_charge_at": next_charge_at,
+        "requires_resync": requires_resync,
+    })
+    evidence = [primary, *(_observation_json(item) for item in other_observations)]
     return _callproc_one(
-        "sp_patreon_entitlement_snapshot_upsert",
+        "sp_patreon_entitlement_snapshot_upsert_v3",
         [
-            snapshot_id,
-            history_id,
-            current_id,
-            user_id,
-            external_account_id,
-            membership_id,
-            observed_at,
-            sync_source,
-            patron_status_normalized,
-            _json_param(tier_hashes_json),
-            last_charge_status_normalized,
-            next_charge_at,
-            payload_hash,
-            is_complete,
-            requires_resync,
-            entitlement_status,
-            link_status,
-            plan_code,
-            tier_code,
-            tier_name,
-            next_renewal_at,
-            grace_period_until,
-            stale_after,
-            reason,
-            _json_param(safe_metadata),
+            _json_param(evidence), history_id, current_id, user_id, external_account_id,
+            observed_at, sync_source, entitlement_status, link_status, plan_code, tier_code,
+            tier_name, next_renewal_at, grace_period_until, stale_after, reason,
+            _json_param(safe_metadata), expected_version, recovery_job_id, job_id, claim_version,
+            worker_id, all_campaigns, level_synced_at or observed_at,
         ],
         context=f"upsert_patreon_entitlement_snapshot(user_id={user_id}, snapshot_id={snapshot_id})",
         commit=True,
@@ -497,18 +459,46 @@ def get_entitlement_by_user_hash(user_hash: str) -> dict[str, Any] | None:
 
 
 def get_patreon_link_by_provider_sub_hash(*, provider_sub_hash: bytes) -> dict[str, Any] | None:
-    """Resolve an active Patreon external account by provider subject hash.
-
-    This wraps the existing provider-generic `sp_get_user_by_external_account`
-    procedure.  Patreon callers must use the returned user only as link and
-    entitlement authority, never as a login/session authority.
-    """
-
+    """Resolve the active account and its version in a single read."""
+    if not provider_sub_hash:
+        raise ValueError("Patreon subject hash is required")
     return _callproc_one(
-        "sp_get_user_by_external_account",
-        ["patreon", provider_sub_hash],
+        "sp_patreon_link_versions_v2",
+        [None, provider_sub_hash, None],
         context="get_patreon_link_by_provider_sub_hash(provider=patreon)",
     )
+
+
+def _scan_rows(procedure: str, parameters: list[Any], key: str) -> list[dict[str, Any]]:
+    """Keyset walk in one local read transaction. No connection is held over HTTP."""
+    def _operation():
+        rows = []
+        with get_connection() as con, con.cursor() as cur:
+            last = None
+            while True:
+                cur.callproc(procedure, [*parameters, last])
+                if not _advance_to_result_set(cur):
+                    raise RuntimeError("Missing Patreon scan result")
+                page = _fetch_all_dicts(cur)
+                if len(rows) + len(page) > 100_000:
+                    raise RuntimeError("Patreon local scan capacity exceeded")
+                rows.extend(page)
+                if len(page) < 500:
+                    return rows
+                if not page[-1][key] or page[-1][key] == last:
+                    raise RuntimeError("Patreon scan failed to advance")
+                last = page[-1][key]
+
+    return handle_db_operation(_operation, error_context=procedure)
+
+
+def get_patreon_scan_targets(*, user_id: str | None = None) -> list[dict[str, Any]]:
+    return _scan_rows("sp_patreon_link_versions_v2", [user_id, None], "external_account_id")
+
+
+def get_patreon_link_versions(*, user_id: str | None = None) -> dict[str, int]:
+    return {row["external_account_id"]: int(row["observation_version"])
+            for row in get_patreon_scan_targets(user_id=user_id)}
 
 
 def list_active_patreon_memberships(
@@ -517,19 +507,9 @@ def list_active_patreon_memberships(
     user_id: str | None = None,
     member_id_hash: bytes | None = None,
 ) -> list[dict[str, Any]]:
-    """Call `sp_patreon_list_active_memberships` (server-only reconciliation read).
-
-    Unlike the admin lists this raises on failure: reconciliation must never
-    mistake a DB error for "no memberships".
-    """
-
-    def _operation() -> list[dict[str, Any]]:
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc("sp_patreon_list_active_memberships", [campaign_id, user_id, member_id_hash])
-            return _fetch_all_dicts(cur)
-
-    return handle_db_operation(_operation, error_context="list_active_patreon_memberships()") or []
+    """Local reconciliation failures must propagate to the worker."""
+    return _scan_rows("sp_patreon_list_active_memberships_v2",
+                      [campaign_id, user_id, member_id_hash], "membership_id")
 
 
 # =============================================================================
@@ -607,47 +587,22 @@ def retire_unconfigured_patreon_catalog(
 # =============================================================================
 
 
-def record_patreon_webhook_delivery(
-    *,
-    delivery_id: str,
-    delivery_hash: bytes,
-    event_type: str,
-    member_id_hash: bytes | None,
-    campaign_id_hash: bytes | None,
-    raw_body_sha256: bytes,
-    signature_valid: bool,
-    status: str | None,
-    sanitized_metadata: JsonParam = None,
-) -> dict[str, Any] | None:
-    """Call `sp_patreon_webhook_delivery_record` for local idempotency."""
-
-    return _callproc_one(
-        "sp_patreon_webhook_delivery_record",
-        [
-            delivery_id,
-            delivery_hash,
-            event_type,
-            member_id_hash,
-            campaign_id_hash,
-            raw_body_sha256,
-            signature_valid,
-            status,
-            _json_param(sanitized_metadata),
-        ],
-        context=f"record_patreon_webhook_delivery(event_type={event_type}, status={status})",
-        commit=True,
+def accept_patreon_webhook(
+    *, delivery_id: str, delivery_hash: bytes, event_type: str,
+    member_id_hash: bytes | None, campaign_id_hash: bytes | None,
+    raw_body_sha256: bytes, provider_sub_hash: bytes | None,
+    allowed: bool, retention_days: int, max_attempts: int,
+) -> dict[str, Any]:
+    """Acknowledge only a committed discard, a queued observation or a final duplicate."""
+    result = _callproc_one(
+        "sp_patreon_webhook_accept",
+        [delivery_id, delivery_hash, event_type, member_id_hash, campaign_id_hash, raw_body_sha256,
+         provider_sub_hash, allowed, retention_days, _attempt_limit(max_attempts)],
+        context="accept_patreon_webhook()", commit=True,
     )
-
-
-def mark_patreon_webhook_delivery(*, delivery_id: str, status: str) -> dict[str, Any] | None:
-    """Call `sp_patreon_webhook_delivery_mark` with the delivery's final outcome."""
-
-    return _callproc_one(
-        "sp_patreon_webhook_delivery_mark",
-        [delivery_id, status],
-        context=f"mark_patreon_webhook_delivery(delivery_id={delivery_id}, status={status})",
-        commit=True,
-    )
+    if not result or result.get("delivery_status") not in {"processed", "ignored", "replay"}:
+        raise RuntimeError("Patreon delivery outcome is not durable")
+    return result
 
 
 # =============================================================================
@@ -667,11 +622,13 @@ def enqueue_patreon_sync_job(
     not_before: datetime | None,
     source: str,
     sanitized_metadata: JsonParam = None,
+    expected_external_account_id: str | None = None,
+    max_attempts: int | None = None,
 ) -> dict[str, Any] | None:
-    """Call `sp_patreon_sync_job_enqueue`."""
+    """Queue for the account that is current under the database lock."""
 
     return _callproc_one(
-        "sp_patreon_sync_job_enqueue",
+        "sp_patreon_sync_job_enqueue_v3",
         [
             job_id,
             job_type,
@@ -683,6 +640,9 @@ def enqueue_patreon_sync_job(
             not_before,
             source,
             _json_param(sanitized_metadata),
+            expected_external_account_id,
+            _attempt_limit(max_attempts),
+            True,
         ],
         context=f"enqueue_patreon_sync_job(job_id={job_id}, job_type={job_type}, source={source})",
         commit=True,
@@ -700,22 +660,32 @@ def claim_patreon_sync_jobs(*, worker_id: str, limit: int, lease_seconds: int) -
     )
 
 
+def renew_patreon_sync_job(*, job_id: str, worker_id: str, claim_version: int, lease_seconds: int) -> bool:
+    result = _callproc_one(
+        "sp_patreon_sync_job_renew", [job_id, worker_id, claim_version, lease_seconds],
+        context="renew_patreon_sync_job()", commit=True,
+    )
+    return bool(result and result.get("renewed"))
+
+
 def complete_patreon_sync_job(
     *,
+    worker_id: str,
+    claim_version: int,
     job_id: str,
     status: str,
     retry_after_seconds: int | None,
     last_error_redacted: str | None,
 ) -> dict[str, Any] | None:
-    """Call `sp_patreon_sync_job_complete`.
+    """Call `sp_patreon_sync_job_complete_v2` with the current claim.
 
     Fail/retry outcomes are represented by the SQL `p_status` value; there is no
     separate fail procedure in Phase 2 SQL.
     """
 
     return _callproc_one(
-        "sp_patreon_sync_job_complete",
-        [job_id, status, retry_after_seconds, last_error_redacted],
+        "sp_patreon_sync_job_complete_v2",
+        [job_id, status, retry_after_seconds, last_error_redacted, worker_id, claim_version],
         context=f"complete_patreon_sync_job(job_id={job_id}, status={status})",
         commit=True,
     )
@@ -1120,11 +1090,12 @@ __all__ = [
     "get_patreon_creator_token_health",
     "get_patreon_provider_token_state",
     "insert_patreon_raw_payload_quarantine",
-    "link_patreon_account",
+    "get_patreon_link_versions",
+    "get_patreon_scan_targets",
+    "renew_patreon_sync_job",
     "list_active_patreon_memberships",
     "list_patreon_entitlement_history_admin",
     "list_patreon_entitlements_admin",
-    "mark_patreon_webhook_delivery",
     "retire_unconfigured_patreon_catalog",
     "upsert_patreon_catalog_campaign",
     "upsert_patreon_catalog_tier",
@@ -1132,8 +1103,7 @@ __all__ = [
     "list_patreon_sync_jobs_admin",
     "list_patreon_tier_map_admin",
     "list_patreon_webhooks_admin",
-    "observe_patreon_membership",
-    "record_patreon_webhook_delivery",
+    "accept_patreon_webhook",
     "record_patreon_activity",
     "record_patreon_creator_token_degraded",
     "quarantine_patreon_raw_payload",

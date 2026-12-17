@@ -21,8 +21,8 @@ request
          validate_session -> request.state.user, session_id = the token's session_id claim, auth_method = "session"
        never rejects the request
   -> APIAuditMiddleware
-       skip if OPTIONS, or path is /ping, /health, /metrics, /docs, /redoc, /openapi.json,
-       /auth/validate or /webhooks/email (exact or sub-path)
+       skip if OPTIONS, or path is /ping, /system/ping, /health, /metrics, /docs, /redoc,
+       /openapi.json, /documentation, /auth/validate or /webhooks/email (exact or sub-path)
        read user, session_id (never token bytes), project and auth_method from request.state
        redact headers/query; enable capture of at most 64 KiB during normal body reads
        CALL sp_log_api_request  (synchronous, before the route runs; response_status = 0)
@@ -61,7 +61,9 @@ Activity rows come from three places:
     validate_session -> LogContext (user, project)
   run the handler
     success and log_success and activity_type -> ActivityLogger.log_activity(...)
-    AppException or unexpected error and activity_type -> log_activity(..., success = false)
+    AppException or unexpected error and activity_type
+      -> log_activity(failure type, ..., success = false)
+  no LogContext (no `credentials` parameter, or require_auth=False) -> no activity row
 
 services (email, OAuth, Patreon, billing, password flows)
   -> ActivityLogger.log_activity(...) with domain details
@@ -75,8 +77,15 @@ database triggers on users, projects, groups, memberships, roles, permissions, s
 failure to write is logged and ignored.
 
 The decorator records `details` as `{"operation", "success", "duration_seconds", "request_id"}`,
-plus `error_code` and `error_message` on failure. Read-only audit routes pass `activity_type=None`,
-so reading logs writes no activity rows. The dashboard routes pass `admin_action` with
+plus `error_code` and `error_message` on failure. A failure keeps the route's activity type,
+except that `user_login` becomes `user_login_failed` and `project_switched` becomes
+`project_switch_failed`, so a refused sign-in or project switch never reads as done. The
+unauthenticated decorator used by the sign-in routes applies the same rule.
+
+The audit reads, `GET /auth/validate`, `GET /users/profile`, `GET /users/access-summary` and the
+API-key reads pass `activity_type=None`, so reading them writes no activity row. The API-key
+changes under `/users/api-keys` pass `None` as well, because the `user_project_api_keys` triggers
+already write the `api_key_*` row. The dashboard routes pass `admin_action` with
 `log_success=False`, so only their failures (for example a `403`) are logged.
 
 ## Reading endpoints

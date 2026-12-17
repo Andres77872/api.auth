@@ -9,7 +9,7 @@ never paste Stripe keys, webhook secrets, signatures, the S2S bearer, or request
 
 The route answers `401` `Unauthorized.` until all of these hold:
 
-- `BILLING_ENABLED` and `BILLING_S2S_ENABLED` are on;
+- `BILLING_ENABLED` is on;
 - `BILLING_S2S_BEARER_TOKEN` and `BILLING_ID_HMAC_SECRET` are set;
 - the caller sends `Authorization: Bearer <BILLING_S2S_BEARER_TOKEN>` exactly. A user access
   token, a cookie, or an API key is never accepted.
@@ -36,11 +36,9 @@ the catalog.
 - `BILLING_RETURN_URL_ALLOWLIST` is empty. An
   empty allowlist allows no return URL, so every Checkout and Portal request is refused. Set the
   consuming apps' origins and reload.
-- One of the four flags is off. Checkout needs `BILLING_ENABLED`, `BILLING_CHECKOUT_ENABLED`,
-  `STRIPE_BILLING_ENABLED`, and `STRIPE_CHECKOUT_ENABLED`; Portal needs `BILLING_PORTAL_ENABLED`
-  and `STRIPE_PORTAL_ENABLED` in place of the Checkout pair. `STRIPE_BILLING_ENABLED` is the one
-  most often missed, because Stripe health reports `ready` without it.
-  `GET /admin/billing/{group_hash}` lists missing flags under `readiness.missing`.
+- `BILLING_ENABLED` is off. It is the only server switch: a group's own `checkout_enabled` or
+  `portal_enabled` decides the rest, and a group with it off answers `422`, not `503`.
+  `GET /admin/billing/{group_hash}` lists what is missing under `readiness.missing`.
 - Checkout only: the group's credentials cannot be decrypted (the key id they were saved under is
   neither the active key id nor in `BILLING_PROVIDER_REF_DECRYPTION_KEYS_JSON`); the lookup key
   matches no active price in the group's Stripe account; or `BILLING_PROVIDER_REF_ENCRYPTION_KEY`
@@ -127,9 +125,21 @@ verbatim). Catalog labels, lookup keys, or `features` values starting with `sub_
 
 ### Resync never changes anything
 
-- `status` `disabled`: `BILLING_SYNC_ENABLED` is off.
-- Nothing processes jobs: `src/workers/billing_sync_worker.py` is not running, or neither
-  `BILLING_SYNC_ENABLED` nor `STRIPE_SYNC_ENABLED` is on. Check `billing_sync` in health.
+- `status` `disabled`: the project's billing group has `sync_enabled` off, or the project has
+  no billing group. Turn the group's sync on ([capabilities](reference.md#capabilities)).
+- Nothing processes jobs: `src/workers/billing_sync_worker.py` is not running, or
+  `BILLING_ENABLED` is off (worker heartbeat reason `billing_disabled`). Check `billing_sync` in
+  health.
+- The job stays `pending`: the group's `sync_enabled` is now off, so the worker does not claim
+  it. It waits, attempts untouched, and runs once the group's sync is turned on; no new resync
+  is needed.
+- The job is in `retry` with `last_error_redacted` `group_sync_disabled`: the group's
+  `sync_enabled` was turned off after the worker claimed the job, or the worker could not read
+  the group (heartbeat status `disabled`, same reason). It ran nothing and is due again after
+  5 minutes; it runs once the group's sync is on and the group can be read.
+- The job failed with `last_error_redacted` `billing_group_missing`: it has no billing group,
+  for example because its group was deleted, so it can never run. Request a new resync; it is
+  queued for the project's current billing group.
 - The job completed with `last_error_redacted` `no_provider_refs`: the user has no Stripe
   customer in the project's billing group (never started a Checkout there), so there is
   nothing to fetch. `no_provider_subscription`: the customer has no subscription in Stripe.
@@ -157,7 +167,7 @@ limit is applied.
 
 Nothing is processed; Stripe retries.
 
-- `BILLING_ENABLED` or `STRIPE_WEBHOOKS_ENABLED` is off, or `BILLING_ID_HMAC_SECRET` is empty.
+- `BILLING_ENABLED` is off, or `BILLING_ID_HMAC_SECRET` is empty.
 - Path-scoped route: the group hash in the URL is wrong, the group is not `active`,
   `webhooks_enabled` is off, its credentials are not `active`, or it has no webhook secret (or
   the secret cannot be decrypted). These look identical from outside; check the group with
@@ -176,8 +186,8 @@ The event was verified but not applied; Stripe retries, and the retry is process
 - A purchase fact could not be written. No sync job can create a purchase, so the event has
   to be delivered again.
 - A subscription could not be read from Stripe or written, and the sync job that would repair
-  it could not be queued either. No job is queued while both `BILLING_SYNC_ENABLED` and
-  `STRIPE_SYNC_ENABLED` are off, so with sync off every such event answers `500`.
+  it could not be queued either. No job is queued while the group's `sync_enabled` is off, so
+  with it off every such event answers `500`. Turn it on together with `webhooks_enabled`.
 - The classifier raised on a purchase event, or processing failed unexpectedly.
 
 These usually mean the database was unavailable. If the `500` repeats while the database is
@@ -261,8 +271,8 @@ Deliveries of subscription, invoice, or subscription Checkout events end `resync
 - Stripe is rate limiting the account (`429`).
 
 While the cause lasts, each event queues a sync job and the plan changes when the worker runs
-it, as long as `BILLING_SYNC_ENABLED` or `STRIPE_SYNC_ENABLED` is on; with both off the events
-answer `500`. If the server will not be able to reach Stripe for a while, set
+it, as long as the group's `sync_enabled` is on; with it off the events answer `500`. If the
+server will not be able to reach Stripe for a while, set
 `STRIPE_WEBHOOK_SUBSCRIPTION_READ_ENABLED=false` so the webhook stops trying and hands every
 subscription event to the worker.
 
@@ -290,9 +300,11 @@ The provider registry has no `stripe` row. Run
 
 ### Enabling a capability returns 400
 
-`details.missing` names each unmet prerequisite ([capabilities](reference.md#capabilities)).
-Global names (`BILLING_ENABLED`, `STRIPE_BILLING_ENABLED`, ...) need a config change and reload;
-group names need a credential save (`stripe_secret_key`, `stripe_webhook_secret`,
+The answer names only the capability. `GET /admin/billing/{group_hash}` names each unmet
+prerequisite in `readiness.missing`, for every capability at once; the
+[capabilities](reference.md#capabilities) table says which capability each name blocks.
+Server settings (`BILLING_ENABLED`, `BILLING_RETURN_URL_ALLOWLIST`) need a config change and
+reload; group names need a credential save (`stripe_secret_key`, `stripe_webhook_secret`,
 `stripe_portal_configuration_id`), a status change (`billing_group_active`), or a provisioned
 catalog item (`active_catalog_price`).
 
@@ -333,8 +345,10 @@ The project is attached to another group. Detach it there first.
 
 ### Health reports Stripe ready but Checkout returns 503
 
-Stripe readiness counts any billing or Stripe flag as enabled. Check `BILLING_ENABLED` and
-`STRIPE_BILLING_ENABLED` by name.
+Stripe readiness does not check Checkout: it covers `BILLING_ENABLED`, the SDK and API
+versions, the allowed event types, and counts of group credentials.
+`billing.readiness.checkout_ready` is `false` while `BILLING_RETURN_URL_ALLOWLIST` is empty.
+For the other causes see [Checkout or Portal returns 503](#checkout-or-portal-returns-503).
 
 ### The plan is missing or none
 

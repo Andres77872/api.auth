@@ -12,8 +12,9 @@ filter, summarize and export these records for security reviews, investigations 
 | `activity_logs` | The `@log_and_handle_errors` decorator, explicit `ActivityLogger` calls in services, and database triggers on users, projects, groups, roles, permissions, sessions and API keys | Business event, such as `user_update` or `api_key_revoked` | `/admin/activity*`, security events, `/admin/users/{user_id}/activity`, export source `activity` |
 | `email_messages` | The email enqueue path; updated by the outbox worker and provider webhooks | Transactional email | `GET /admin/email/logs` |
 
-The runtime `ActivityType` enum has 112 members; triggers also write types outside it (for
-example `api_key_created`, `role_assigned`). See [reference.md](reference.md#activity-types).
+The runtime `ActivityType` enum has 104 members; triggers also write types outside it (for
+example `api_key_created`, `role_assigned`). Only a sign-in writes `user_login`; see
+[reference.md](reference.md#activity-types).
 
 ## Route families
 
@@ -41,8 +42,9 @@ apply to this suite:
   records.
 - **Nothing is deleted automatically.** `sp_cleanup_old_activity_logs` exists but nothing calls it,
   and `api_audit_log` has no cleanup procedure.
-- **Audit reads are audit events.** Any `/admin/` request by a root or admin user is stored with
-  `security_event = true`, so reviewing logs adds security events.
+- **Admin reads are audited but not flagged.** Every `/admin/` request is stored in
+  `api_audit_log`, but only `POST`, `PUT`, `PATCH` and `DELETE` requests by a root or admin user get
+  `security_event = true`, so reviewing logs does not add security events.
 - **`error_code` and `error_message` are usually empty.** The middleware cannot read the body of a
   handled error response; these columns are filled only when an unhandled exception escapes.
 

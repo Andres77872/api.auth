@@ -19,7 +19,6 @@ from fastapi import APIRouter, Depends, Form, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
-from src.Util.activity_logger import ActivityType
 from src.Util.api_key_security import generate_api_key_token
 from src.Util.db import (
     create_api_key,
@@ -157,8 +156,9 @@ def _require_recent_reauth_for_user_api_key_mutation(current_user: dict, operati
 )
 @log_and_handle_errors(
     operation_name="user_create_api_key",
-    activity_type=ActivityType.USER_LOGIN,
-    log_success=True,
+    # trg_after_api_key_insert writes the api_key_created row, so the route writes none.
+    activity_type=None,
+    log_success=False,
 )
 async def user_create_api_key(
     request: Request,
@@ -273,7 +273,7 @@ async def user_create_api_key(
 @router.get("")
 @log_and_handle_errors(
     operation_name="user_list_api_keys",
-    activity_type=ActivityType.USER_LOGIN,
+    activity_type=None,  # Read-only, no activity logging needed
     log_success=False,
 )
 async def user_list_api_keys(
@@ -349,7 +349,7 @@ async def user_list_api_keys(
 @router.get("/{key_id}", responses={404: _KEY_NOT_FOUND_404_RESPONSE})
 @log_and_handle_errors(
     operation_name="user_get_api_key",
-    activity_type=ActivityType.USER_LOGIN,
+    activity_type=None,  # Read-only, no activity logging needed
     log_success=False,
 )
 async def user_get_api_key(
@@ -397,8 +397,10 @@ async def user_get_api_key(
 )
 @log_and_handle_errors(
     operation_name="user_update_api_key",
-    activity_type=ActivityType.USER_LOGIN,
-    log_success=True,
+    # trg_after_api_key_update writes api_key_updated or api_key_reactivated, so the route
+    # writes none.
+    activity_type=None,
+    log_success=False,
 )
 async def user_update_api_key(
     request: Request,
@@ -496,8 +498,9 @@ async def user_update_api_key(
 )
 @log_and_handle_errors(
     operation_name="user_revoke_api_key",
-    activity_type=ActivityType.USER_LOGIN,
-    log_success=True,
+    # trg_after_api_key_update writes the api_key_revoked row, so the route writes none.
+    activity_type=None,
+    log_success=False,
 )
 async def user_revoke_api_key(
     request: Request,

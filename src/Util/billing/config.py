@@ -10,17 +10,20 @@ database.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlparse
 
+from src.Util.auth_constants import BILLING_IGNORED_FLAG_ENV_NAMES
 
+
+logger = logging.getLogger(__name__)
+
+# The one global kill switch. Checkout, portal, provisioning, webhooks and sync are
+# capabilities of each billing group, turned on through the admin API.
 BILLING_ENABLED_ENV = "BILLING_ENABLED"
-BILLING_S2S_ENABLED_ENV = "BILLING_S2S_ENABLED"
-BILLING_CHECKOUT_ENABLED_ENV = "BILLING_CHECKOUT_ENABLED"
-BILLING_PORTAL_ENABLED_ENV = "BILLING_PORTAL_ENABLED"
-BILLING_SYNC_ENABLED_ENV = "BILLING_SYNC_ENABLED"
 BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV = "BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION"
 BILLING_S2S_BEARER_TOKEN_ENV = "BILLING_S2S_BEARER_TOKEN"
 BILLING_ID_HMAC_SECRET_ENV = "BILLING_ID_HMAC_SECRET"
@@ -48,10 +51,6 @@ class BillingConfigError(RuntimeError):
 @dataclass(frozen=True)
 class BillingConfig:
     billing_enabled: bool = False
-    s2s_enabled: bool = False
-    checkout_enabled: bool = False
-    portal_enabled: bool = False
-    sync_enabled: bool = False
     s2s_bearer_token: str | None = field(default=None, repr=False)
     id_hmac_secret: str | None = field(default=None, repr=False)
     provider_ref_encryption_key: str | None = field(default=None, repr=False)
@@ -68,17 +67,11 @@ class BillingConfig:
 
     @property
     def primary_feature_flags(self) -> dict[str, bool]:
-        return {
-            "billing": self.billing_enabled,
-            "s2s": self.s2s_enabled,
-            "checkout": self.checkout_enabled,
-            "portal": self.portal_enabled,
-            "sync": self.sync_enabled,
-        }
+        return {"billing": self.billing_enabled}
 
     @property
     def disabled(self) -> bool:
-        return not any(self.primary_feature_flags.values())
+        return not self.billing_enabled
 
     @property
     def decryption_keys_by_id(self) -> dict[str, str]:
@@ -197,15 +190,38 @@ def is_return_url_allowed(url: str, allowlist: Sequence[str]) -> bool:
     return bool(candidate and candidate in allowed)
 
 
+def ignored_billing_flags_present(env: Mapping[str, str] | None = None) -> list[str]:
+    """Names of the retired global capability switches set in ``env`` (names only, never values)."""
+
+    values = _env(env)
+    return [name for name in BILLING_IGNORED_FLAG_ENV_NAMES if _get(values, name)]
+
+
+_ignored_flags_logged = False
+
+
+def _log_ignored_flags_once(values: Mapping[str, str]) -> None:
+    global _ignored_flags_logged
+    if _ignored_flags_logged:
+        return
+    present = ignored_billing_flags_present(values)
+    if present:
+        _ignored_flags_logged = True
+        logger.warning(
+            "Ignoring retired billing switches %s: only %s is global; turn each capability on per "
+            "billing group through the admin API.",
+            ", ".join(present),
+            BILLING_ENABLED_ENV,
+        )
+
+
 def load_billing_config(*, env: Mapping[str, str] | None = None) -> BillingConfig:
     values = _env(env)
+    if env is None:
+        _log_ignored_flags_once(values)
     return_urls = _get(values, BILLING_RETURN_URL_ALLOWLIST_ENV)
     return BillingConfig(
         billing_enabled=_bool(_get(values, BILLING_ENABLED_ENV), default=False),
-        s2s_enabled=_bool(_get(values, BILLING_S2S_ENABLED_ENV), default=False),
-        checkout_enabled=_bool(_get(values, BILLING_CHECKOUT_ENABLED_ENV), default=False),
-        portal_enabled=_bool(_get(values, BILLING_PORTAL_ENABLED_ENV), default=False),
-        sync_enabled=_bool(_get(values, BILLING_SYNC_ENABLED_ENV), default=False),
         checkout_reject_second_subscription=_bool(
             _get(values, BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV), default=False
         ),
@@ -237,30 +253,24 @@ def validate_billing_readiness(
     *,
     provider_readinesses: Sequence[Any] | None = None,
 ) -> BillingReadiness:
-    """Return fail-closed readiness without disclosing secret values."""
+    """Return fail-closed readiness without disclosing secret values.
+
+    Only ``BILLING_ENABLED`` is global; each capability is turned on per billing group. So
+    readiness requires what every group needs (the id HMAC secret and the key that encrypts
+    group credentials) and reports what only some uses need: ``s2s_ready`` when the S2S
+    bearer is configured, ``checkout_ready``/``portal_ready`` when return URLs are allowed.
+    """
 
     if config.disabled:
         return BillingReadiness(ready=False, status="disabled", enabled=False)
 
     missing: list[str] = []
     degraded: list[str] = []
-    required: list[tuple[str, Any]] = []
-
-    if any(config.primary_feature_flags.values()):
-        required.append((BILLING_ID_HMAC_SECRET_ENV, config.id_hmac_secret))
-    if config.s2s_enabled:
-        required.append((BILLING_S2S_BEARER_TOKEN_ENV, config.s2s_bearer_token))
-    if config.checkout_enabled or config.portal_enabled or config.sync_enabled:
-        required.extend(
-            [
-                (BILLING_PROVIDER_REF_ENCRYPTION_KEY_ENV, config.provider_ref_encryption_key),
-                (BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID_ENV, config.provider_ref_encryption_key_id),
-            ]
-        )
-    if config.checkout_enabled and not config.return_url_allowlist:
-        missing.append(BILLING_RETURN_URL_ALLOWLIST_ENV)
-    if config.portal_enabled and not config.return_url_allowlist:
-        missing.append(BILLING_RETURN_URL_ALLOWLIST_ENV)
+    required: list[tuple[str, Any]] = [
+        (BILLING_ID_HMAC_SECRET_ENV, config.id_hmac_secret),
+        (BILLING_PROVIDER_REF_ENCRYPTION_KEY_ENV, config.provider_ref_encryption_key),
+        (BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID_ENV, config.provider_ref_encryption_key_id),
+    ]
 
     for name, value in required:
         if not value and name not in missing:
@@ -289,49 +299,48 @@ def validate_billing_readiness(
             sync_ready=False,
         )
 
+    s2s_ready = bool(config.s2s_bearer_token)
     if degraded:
         return BillingReadiness(
             ready=False,
             status="degraded",
             enabled=config.billing_enabled,
             degraded=sorted(set(degraded)),
-            s2s_ready=config.s2s_enabled,
-            checkout_ready=False if config.checkout_enabled else False,
-            portal_ready=False if config.portal_enabled else False,
-            sync_ready=False if config.sync_enabled else False,
+            s2s_ready=s2s_ready,
+            checkout_ready=False,
+            portal_ready=False,
+            sync_ready=False,
         )
 
+    return_urls_allowed = bool(config.return_url_allowlist)
     return BillingReadiness(
         ready=True,
         status="ready",
         enabled=config.billing_enabled,
-        s2s_ready=config.s2s_enabled,
-        checkout_ready=config.checkout_enabled,
-        portal_ready=config.portal_enabled,
-        sync_ready=config.sync_enabled,
+        s2s_ready=s2s_ready,
+        checkout_ready=return_urls_allowed,
+        portal_ready=return_urls_allowed,
+        sync_ready=True,
     )
 
 
 __all__ = [
-    "BILLING_CHECKOUT_ENABLED_ENV",
     "BILLING_CHECKOUT_REJECT_SECOND_SUBSCRIPTION_ENV",
     "BILLING_ENABLED_ENV",
     "BILLING_ID_HMAC_SECRET_ENV",
-    "BILLING_PORTAL_ENABLED_ENV",
     "BILLING_PROVIDER_REF_DECRYPTION_KEYS_JSON_ENV",
     "BILLING_PROVIDER_REF_ENCRYPTION_KEY_ENV",
     "BILLING_PROVIDER_REF_ENCRYPTION_KEY_ID_ENV",
     "BILLING_RAW_PAYLOAD_RETENTION_DAYS_ENV",
     "BILLING_RETURN_URL_ALLOWLIST_ENV",
     "BILLING_S2S_BEARER_TOKEN_ENV",
-    "BILLING_S2S_ENABLED_ENV",
     "BILLING_S2S_RATE_LIMIT_ENV",
     "BILLING_S2S_RATE_WINDOW_SECONDS_ENV",
-    "BILLING_SYNC_ENABLED_ENV",
     "BILLING_WEBHOOK_DELIVERY_RETENTION_DAYS_ENV",
     "BillingConfig",
     "BillingConfigError",
     "BillingReadiness",
+    "ignored_billing_flags_present",
     "is_return_url_allowed",
     "load_billing_config",
     "parse_return_url_allowlist",

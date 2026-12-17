@@ -555,11 +555,14 @@ CREATE TABLE activity_catalog (
 ### Original Core Activity Types (First 40)
 
 The tables below document the original `act-cat-001` through `act-cat-040`
-catalog. The authoritative seed now continues through `act-cat-090` and resumes at
-`act-cat-107` through `act-cat-127`; inspect
-`schemas/tables/08_activity_logging_tables.sql` for the email, Google OAuth,
-Patreon, and provider-agnostic OAuth additions. Billing IDs `act-cat-091` through
-`act-cat-106` exist in runtime constants but are not currently present in the SQL seed.
+catalog. The authoritative seed now continues through `act-cat-063`, resumes at
+`act-cat-075` through `act-cat-090`, and again at `act-cat-107` through `act-cat-129`;
+inspect `schemas/tables/08_activity_logging_tables.sql` for the email, Patreon,
+provider-agnostic OAuth and project-switch (`project_switched`, `project_switch_failed`)
+additions. `act-cat-064` through `act-cat-074` belong to the retired `google_oauth_*`
+rows, which existing databases keep inactive; never reuse them. Billing IDs
+`act-cat-091` through `act-cat-106` exist in runtime constants but are not currently
+present in the SQL seed.
 
 #### Authentication (5 types)
 

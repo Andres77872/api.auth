@@ -7,8 +7,8 @@ metrics, operational hooks, and fail-closed stale/degraded provider failures.
 This worker is an entitlement/link synchronizer only.  It never registers routes,
 never issues local sessions/JWTs/refresh tokens/cookies/API keys, and never logs
 raw Patreon IDs, emails, payloads, signatures, hash prefixes, fingerprints, or
-creator-token material.  Runtime wiring in ``src/main.py`` is intentionally a
-later SDD phase.
+creator-token material. The worker runs in a separate process. MySQL owns
+job leases and Redis coordinates provider budgets, scheduling and health.
 """
 
 from __future__ import annotations
@@ -22,15 +22,18 @@ import random
 import signal
 import time
 import uuid
-from dataclasses import dataclass, field, is_dataclass, asdict
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 import src.Util.db_config as db_config
 from src.Util import auth_constants as constants
 from src.Util.db import db_patreon
+from src.Util.patreon import progress
 from src.Util.patreon import sync as patreon_sync
-from src.Util.patreon.catalog import campaign_db_id, ensure_patreon_catalog_safely, raw_campaign_id_for
+from src.Util.patreon.reconciliation import Reconciliation
+from src.Util.patreon.catalog import ensure_patreon_catalog_safely
 from src.Util.patreon.client import PatreonClient, PatreonUnauthorizedError
 from src.Util.patreon.config import PatreonConfigError, load_patreon_config
 from src.Util.patreon.security import hash_patreon_identifier, sanitize_patreon_log_value
@@ -191,48 +194,7 @@ def _int_field(value: Any, *names: str, default: int = 0) -> int:
     return default
 
 
-def _member_data_from_page(page: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    data = page.get("data")
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, Mapping)]
-    if isinstance(data, Mapping):
-        return [data]
-    return []
-
-
-def _member_payload(page: Mapping[str, Any], member: Mapping[str, Any]) -> dict[str, Any]:
-    payload: dict[str, Any] = {"data": [member]}
-    included = page.get("included")
-    if isinstance(included, list):
-        payload["included"] = included
-    return payload
-
-
-def _relationships(member: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    rel = _plain_mapping(member).get("relationships")
-    return rel if isinstance(rel, Mapping) else {}
-
-
-def _relationship_id(member: Mapping[str, Any] | None, name: str) -> str | None:
-    rel = _relationships(member).get(name)
-    if not isinstance(rel, Mapping):
-        return None
-    data = rel.get("data")
-    if isinstance(data, Mapping):
-        return _text_field(data, "id")
-    return None
-
-
-def _safe_result_metadata(result: patreon_sync.PatreonMemberSyncResult) -> dict[str, Any]:
-    return {
-        "status": result.status,
-        "plan_code": result.plan_code,
-        "tier_code": result.tier_code,
-        "link_status": result.link_status,
-        "tier_map_miss": result.tier_map_miss,
-        "resync_required": result.resync_required,
-        "persisted": result.persisted,
-    }
+LostClaim = patreon_sync.LostClaim
 
 
 def _safe_error_text(value: Any) -> str:
@@ -332,8 +294,9 @@ class PatreonSyncWorker:
         # Built on first use: a deployment with Patreon disabled (no creator token)
         # must still be able to start the worker without crashing the container.
         self._client = client if client is not None else patreon_client
+        # A scheduled pass and a claimed pass may overlap on one event loop.
+        self._claim: ContextVar[Mapping[str, Any]] = ContextVar("patreon_claim", default={})
         self._stopping = False
-        self._last_scheduled_sweep_monotonic: float | None = None
         self._next_scheduled_sweep_monotonic: float | None = None
         self._next_retention_monotonic: float | None = None
         self._next_token_check_monotonic: float | None = None
@@ -419,10 +382,9 @@ class PatreonSyncWorker:
         else:
             # Memberships reference campaign rows: keep the catalog mirror current.
             ensure_patreon_catalog_safely(self.config, db_module=self.db)
+            if self._scheduled_sweep_due():
+                self._enqueue_scheduled_sweep()
             results = await self.process_queued_jobs(limit=limit)
-            if not results and self._scheduled_sweep_due():
-                results = await self.run_full_campaign_sweep(now=now)
-                self._schedule_next_sweep()
             if not results:
                 results = [PatreonWorkerItemResult(status="noop", reason="no_claimed_jobs")]
 
@@ -445,13 +407,12 @@ class PatreonSyncWorker:
         if not campaign_ids:
             return [PatreonWorkerItemResult(status="noop", reason="no_configured_campaigns")]
 
-        results: list[PatreonWorkerItemResult] = []
-        for campaign_id in campaign_ids:
-            try:
-                results.append(await self._sync_campaign(campaign_id=campaign_id, now=now))
-            except Exception as exc:
-                results.append(await self._handle_provider_failure(error=exc, job_id=None, job_type=patreon_sync.JOB_TYPE_FULL_CAMPAIGN))
-        return results
+        try:
+            return [await self._reconcile(campaign_ids, now=now)]
+        except LostClaim:
+            raise
+        except Exception as exc:
+            return [await self._handle_provider_failure(error=exc, job_id=None, job_type=patreon_sync.JOB_TYPE_FULL_CAMPAIGN)]
 
     async def run_full_campaign_sync(self, *, now: datetime | None = None) -> list[PatreonWorkerItemResult]:
         """Operational hook for an explicit full source-of-truth campaign sync."""
@@ -468,35 +429,32 @@ class PatreonSyncWorker:
             return PatreonWorkerItemResult(status="noop", job_type=patreon_sync.JOB_TYPE_FULL_CAMPAIGN, reason="missing_campaign")
         try:
             return await self._sync_campaign(campaign_id=safe_campaign_id, now=now)
+        except LostClaim:
+            raise
         except Exception as exc:
             return await self._handle_provider_failure(error=exc, job_id=None, job_type=patreon_sync.JOB_TYPE_FULL_CAMPAIGN)
 
     async def process_queued_jobs(self, *, limit: int | None = None) -> list[PatreonWorkerItemResult]:
         if not self.sync_enabled:
             return [PatreonWorkerItemResult(status="disabled", reason="sync_disabled")]
-        try:
-            jobs = await _maybe_await(
-                self.db.claim_patreon_sync_jobs(
-                    worker_id=self.worker_id,
-                    limit=max(1, int(limit or self._worker_batch_size())),
-                    lease_seconds=max(1, self._worker_lease_seconds()),
-                )
-            )
-        except AttributeError:
-            jobs = await _maybe_await(
-                self.db.claim_patreon_sync_jobs(
-                    worker_id=self.worker_id,
-                    limit=max(1, int(limit or self._worker_batch_size())),
-                    lease_seconds=max(1, self._worker_lease_seconds()),
-                )
-            )
-        except Exception as exc:
-            logger.warning("Patreon sync job claim failed: %s", type(exc).__name__)
-            return [PatreonWorkerItemResult(status="claim_failed", reason=_safe_error_text(exc))]
-
-        results: list[PatreonWorkerItemResult] = []
-        for row in jobs or []:
-            results.append(await self._process_claimed_job(_plain_mapping(row)))
+        results = []
+        # Claim just in time so the last job in a batch does not lose its lease
+        # while earlier jobs are waiting for the provider.
+        for _ in range(max(1, int(limit or self._worker_batch_size()))):
+            try:
+                jobs = await _maybe_await(self.db.claim_patreon_sync_jobs(
+                    worker_id=self.worker_id, limit=1, lease_seconds=self._worker_lease_seconds(),
+                ))
+            except Exception as exc:
+                logger.warning("Patreon sync job claim failed: %s", type(exc).__name__)
+                results.append(PatreonWorkerItemResult(status="claim_failed", reason="claim_unavailable"))
+                break
+            if not jobs:
+                break
+            result = await self._process_claimed_job(_plain_mapping(jobs[0]))
+            results.append(result)
+            if result.reason in ("provider_rate_limited", "creator_token_invalid"):
+                break
         return results
 
     async def process_manual_resync_queue(self, *, limit: int | None = None) -> list[PatreonWorkerItemResult]:
@@ -829,274 +787,205 @@ class PatreonSyncWorker:
             self._next_scheduled_sweep_monotonic = now
         return now >= self._next_scheduled_sweep_monotonic
 
-    def _schedule_next_sweep(self) -> None:
+    def _enqueue_scheduled_sweep(self) -> None:
         interval = max(1, _int_field(self.config, "sync_interval_seconds", default=constants.DEFAULT_PATREON_SYNC_INTERVAL_SECONDS))
         jitter = max(0, _int_field(self.config, "sync_jitter_seconds", default=constants.DEFAULT_PATREON_SYNC_JITTER_SECONDS))
-        self._last_scheduled_sweep_monotonic = time.monotonic()
-        self._next_scheduled_sweep_monotonic = self._last_scheduled_sweep_monotonic + interval + random.SystemRandom().randint(0, jitter)
+        delay = interval + random.SystemRandom().randint(0, jitter)
+        key = progress.scope(self.config) + f":scheduled:{interval}:{jitter}"
+        try:
+            if not self.redis.get(key):
+                # Commit first. Multiple schedulers share the unique active job
+                # key, and a crash before setting the clock cannot skip a sweep.
+                result = self.db.enqueue_patreon_sync_job(
+                    job_id=f"psj-{uuid.uuid4().hex}", job_type="full_campaign", user_id=None,
+                    campaign_id=None, member_id_hash=None, priority=1, not_before=None, source="scheduled",
+                    dedupe_key_hash=patreon_sync.sync_job_dedupe_hash("full_campaign", "all"),
+                    max_attempts=self.config.sync_max_attempts, sanitized_metadata={"reason": "scheduled_sweep"},
+                )
+                if not result or not result.get("job_id"):
+                    raise RuntimeError("Missing scheduled Patreon job")
+                self.redis.set(key, "1", nx=True, ex=delay)
+            self._next_scheduled_sweep_monotonic = time.monotonic() + max(1, self.redis.ttl(key))
+        except Exception as exc:
+            logger.warning("Patreon sweep scheduling failed: %s", type(exc).__name__)
 
     async def _sync_campaign(self, *, campaign_id: str, now: datetime | None = None) -> PatreonWorkerItemResult:
-        pages_fetched = 0
-        members_seen = 0
-        members_persisted = 0
-        tier_map_misses = 0
-        member_failures = 0
-        seen_member_hashes: set[bytes] = set()
-        max_pages = _int_field(self.config, "api_max_pages_per_sync", default=constants.DEFAULT_PATREON_API_MAX_PAGES_PER_SYNC)
+        # An individual campaign alone cannot decide a global entitlement.
+        campaigns = self._campaign_ids()
+        if campaign_id not in campaigns:
+            raise patreon_sync.PatreonSyncError("Unconfigured Patreon campaign")
+        return await self._reconcile(campaigns, now=now)
 
-        async for page in patreon_sync.iter_campaign_member_pages(
-            self.client,
-            campaign_id,
-            max_pages=max_pages if max_pages > 0 else None,
-        ):
-            pages_fetched += 1
-            await self._maybe_quarantine_raw_payload(
-                source=constants.PATREON_SYNC_SOURCE_API_PULL,
-                payload=page,
-                capture_reason="campaign_sync_page",
-            )
-            for member in _member_data_from_page(page):
-                members_seen += 1
-                member_hash = self._member_hash(member)
-                if member_hash is not None:
-                    seen_member_hashes.add(member_hash)
-                # One bad member must not abort the sweep for everyone after it.
-                try:
-                    result = await self._process_member_payload(_member_payload(page, member), member=member, now=now)
-                except Exception as exc:  # noqa: BLE001
-                    member_failures += 1
-                    logger.warning("Patreon member sync failed: %s", type(exc).__name__)
-                    continue
-                members_persisted += 1 if result.persisted else 0
-                tier_map_misses += 1 if result.tier_map_miss else 0
-
-        # Only a complete sweep (every page, no member failures) may conclude that a
-        # linked member is gone: a partial read would downgrade paying patrons.
-        members_downgraded = 0
-        if not member_failures:
-            members_downgraded = await self._downgrade_absent_members(
-                campaign_db_id(campaign_id, self.config),
-                seen_member_hashes,
-                now=now,
-            )
-
-        await self._record_activity(
-            event="patreon_sync_completed",
-            outcome="completed" if not member_failures else "completed_with_member_failures",
-            details={
-                "pages_fetched": pages_fetched,
-                "members_seen": members_seen,
-                "members_persisted": members_persisted,
-                "tier_map_misses": tier_map_misses,
-                "member_failures": member_failures,
-                "members_downgraded": members_downgraded,
-            },
-        )
-        return PatreonWorkerItemResult(
-            status=patreon_sync.SYNC_JOB_STATUS_COMPLETED,
-            job_type=patreon_sync.JOB_TYPE_FULL_CAMPAIGN,
-            members_seen=members_seen,
-            members_persisted=members_persisted,
-            pages_fetched=pages_fetched,
-            tier_map_misses=tier_map_misses,
-            reason="member_failures_skipped" if member_failures else None,
-        )
-
-    def _member_hash(self, member: Mapping[str, Any]) -> bytes | None:
-        id_secret = _text_field(self.config, "id_hmac_secret", "provider_sub_pepper")
-        raw_member_id = _text_field(member, "id")
-        if not id_secret or not raw_member_id:
-            return None
+    async def _reconcile(self, campaigns: list[str], *, user_id: str | None = None, now=None) -> PatreonWorkerItemResult:
+        started = time.monotonic()
+        deadline = started + _int_field(self.config, "api_scan_seconds", default=constants.DEFAULT_PATREON_API_SCAN_SECONDS)
+        claim = self._claim.get()
+        full = user_id is None
+        kind = patreon_sync.JOB_TYPE_FULL_CAMPAIGN if full else patreon_sync.JOB_TYPE_USER_MEMBER
+        pages = seen = saved = misses = failures = discarded = 0
+        complete = False
+        counters = {}
+        stage = "resolution_failures"
         try:
-            return hash_patreon_identifier(raw_id=raw_member_id, kind="member", pepper=id_secret)
-        except Exception:
-            return None
-
-    async def _downgrade_absent_members(
-        self,
-        campaign_ref: str | None,
-        seen_member_hashes: set[bytes],
-        *,
-        user_id: str | None = None,
-        member_id_hash: bytes | None = None,
-        now: datetime | None = None,
-    ) -> int:
-        """Downgrade active linked memberships a complete read did not return."""
-
-        lister = getattr(self.db, "list_active_patreon_memberships", None)
-        if not callable(lister) or (campaign_ref is None and user_id is None and member_id_hash is None):
-            return 0
-        try:
-            memberships = await _maybe_await(
-                lister(campaign_id=campaign_ref, user_id=user_id, member_id_hash=member_id_hash)
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Patreon absent-member reconciliation skipped: %s", type(exc).__name__)
-            return 0
-        downgraded = 0
-        for membership in memberships or []:
-            row = _plain_mapping(membership)
-            if _bytes_or_hex_field(row.get("member_id_hash")) in seen_member_hashes:
-                continue
-            try:
-                if patreon_sync.persist_absent_membership(
-                    row,
-                    config=self.config,
-                    db_module=self.db,
-                    now=now,
-                    source=constants.PATREON_SYNC_SOURCE_API_PULL,
+            batch = Reconciliation(self.db, self.config, campaigns, user_id=user_id,
+                                   expected_account=claim.get("expected_external_account_id"))
+            if not full and not batch.accounts:
+                return PatreonWorkerItemResult(status="completed", job_type=kind, reason="user_not_linked_noop")
+            for campaign in campaigns:
+                stage = "incomplete_reads"
+                async for page in patreon_sync.iter_campaign_member_pages(
+                    self.client, campaign, max_pages=getattr(self.config, "api_max_pages_per_sync", None),
+                    deadline=deadline,
                 ):
-                    downgraded += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Patreon absent-member downgrade failed: %s", type(exc).__name__)
-        if downgraded:
-            await self._record_activity(
-                event="patreon_entitlement_changed",
-                outcome="source_of_truth_downgrade",
-                details={"reason": patreon_sync.ABSENT_MEMBER_REASON, "members_downgraded": downgraded},
-            )
-        return downgraded
+                    pages += 1
+                    await self._maybe_quarantine_raw_payload(
+                        source=constants.PATREON_SYNC_SOURCE_API_PULL, payload=page,
+                        capture_reason="campaign_sync_page",
+                    )
+                    stage = "resolution_failures"
+                    for member in page["data"]:
+                        seen += 1
+                        batch.observe(member)
+                    stage = "incomplete_reads"
+            if time.monotonic() > deadline:
+                raise patreon_sync.PatreonSyncError("Patreon scan deadline exceeded")
 
-    async def _process_member_payload(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        member: Mapping[str, Any],
-        now: datetime | None = None,
-    ) -> patreon_sync.PatreonMemberSyncResult:
-        persistence = await self._persistence_context_for_member(member)
-        result = patreon_sync.classify_and_maybe_persist_member_payload(
-            payload,
-            config=self.config,
-            tier_map=patreon_sync.tier_map_from_config(self.config),
-            persistence=persistence,
-            db_module=self.db,
-            now=now,
-            source=constants.PATREON_SYNC_SOURCE_SCHEDULED,
-            is_complete=True,
-        )
-
-        await self._record_member_observation(result=result)
-        if result.tier_map_miss or result.unknown_tier:
-            await self._record_activity(
-                event="patreon_tier_map_miss",
-                outcome="failed_safe",
-                details=patreon_sync.tier_map_miss_metadata(result),
-            )
-        return result
-
-    async def _persistence_context_for_member(self, member: Mapping[str, Any]) -> patreon_sync.PatreonMemberPersistenceContext | None:
-        provider_secret = _text_field(self.config, "provider_sub_pepper")
-        id_secret = _text_field(self.config, "id_hmac_secret", "provider_sub_pepper")
-        raw_user_id = _relationship_id(member, "user")
-        if not provider_secret or not raw_user_id:
-            return None
-        try:
-            provider_hash = hash_patreon_identifier(raw_id=raw_user_id, kind="user", pepper=provider_secret)
-        except Exception:
-            return None
-        resolver = getattr(self.db, "get_patreon_link_by_provider_sub_hash", None)
-        if not callable(resolver):
-            return None
-        try:
-            link_row = _plain_mapping(await _maybe_await(resolver(provider_sub_hash=provider_hash)))
-        except Exception:
-            return None
-        user_id = _text_field(link_row, "user_id", "id")
-        external_account_id = _text_field(link_row, "external_account_id")
-        if not user_id or not external_account_id or not id_secret:
-            return None
-        current_snapshot = None
-        user_hash = _text_field(link_row, "user_hash")
-        if user_hash and callable(getattr(self.db, "get_entitlement_by_user_hash", None)):
-            try:
-                current_snapshot = _plain_mapping(await _maybe_await(self.db.get_entitlement_by_user_hash(user_hash)))
-            except Exception:
-                current_snapshot = None
-        return patreon_sync.PatreonMemberPersistenceContext(
-            user_id=user_id,
-            external_account_id=external_account_id,
-            raw_campaign_id=_relationship_id(member, "campaign"),
-            raw_member_id=_text_field(member, "id"),
-            raw_patreon_user_id=raw_user_id,
-            current_snapshot=current_snapshot,
-            id_hmac_secret=id_secret,
-            safe_metadata={"source": "patreon_sync_worker"},
-        )
-
-    async def _record_member_observation(self, *, result: patreon_sync.PatreonMemberSyncResult) -> None:
-        metadata = _safe_result_metadata(result)
-        for method_name in ("record_member_observation", "upsert_member_observation"):
-            method = getattr(self.db, method_name, None)
-            if not callable(method):
-                continue
-            try:
-                await _maybe_await(method(**metadata))
-                break
-            except TypeError:
+            stage = "publication_failures"
+            observed = _utc_now(now)
+            # Resolve all present accounts before declaring any account absent.
+            # One bad account may not withdraw unrelated users' benefits.
+            for account in sorted(batch.accounts.values(), key=lambda item: not item.observations):
+                if failures and (not account.observations or account.absent):
+                    continue
                 try:
-                    await _maybe_await(method(metadata=metadata))
-                    break
-                except Exception:
-                    break
-            except Exception:
-                break
-        current_method = getattr(self.db, "upsert_current_entitlement", None)
-        if callable(current_method):
-            try:
-                await _maybe_await(current_method(**result.safe_entitlement_dict()))
-            except Exception:
-                pass
+                    result = await asyncio.to_thread(
+                        batch.publish, account, claim=claim, worker_id=self.worker_id, now=observed,
+                    )
+                except LostClaim:
+                    raise
+                except Exception as exc:
+                    logger.warning("Patreon membership publication failed: %s", type(exc).__name__)
+                    failures += 1
+                    continue
+                if result is None:
+                    continue
+                if isinstance(result, bool):
+                    if not result:
+                        discarded += 1
+                    else:
+                        saved += 1
+                        await self._record_activity(event="patreon_entitlement_changed", outcome="absence_confirmed",
+                                                    details={"reason": patreon_sync.ABSENT_MEMBER_REASON})
+                    continue
+                if result.persistence_status == "lost_claim":
+                    raise LostClaim()
+                if not result.persisted:
+                    discarded += 1
+                    if result.persistence_status == "newer_observation":
+                        # A concurrent observation won. The queue deduplicates
+                        # this against a webhook and a running targeted job.
+                        patreon_sync.enqueue_member_resync(
+                            user_id=account.owner, expected_external_account_id=account.key,
+                            config=self.config, source="scheduled" if full else "manual",
+                            db_module=self.db, sanitized_metadata={"reason": "newer_observation"},
+                        )
+                    continue
+                saved += 1
+                if result.tier_map_miss:
+                    misses += 1
+                    await self._record_activity(
+                        event="patreon_tier_map_miss", outcome="failed_safe",
+                        details=patreon_sync.tier_map_miss_metadata(result),
+                    )
 
-    def _aggregate_provider_results(
-        self,
-        results: Sequence[PatreonWorkerItemResult],
-    ) -> tuple[str, int | None, str | None]:
-        """Return a safe final job status for multi-campaign provider results."""
-
-        if any(item.status == patreon_sync.SYNC_JOB_STATUS_FAILED for item in results):
-            reason = next((item.reason for item in results if item.reason), "provider_or_sync_failure")
-            return patreon_sync.SYNC_JOB_STATUS_FAILED, None, reason
-        retry_results = [item for item in results if item.status == patreon_sync.SYNC_JOB_STATUS_RETRY]
-        if retry_results:
-            retry_after = next((item.retry_after_seconds for item in retry_results if item.retry_after_seconds), None)
-            reason = next((item.reason for item in retry_results if item.reason), "provider_degraded_retry")
-            return patreon_sync.SYNC_JOB_STATUS_RETRY, retry_after, reason
-        return patreon_sync.SYNC_JOB_STATUS_COMPLETED, None, None
+            if failures:
+                counters["publication_failures"] = failures
+            complete = not failures and not discarded
+            await self._record_activity(
+                event="patreon_sync_completed", outcome="completed" if complete else "partial",
+                details={"pages_fetched": pages, "members_seen": seen, "members_persisted": saved,
+                         "tier_map_misses": misses, "member_failures": failures, "discarded": discarded},
+            )
+            return PatreonWorkerItemResult(
+                status="retry" if failures else "completed", job_type=kind,
+                members_seen=seen, members_persisted=saved, pages_fetched=pages, tier_map_misses=misses,
+                reason="member_failures_skipped" if failures else ("late_observation" if discarded else None),
+            )
+        except LostClaim:
+            raise
+        except Exception:
+            counters[stage] = 1
+            raise
+        finally:
+            counters["late_discards"] = discarded
+            # A leased full scan only becomes a success after the final CAS
+            # commits. A single-user attempt cannot replace full-scan timing.
+            if not (claim and full and complete):
+                progress.record(self.redis, self.config, completed=full and complete, pages=pages, members=seen,
+                                duration_ms=int((time.monotonic()-started)*1000), counters=counters, full=full)
 
     async def _process_claimed_job(self, row: Mapping[str, Any]) -> PatreonWorkerItemResult:
+        token = self._claim.set(row)
+        try:
+            if not _job_id(row) or not row.get("claim_version"):
+                raise LostClaim()
+            self._renew_claim(row)
+            work = asyncio.create_task(self._execute_claim(row))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({work}, timeout=self._worker_lease_seconds() / 3)
+                    if done:
+                        return await work
+                    self._renew_claim(row)
+            finally:
+                if not work.done():
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+        except LostClaim:
+            progress.record(self.redis, self.config, counters={"lost_claims": 1}, full=False)
+            return PatreonWorkerItemResult(status="discarded", job_id=_job_id(row), job_type=_job_type(row),
+                                           reason="lost_claim")
+        finally:
+            self._claim.reset(token)
+
+    def _renew_claim(self, row: Mapping[str, Any]) -> None:
+        try:
+            held = self.db.renew_patreon_sync_job(
+                job_id=_job_id(row), worker_id=self.worker_id, claim_version=row["claim_version"],
+                lease_seconds=self._worker_lease_seconds(),
+            )
+        except Exception:
+            raise LostClaim() from None
+        if not held:
+            raise LostClaim()
+
+    async def _execute_claim(self, row: Mapping[str, Any]) -> PatreonWorkerItemResult:
         job_id = _job_id(row)
         job_type = _job_type(row)
         try:
-            if job_type == patreon_sync.JOB_TYPE_FULL_CAMPAIGN:
-                # Jobs store the internal pcamp-* id; Patreon needs the configured raw id.
-                campaign_id = raw_campaign_id_for(_text_field(row, "campaign_id", "raw_campaign_id"), self.config)
-                results = await self.run_full_campaign_sweep() if not campaign_id else [await self.run_campaign_sync(campaign_id=campaign_id)]
-                aggregate_status, retry_after_seconds, aggregate_reason = self._aggregate_provider_results(results)
-                if (
-                    aggregate_status == patreon_sync.SYNC_JOB_STATUS_RETRY
-                    and _int_field(row, "attempts", default=0)
-                    >= _int_field(row, "max_attempts", default=constants.DEFAULT_PATREON_SYNC_MAX_ATTEMPTS)
-                ):
-                    aggregate_status, retry_after_seconds = patreon_sync.SYNC_JOB_STATUS_FAILED, None
+            if (job_type in {patreon_sync.JOB_TYPE_CAMPAIGN_MEMBER, patreon_sync.JOB_TYPE_USER_MEMBER,
+                             patreon_sync.JOB_TYPE_WEBHOOK_RESYNC}
+                    and not row.get("expected_external_account_id")):
+                # Pre-upgrade work has no verifiable owner. Never infer one from a subsequent relink.
                 await self._complete_job(
-                    job_id=job_id,
-                    status=aggregate_status,
-                    retry_after_seconds=retry_after_seconds,
-                    last_error=aggregate_reason,
+                    job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_CANCELLED, last_error="missing_link_identity",
                 )
-                aggregate = PatreonWorkerItemResult(
-                    status=aggregate_status,
-                    job_id=job_id,
-                    job_type=job_type,
-                    members_seen=sum(item.members_seen for item in results),
-                    members_persisted=sum(item.members_persisted for item in results),
-                    pages_fetched=sum(item.pages_fetched for item in results),
-                    tier_map_misses=sum(item.tier_map_misses for item in results),
-                    retry_after_seconds=retry_after_seconds,
-                    reason=aggregate_reason,
+                return PatreonWorkerItemResult(
+                    status=patreon_sync.SYNC_JOB_STATUS_CANCELLED, job_type=job_type,
+                    job_id=job_id, reason="missing_link_identity",
                 )
-                return aggregate
+            if job_type == patreon_sync.JOB_TYPE_FULL_CAMPAIGN:
+                # Every link has one global winner. A campaign-scoped request
+                # still needs all configured campaigns before it can publish.
+                started = time.monotonic()
+                result = await self._reconcile(self._campaign_ids())
+                if result.status == "retry":
+                    raise patreon_sync.PatreonSyncError("Incomplete Patreon publication")
+                await self._complete_job(job_id=job_id, status=result.status, last_error=result.reason)
+                if result.status == "completed" and not result.reason:
+                    progress.record(self.redis, self.config, completed=True, pages=result.pages_fetched,
+                                    members=result.members_seen, duration_ms=int((time.monotonic()-started)*1000))
+                return replace(result, job_id=job_id)
             if job_type == patreon_sync.JOB_TYPE_TOKEN_REFRESH:
                 return await self._run_token_refresh_job(job_id=job_id)
             if job_type == patreon_sync.JOB_TYPE_RETENTION:
@@ -1115,139 +1004,41 @@ class PatreonSyncWorker:
                 return await self._run_member_job(row=row, job_id=job_id, job_type=job_type)
             await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, last_error="unsupported_job_noop")
             return PatreonWorkerItemResult(status="noop", job_id=job_id, job_type=job_type, reason="unsupported_job_noop")
+        except LostClaim:
+            raise
         except Exception as exc:
             return await self._handle_provider_failure(error=exc, job_id=job_id, job_type=job_type, attempts=_int_field(row, "attempts", default=0), max_attempts=_int_field(row, "max_attempts", default=constants.DEFAULT_PATREON_SYNC_MAX_ATTEMPTS))
 
     async def _run_member_job(
-        self,
-        *,
-        row: Mapping[str, Any],
-        job_id: str | None,
-        job_type: str,
-        now: datetime | None = None,
+        self, *, row: Mapping[str, Any], job_id: str | None, job_type: str, now: datetime | None = None,
     ) -> PatreonWorkerItemResult:
         if not self.sync_enabled:
-            await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, last_error="sync_disabled_noop")
             return PatreonWorkerItemResult(status="disabled", job_id=job_id, job_type=job_type, reason="sync_disabled")
-        raw_member_id = _text_field(row, "member_id", "raw_member_id", "provider_member_id")
-        member_hash = _bytes_or_hex_field(row.get("member_id_hash"))
         user_id = _text_field(row, "user_id")
-        # Stored as pcamp-*; an unknown reference scans every configured campaign.
-        campaign_id = raw_campaign_id_for(_text_field(row, "campaign_id", "raw_campaign_id"), self.config)
-        if raw_member_id:
-            payload = await self.client.get_member(raw_member_id)
-            await self._maybe_quarantine_raw_payload(
-                source=constants.PATREON_SYNC_SOURCE_API_PULL,
-                payload=payload,
-                capture_reason="member_sync_payload",
-            )
-            members = _member_data_from_page(payload)
-            for member in members:
-                await self._process_member_payload(_member_payload(payload, member), member=member, now=now)
-            await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_COMPLETED)
-            return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, job_id=job_id, job_type=job_type, members_seen=len(members))
-        if member_hash:
-            found = await self._scan_for_member_hash(member_hash, campaign_id=campaign_id, now=now)
-            await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, last_error=None if found else "member_hash_not_found_noop")
-            return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, job_id=job_id, job_type=job_type, members_seen=1 if found else 0, reason=None if found else "member_hash_not_found_noop")
-        if user_id:
-            result = await self._scan_for_user_id(user_id=user_id, campaign_id=campaign_id, now=now)
-            await self._complete_job(job_id=job_id, status=result.status, last_error=result.reason)
-            return PatreonWorkerItemResult(
-                status=result.status,
-                job_id=job_id,
-                job_type=job_type,
-                members_seen=result.members_seen,
-                members_persisted=result.members_persisted,
-                pages_fetched=result.pages_fetched,
-                tier_map_misses=result.tier_map_misses,
-                reason=result.reason,
-            )
-        await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, last_error="member_job_no_fetch_key_noop")
-        return PatreonWorkerItemResult(status="noop", job_id=job_id, job_type=job_type, reason="member_job_no_fetch_key_noop")
+        if user_id is None:
+            # Legacy one-shot member selectors resolve the local owner first.
+            # A point read alone must never replace another campaign's winner.
+            raw_member = _text_field(row, "member_id", "raw_member_id", "provider_member_id")
+            digest = _bytes_or_hex_field(row.get("member_id_hash"))
+            if raw_member:
+                digest = hash_patreon_identifier(raw_id=raw_member, kind="member", pepper=self.config.id_hmac_secret)
+            if digest:
+                owners = self.db.list_active_patreon_memberships(member_id_hash=digest)
+                if len(owners) == 1:
+                    user_id = owners[0]["user_id"]
+        if not user_id:
+            await self._complete_job(job_id=job_id, status="cancelled", last_error="member_not_linked")
+            return PatreonWorkerItemResult(status="cancelled", job_id=job_id, job_type=job_type, reason="member_not_linked")
+        result = await self._scan_for_user_id(user_id=user_id, now=now)
+        if result.status == "retry":
+            raise patreon_sync.PatreonSyncError("Incomplete Patreon publication")
+        await self._complete_job(job_id=job_id, status=result.status, last_error=result.reason)
+        return replace(result, job_id=job_id, job_type=job_type)
 
-    async def _scan_for_member_hash(self, member_hash: bytes, *, campaign_id: str | None = None, now: datetime | None = None) -> bool:
-        id_secret = _text_field(self.config, "id_hmac_secret", "provider_sub_pepper")
-        if not id_secret:
-            return False
-        campaign_ids = [campaign_id] if campaign_id else self._campaign_ids()
-        for candidate_campaign_id in campaign_ids:
-            async for page in patreon_sync.iter_campaign_member_pages(self.client, candidate_campaign_id):
-                for member in _member_data_from_page(page):
-                    if self._member_hash(member) == member_hash:
-                        await self._process_member_payload(_member_payload(page, member), member=member, now=now)
-                        return True
-        # Every page of every candidate campaign was read and the member is gone
-        # (Patreon drops deleted members): end any paid access it still grants.
-        await self._downgrade_absent_members(None, set(), member_id_hash=member_hash, now=now)
-        return False
-
-    async def _scan_for_user_id(self, *, user_id: str, campaign_id: str | None = None, now: datetime | None = None) -> PatreonWorkerItemResult:
-        safe_user_id = str(user_id or "").strip()
-        if not safe_user_id:
-            return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, job_type=patreon_sync.JOB_TYPE_USER_MEMBER, reason="missing_user_id_noop")
-
-        pages_fetched = 0
-        members_seen = 0
-        members_persisted = 0
-        tier_map_misses = 0
-        campaign_ids = [campaign_id] if campaign_id else self._campaign_ids()
-        if not campaign_ids:
-            return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, job_type=patreon_sync.JOB_TYPE_USER_MEMBER, reason="no_configured_campaigns_noop")
-
-        # A user without an active linked membership has nothing to resync: skip the
-        # (potentially many-page) campaign scan entirely.
-        lister = getattr(self.db, "list_active_patreon_memberships", None)
-        if callable(lister):
-            try:
-                active = await _maybe_await(lister(campaign_id=None, user_id=safe_user_id, member_id_hash=None))
-            except Exception:
-                active = None
-            if active is not None and not active:
-                return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_COMPLETED, job_type=patreon_sync.JOB_TYPE_USER_MEMBER, reason="user_not_linked_noop")
-
-        seen_member_hashes: set[bytes] = set()
-        for candidate_campaign_id in campaign_ids:
-            found_in_campaign = False
-            async for page in patreon_sync.iter_campaign_member_pages(self.client, candidate_campaign_id):
-                pages_fetched += 1
-                await self._maybe_quarantine_raw_payload(
-                    source=constants.PATREON_SYNC_SOURCE_API_PULL,
-                    payload=page,
-                    capture_reason="manual_user_resync_scan",
-                )
-                for member in _member_data_from_page(page):
-                    context = await self._persistence_context_for_member(member)
-                    if context is None or str(context.user_id) != safe_user_id:
-                        continue
-                    member_hash = self._member_hash(member)
-                    if member_hash is not None:
-                        seen_member_hashes.add(member_hash)
-                    result = await self._process_member_payload(_member_payload(page, member), member=member, now=now)
-                    members_seen += 1
-                    members_persisted += 1 if result.persisted else 0
-                    tier_map_misses += 1 if result.tier_map_miss else 0
-                    found_in_campaign = True
-                # One Patreon user has at most one member per campaign.
-                if found_in_campaign:
-                    break
-            if not found_in_campaign:
-                await self._downgrade_absent_members(
-                    campaign_db_id(candidate_campaign_id, self.config),
-                    seen_member_hashes,
-                    user_id=safe_user_id,
-                    now=now,
-                )
-
-        return PatreonWorkerItemResult(
-            status=patreon_sync.SYNC_JOB_STATUS_COMPLETED,
-            job_type=patreon_sync.JOB_TYPE_USER_MEMBER,
-            members_seen=members_seen,
-            members_persisted=members_persisted,
-            pages_fetched=pages_fetched,
-            tier_map_misses=tier_map_misses,
-            reason=None if members_seen else "user_member_not_found_noop",
-        )
+    async def _scan_for_user_id(self, *, user_id: str, campaign_id: str | None = None, now=None):
+        if not user_id or not user_id.strip():
+            raise patreon_sync.PatreonSyncError("Missing Patreon account owner")
+        return await self._reconcile(self._campaign_ids(), user_id=user_id, now=now)
 
     async def _run_token_refresh_job(self, *, job_id: str | None) -> PatreonWorkerItemResult:
         if not self.token_refresh_enabled:
@@ -1257,10 +1048,7 @@ class PatreonSyncWorker:
         if not callable(refresher):
             await self._complete_job(job_id=job_id, status=patreon_sync.SYNC_JOB_STATUS_RETRY, retry_after_seconds=60, last_error="token_refresh_unavailable")
             return PatreonWorkerItemResult(status=patreon_sync.SYNC_JOB_STATUS_RETRY, job_id=job_id, job_type=patreon_sync.JOB_TYPE_TOKEN_REFRESH, retry_after_seconds=60, reason="token_refresh_unavailable")
-        try:
-            refresh_result = await _maybe_await(refresher(db_module=self.db))
-        except TypeError:
-            refresh_result = await _maybe_await(refresher())
+        refresh_result = await _maybe_await(refresher(db_module=self.db))
         if str(getattr(refresh_result, "status", "refreshed")) == "refreshed":
             await self._record_activity(
                 event="patreon_token_refreshed",
@@ -1301,7 +1089,7 @@ class PatreonSyncWorker:
                 outcome="degraded",
                 details={"reason": degraded_reason, "auto_refresh_enabled": self.token_refresh_enabled},
             )
-            if self.token_refresh_enabled:
+            if self.token_refresh_enabled and job_type != patreon_sync.JOB_TYPE_TOKEN_REFRESH:
                 try:
                     await self._run_token_refresh_job(job_id=None)
                 except Exception:
@@ -1345,15 +1133,16 @@ class PatreonSyncWorker:
         if not callable(method):
             return
         kwargs = {
+            "worker_id": self.worker_id,
+            "claim_version": self._claim.get().get("claim_version"),
             "job_id": job_id,
             "status": status,
             "retry_after_seconds": retry_after_seconds,
             "last_error_redacted": _safe_error_text(last_error) if last_error else None,
         }
-        try:
-            await _maybe_await(method(**kwargs))
-        except TypeError:
-            await _maybe_await(method(job_id=job_id, status=status))
+        outcome = await _maybe_await(method(**kwargs))
+        if not outcome or outcome.get("job_status") == "discarded":
+            raise LostClaim()
 
     async def _record_activity(self, *, event: str, outcome: str, details: Mapping[str, Any] | None = None) -> None:
         safe_details = patreon_sync._safe_metadata(details or {}) if hasattr(patreon_sync, "_safe_metadata") else dict(details or {})

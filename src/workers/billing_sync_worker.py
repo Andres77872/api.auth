@@ -262,6 +262,10 @@ _STALE_OBSERVATION_REASON = "stale_observation_discarded"
 _SUBSCRIPTION_ENDED_RESYNC_PRIORITY = 3
 # Completed jobs that wrote nothing: nothing in Stripe to write back, or a newer read already stored.
 _NOOP_COMPLETION_REASONS = frozenset({"no_provider_refs", "no_provider_subscription", _STALE_OBSERVATION_REASON})
+# How long a job claimed while it may not run (its group's sync off, or BILLING_ENABLED off)
+# waits before it is due again. The claim skips the jobs of a group whose sync is off, so
+# such a job waits for the group's sync to be turned back on, with no further attempts.
+_PAUSED_JOB_RETRY_SECONDS = 300
 
 
 class BillingSyncWorker:
@@ -293,16 +297,19 @@ class BillingSyncWorker:
 
     @property
     def sync_enabled(self) -> bool:
-        return bool(
-            _bool_field(self.config, "sync_enabled", False)
-            or _bool_field(self.stripe_config, "sync_enabled", False)
-            or self.provider_adapter is not None
-        )
+        """Whether this worker runs sync jobs at all: the ``BILLING_ENABLED`` kill switch.
+
+        Each job also needs its billing group's own ``sync_enabled`` capability. The claim skips
+        the jobs of a group whose sync is off, and the worker reads it again before running a
+        job, so turning it on or off needs no restart. Turning it off pauses the group's jobs.
+        """
+
+        return bool(_bool_field(self.config, "billing_enabled", False) or self.provider_adapter is not None)
 
     def _client_from_config(self) -> StripeBillingClient | None:
         try:
             readiness = validate_stripe_runtime_readiness(self.stripe_config)
-            if not readiness.ready or not _bool_field(self.stripe_config, "sync_enabled", False):
+            if not readiness.ready or not _bool_field(self.stripe_config, "billing_enabled", False):
                 return None
             return StripeBillingClient.from_config(self.stripe_config)
         except Exception:
@@ -329,11 +336,8 @@ class BillingSyncWorker:
             await self._record_heartbeat(mode=normalized_mode, results=[result])
             return BillingWorkerRunResult(self.worker_id, normalized_mode, (result,))
 
-        if not self.sync_enabled:
-            result = BillingWorkerItemResult(status="disabled", reason="sync_disabled")
-            await self._record_heartbeat(mode=normalized_mode, results=[result])
-            return BillingWorkerRunResult(self.worker_id, normalized_mode, (result,))
-
+        # Retention runs whether or not jobs do: it only deletes expired local rows, and
+        # stopping billing must not keep webhook payloads past their retention window.
         results = await self.process_queued_jobs(limit=limit)
         retention_result = await self._maybe_run_retention_purge(now=now)
         if retention_result is not None:
@@ -354,7 +358,7 @@ class BillingSyncWorker:
 
     async def process_queued_jobs(self, *, limit: int | None = None) -> list[BillingWorkerItemResult]:
         if not self.sync_enabled:
-            return [BillingWorkerItemResult(status="disabled", reason="sync_disabled")]
+            return [BillingWorkerItemResult(status="disabled", reason="billing_disabled")]
         try:
             jobs = billing_sync.claim_sync_jobs(
                 worker_id=self.worker_id,
@@ -451,8 +455,27 @@ class BillingSyncWorker:
             )
 
         if not self.sync_enabled:
-            await self._complete_job(job_id=job.job_id, status=billing_sync.SYNC_JOB_STATUS_COMPLETED, last_error="sync_disabled_noop")
-            return BillingWorkerItemResult(status="disabled", job_id=job.job_id, job_type=job.job_type, provider=job.provider, reason="sync_disabled")
+            # BILLING_ENABLED is off: no job is claimed then, but one claimed before waits.
+            return await self._pause_job(job, reason="billing_disabled")
+
+        if not job.billing_group_id:
+            # No group means no credentials and no sync switch: the job can never run. Only the
+            # job's own column counts, as in the claim: deleting a group sets it to NULL, and
+            # the group id its metadata still names no longer exists.
+            await self._complete_job(job_id=job.job_id, status=billing_sync.SYNC_JOB_STATUS_FAILED, last_error="billing_group_missing")
+            return BillingWorkerItemResult(
+                status=billing_sync.SYNC_JOB_STATUS_FAILED,
+                job_id=job.job_id,
+                job_type=job.job_type,
+                provider=job.provider,
+                reason="billing_group_missing",
+            )
+
+        if not await self._group_sync_enabled(job):
+            # The group's sync was turned off after the claim, its group is not active, or the
+            # capability could not be read: nothing is read from its provider account, and the
+            # job waits instead of being dropped.
+            return await self._pause_job(job, reason="group_sync_disabled")
 
         try:
             await self._record_activity(
@@ -815,12 +838,39 @@ class BillingSyncWorker:
         except Exception as exc:
             logger.debug("Session cache invalidation after billing resync skipped: %s", type(exc).__name__)
 
+    async def _pause_job(self, job: billing_sync.ClaimedBillingSyncJob, *, reason: str) -> BillingWorkerItemResult:
+        """Put a claimed job back unrun; it is due again after ``_PAUSED_JOB_RETRY_SECONDS``."""
+
+        await self._complete_job(
+            job_id=job.job_id,
+            status=billing_sync.SYNC_JOB_STATUS_RETRY,
+            retry_after_seconds=_PAUSED_JOB_RETRY_SECONDS,
+            last_error=reason,
+        )
+        return BillingWorkerItemResult(
+            status="disabled", job_id=job.job_id, job_type=job.job_type, provider=job.provider, reason=reason
+        )
+
+    async def _group_sync_enabled(self, job: billing_sync.ClaimedBillingSyncJob) -> bool:
+        """The job's billing group has its own ``sync_enabled`` capability on (fail-closed)."""
+
+        billing_group_id = job.billing_group_id
+        if not billing_group_id:
+            return False
+        method = getattr(self.db, "get_billing_group_operational_credentials", None)
+        if not callable(method):
+            return False
+        try:
+            row = await _maybe_await(method(id=billing_group_id))
+        except Exception as exc:
+            logger.debug("Billing group sync capability unavailable: %s", type(exc).__name__)
+            return False
+        return _bool_field(_plain_mapping(row), "sync_enabled", False)
+
     def _client_for_job(self, job: billing_sync.ClaimedBillingSyncJob) -> StripeBillingClient | None:
         if self._client_injected:
             return self.client
         billing_group_id = job.billing_group_id
-        if not billing_group_id and isinstance(job.sanitized_metadata, Mapping):
-            billing_group_id = _text_field(job.sanitized_metadata, "billing_group_id")
         if not billing_group_id:
             return None
         try:
@@ -837,7 +887,7 @@ class BillingSyncWorker:
     async def _finalize_sync_job(self, *, job: billing_sync.ClaimedBillingSyncJob, result: BillingSyncResult) -> BillingWorkerItemResult:
         result_status = str(result.status or billing_sync.SYNC_JOB_STATUS_COMPLETED).strip().lower()
         if result_status == billing_sync.SYNC_JOB_STATUS_COMPLETED:
-            # A no-op completion keeps its reason on the job row, as `sync_disabled_noop` does.
+            # A no-op completion keeps its reason on the job row, as `no_provider_refs` does.
             noop_reason = result.reason if result.reason in _NOOP_COMPLETION_REASONS else None
             await self._complete_job(job_id=job.job_id, status=billing_sync.SYNC_JOB_STATUS_COMPLETED, last_error=noop_reason)
             return BillingWorkerItemResult(
