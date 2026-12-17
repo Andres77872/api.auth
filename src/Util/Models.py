@@ -132,33 +132,6 @@ class ProjectGroupMember(BaseModelConfig):
     is_active: bool = True
 
 
-class PermissionGroupPermission(BaseModelConfig):
-    """Model for permission group to permission relationships"""
-    id: str
-    permission_group_id: str
-    permission_id: str
-    granted_at: Optional[datetime] = None
-    granted_by: Optional[str] = None
-    revoked_at: Optional[datetime] = None
-    revoked_by: Optional[str] = None
-    is_active: bool = True
-
-
-class PermissionAuditLog(BaseModelConfig):
-    """Model for permission and RBAC audit log entries"""
-    id: str
-    action_type: str
-    table_name: Optional[str] = None
-    record_id: Optional[str] = None
-    old_values: Optional[str] = None  # JSON string
-    new_values: Optional[str] = None  # JSON string
-    performed_by: Optional[str] = None
-    performed_at: Optional[datetime] = None
-    ip_address: Optional[str] = None
-    user_agent: Optional[str] = None
-    project_id: Optional[str] = None
-
-
 # =================== COMMON RESPONSE COMPONENTS ===================
 
 class BaseResponse(BaseModelConfig):
@@ -222,27 +195,6 @@ class ProjectGroupInfo(BaseModelConfig):
     project_count: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
-
-
-class PermissionInfo(BaseModelConfig):
-    """Permission information for responses"""
-    id: str
-    permission_name: str
-    category: str
-    description: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-
-
-class RoleInfo(BaseModelConfig):
-    """Role (permission group) information for responses"""
-    id: str
-    group_name: str
-    priority: int
-    description: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-    is_active: bool = True
 
 
 # =================== SESSION PLAN PROJECTION ===================
@@ -571,13 +523,6 @@ class PatreonProofConfirmRequest(PatreonSafeModelConfig):
     @classmethod
     def normalize_optional_proof_part(cls, value: Any) -> Any:
         return _optional_stripped_string_or_none(value)
-
-
-class PatreonUnlinkRequest(PatreonSafeModelConfig):
-    """Authenticated unlink request body for clients that send DELETE JSON."""
-
-    explicit_user_intent: bool = Field(default=False)
-    confirm_unlink: bool = Field(default=False)
 
 
 class PatreonSafeEntitlement(PatreonSafeModelConfig):
@@ -1661,25 +1606,6 @@ def assert_billing_auth_contracts_are_billing_free() -> None:
 assert_billing_response_model_allow_lists()
 
 
-class OAuthErrorResponse(BaseResponse):
-    """Neutral OAuth error response with optional correlation only."""
-
-    success: bool = False
-    correlation_id: Optional[str] = None
-
-
-class WeakPasswordErrorDetails(BaseModelConfig):
-    """Secret-safe weak-password error details.
-
-    Contains only non-secret policy categories and server configuration. It must
-    never include the submitted password, contextual identifiers, or denylist
-    contents.
-    """
-
-    reason_codes: List[str] = Field(default_factory=list)
-    min_length: Optional[int] = None
-
-
 class ChangePasswordRequest(BaseModelConfig):
     """Authenticated password-change request.
 
@@ -1763,26 +1689,6 @@ class ChangeUserTypeResponse(BaseResponse):
     user_hash: Optional[str] = None
     previous_type: Optional[str] = None
     new_type: Optional[str] = None
-
-
-class DeleteUserResponse(BaseResponse):
-    """Delete user response"""
-    user_hash: Optional[str] = None
-    username: Optional[str] = None
-    deleted_at: Optional[str] = None
-
-
-class SearchUsersResponse(BaseResponse):
-    """Search users response"""
-    users: List[Dict[str, Any]] = Field(default_factory=list)
-    search_term: Optional[str] = None
-    total_results: Optional[int] = None
-
-
-class CreateConsumerUserResponse(BaseResponse):
-    """Create consumer user response"""
-    user: Optional[UserInfo] = None
-    assigned_groups: List[str] = Field(default_factory=list)
 
 
 # =================== PROJECT MANAGEMENT RESPONSES ===================
@@ -2020,80 +1926,6 @@ class AssignProjectToGroupResponse(BaseResponse):
 class RemoveProjectFromGroupResponse(BaseResponse):
     """Remove project from group response"""
     pass
-
-
-# =================== RBAC MANAGEMENT RESPONSES ===================
-
-class ListPermissionsResponse(BaseResponse):
-    """List permissions response"""
-    project: Optional[ProjectInfo] = None
-    permissions: List[PermissionInfo] = Field(default_factory=list)
-    pagination: Optional[PaginationInfo] = None
-
-
-class CreatePermissionResponse(BaseResponse):
-    """Create permission response"""
-    permission: Optional[PermissionInfo] = None
-
-
-class ListRolesResponse(BaseResponse):
-    """List roles response"""
-    project: Optional[ProjectInfo] = None
-    roles: List[RoleInfo] = Field(default_factory=list)
-    pagination: Optional[PaginationInfo] = None
-
-
-class CreateRoleResponse(BaseResponse):
-    """Create role response"""
-    role: Optional[Dict[str, Any]] = None
-
-
-class AssignUserToRoleResponse(BaseResponse):
-    """Assign user to role response"""
-    assignment: Optional[Dict[str, Any]] = None
-
-
-class ListUserRolesResponse(BaseResponse):
-    """List user roles response"""
-    user: Optional[UserInfo] = None
-    project: Optional[ProjectInfo] = None
-    roles: List[RoleInfo] = Field(default_factory=list)
-
-
-class UserEffectivePermissionsResponse(BaseResponse):
-    """User effective permissions response"""
-    user: Optional[UserInfo] = None
-    project: Optional[ProjectInfo] = None
-    effective_permissions: List[Dict[str, Any]] = Field(default_factory=list)
-    summary: Optional[Dict[str, Any]] = None
-
-
-class CheckPermissionResponse(BaseResponse):
-    """Check permission response"""
-    user: Optional[UserInfo] = None
-    project: Optional[ProjectInfo] = None
-    permission_check: Optional[Dict[str, Any]] = None
-
-
-class InitializeRBACResponse(BaseResponse):
-    """Initialize RBAC response"""
-    project: Optional[ProjectInfo] = None
-    initialization_summary: Optional[Dict[str, Any]] = None
-    created_permissions: List[str] = Field(default_factory=list)
-    created_roles: List[str] = Field(default_factory=list)
-
-
-class ProjectAuditLogResponse(BaseResponse):
-    """Project audit log response"""
-    project: Optional[ProjectInfo] = None
-    audit_log: List[Dict[str, Any]] = Field(default_factory=list)
-    pagination: Optional[PaginationInfo] = None
-
-
-class RBACProjectSummaryResponse(BaseResponse):
-    """RBAC project summary response"""
-    project: Optional[ProjectInfo] = None
-    rbac_summary: Optional[Dict[str, Any]] = None
 
 
 # =================== SYSTEM RESPONSES ===================

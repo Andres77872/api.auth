@@ -12,9 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.Util.billing import idempotency as billing_idempotency
 from src.Util.billing import security as billing_security
-from src.Util.billing.redaction import RAW_STRIPE_ID_RE, sanitize_billing_sensitive_text
 
 
 STRIPE_SIGNATURE_RE = re.compile(r"^(?:[A-Za-z0-9_]+=.+)(?:,[A-Za-z0-9_]+=.+)*$")
@@ -117,68 +115,6 @@ def verify_stripe_signature_header(
         return False
 
 
-def ensure_valid_stripe_signature(**kwargs: Any) -> None:
-    if not verify_stripe_signature_header(**kwargs):
-        raise StripeWebhookSignatureError("Stripe webhook signature invalid")
-
-
-def hmac_stripe_id(
-    *,
-    raw_id: str | None = None,
-    raw_ref: str | None = None,
-    kind: str,
-    secret: str | bytes,
-) -> bytes:
-    return billing_security.hmac_provider_ref(
-        provider="stripe",
-        kind=kind,
-        raw_id=raw_id,
-        raw_ref=raw_ref,
-        secret=secret,
-    )
-
-
-def stripe_id_hmac(**kwargs: Any) -> bytes:
-    return hmac_stripe_id(**kwargs)
-
-
-def fingerprint_stripe_id(
-    *,
-    raw_id: str | None = None,
-    raw_ref: str | None = None,
-    kind: str,
-    secret: str | bytes,
-) -> str:
-    return billing_security.fingerprint_from_digest(
-        hmac_stripe_id(raw_id=raw_id, raw_ref=raw_ref, kind=kind, secret=secret)
-    )
-
-
-def stripe_id_fingerprint(**kwargs: Any) -> str:
-    return fingerprint_stripe_id(**kwargs)
-
-
-def hmac_stripe_event_id(*, event_id: str, secret: str | bytes) -> bytes:
-    return billing_idempotency.webhook_event_id_hmac(provider="stripe", event_id=event_id, secret=secret)
-
-
-def fingerprint_stripe_event_id(*, event_id: str, secret: str | bytes) -> str:
-    return billing_security.fingerprint_from_digest(hmac_stripe_event_id(event_id=event_id, secret=secret))
-
-
-def detect_raw_stripe_ids(value: Any) -> tuple[str, ...]:
-    text = str(value or "")
-    return tuple(dict.fromkeys(match.group(0) for match in RAW_STRIPE_ID_RE.finditer(text)))
-
-
-def contains_raw_stripe_id(value: Any) -> bool:
-    return bool(detect_raw_stripe_ids(value))
-
-
-def sanitize_stripe_log_value(value: Any) -> str:
-    return sanitize_billing_sensitive_text(value)
-
-
 def raw_body_sha256(raw_body: bytes | bytearray | memoryview) -> bytes:
     return billing_security.raw_body_sha256(_ensure_raw_body(raw_body))
 
@@ -193,18 +129,8 @@ __all__ = [
     "StripeSignatureParts",
     "StripeWebhookSignatureError",
     "compute_stripe_webhook_signature",
-    "contains_raw_stripe_id",
-    "detect_raw_stripe_ids",
-    "ensure_valid_stripe_signature",
-    "fingerprint_stripe_event_id",
-    "fingerprint_stripe_id",
-    "hmac_stripe_event_id",
-    "hmac_stripe_id",
     "parse_stripe_signature_header",
     "raw_body_sha256",
     "raw_body_sha256_hex",
-    "sanitize_stripe_log_value",
-    "stripe_id_fingerprint",
-    "stripe_id_hmac",
     "verify_stripe_signature_header",
 ]

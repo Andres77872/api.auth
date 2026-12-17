@@ -624,14 +624,6 @@ def complete_email_idempotency(
     )
 
 
-def get_email_idempotency(*, scope: str, key_hash: bytes) -> dict[str, Any] | None:
-    return _callproc_one(
-        "sp_email_idempotency_get",
-        [scope, key_hash],
-        context=f"get_email_idempotency(scope={scope})",
-    )
-
-
 # =============================================================================
 # Retention, anonymization, migration inventory
 # =============================================================================
@@ -642,15 +634,6 @@ def run_email_retention_purge() -> dict[str, Any] | None:
         "sp_email_retention_purge",
         [],
         context="run_email_retention_purge()",
-        commit=True,
-    )
-
-
-def anonymize_user_email_data(user_id: str) -> dict[str, Any] | None:
-    return _callproc_one(
-        "sp_anonymize_user_email_data",
-        [user_id],
-        context=f"anonymize_user_email_data(user_id={user_id})",
         commit=True,
     )
 
@@ -833,42 +816,9 @@ def get_email_outbox_health() -> dict[str, Any]:
     )
 
 
-def get_email_delivery_attempts(email_message_id: str) -> list[dict[str, Any]]:
-    def _operation():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.execute(
-                """
-                SELECT id,
-                       email_message_id,
-                       attempt_no,
-                       provider,
-                       status,
-                       provider_message_id,
-                       provider_event_id,
-                       error_code,
-                       error_message,
-                       response_metadata,
-                       created_at
-                FROM email_delivery_attempts
-                WHERE email_message_id = %s
-                ORDER BY attempt_no ASC, created_at ASC
-                """,
-                [email_message_id],
-            )
-            return _fetch_all_dicts(cur)
-
-    return handle_db_operation(
-        _operation,
-        error_context=f"get_email_delivery_attempts(email_message_id={email_message_id})",
-        default_return=[],
-    )
-
-
 __all__ = [
     "GENERIC_PUBLIC_REPLAY_BODY",
     "add_user_email_and_enqueue",
-    "anonymize_user_email_data",
     "apply_email_provider_event",
     "begin_email_idempotency",
     "claim_email_messages",
@@ -879,9 +829,7 @@ __all__ = [
     "enqueue_password_reset_link",
     "enqueue_template_delivery_email",
     "finalize_email_message",
-    "get_email_delivery_attempts",
     "get_email_delivery_log",
-    "get_email_idempotency",
     "get_email_outbox_health",
     "is_recipient_suppressed",
     "list_admin_user_emails",

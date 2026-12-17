@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import hmac
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
@@ -102,65 +102,20 @@ def test_link_token_hash_material_includes_purpose_lookup_and_secret():
     )
 
 
-def test_link_token_verification_enforces_purpose_and_expiry():
+@pytest.mark.parametrize("token", ["malformed", "", ".secret", "lookup.", None, 123])
+def test_parse_link_token_rejects_material_that_is_not_lookup_dot_secret(token):
     security = _security_module()
-    generated = security.generate_link_token(
-        purpose="email_activation",
-        ttl_seconds=3600,
-        pepper=TOKEN_PEPPER,
-        now=datetime(2026, 6, 13, 12, 0, tzinfo=timezone.utc),
-    )
 
-    assert security.verify_link_token(
-        token=generated.token,
-        purpose="email_activation",
-        expected_hash=generated.token_hash,
-        expires_at=generated.expires_at,
-        pepper=TOKEN_PEPPER,
-        now=datetime(2026, 6, 13, 12, 30, tzinfo=timezone.utc),
-    ) is True
-
-    assert security.verify_link_token(
-        token=generated.token,
-        purpose="password_reset",
-        expected_hash=generated.token_hash,
-        expires_at=generated.expires_at,
-        pepper=TOKEN_PEPPER,
-        now=datetime(2026, 6, 13, 12, 30, tzinfo=timezone.utc),
-    ) is False
-
-    assert security.verify_link_token(
-        token=generated.token,
-        purpose="email_activation",
-        expected_hash=generated.token_hash,
-        expires_at=generated.expires_at,
-        pepper=TOKEN_PEPPER,
-        now=generated.expires_at + timedelta(seconds=1),
-    ) is False
+    assert security.parse_link_token(token) is None
 
 
-def test_dummy_verification_path_still_uses_constant_time_compare(monkeypatch):
+def test_parse_link_token_splits_on_the_last_dot():
     security = _security_module()
-    calls = []
 
-    def fake_compare(left, right):
-        calls.append((left, right))
-        return False
-
-    monkeypatch.setattr(hmac, "compare_digest", fake_compare)
-
-    assert security.verify_link_token(
-        token="malformed",
-        purpose="email_activation",
-        expected_hash=b"\x00" * 32,
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
-        pepper=TOKEN_PEPPER,
-        now=datetime.now(timezone.utc),
-    ) is False
-    assert calls, "malformed/not-found paths must still call hmac.compare_digest"
+    assert security.parse_link_token("lookup.part.secret") == ("lookup.part", "secret")
 
 
-def test_render_payload_encrypts_round_trips_and_purges_terminal_payload():
+def test_render_payload_encrypts_and_round_trips():
     security = _security_module()
     payload = {
         "activation_link": "https://client.example/auth/email/verify?token=lookup.secret",
@@ -173,16 +128,6 @@ def test_render_payload_encrypts_round_trips_and_purges_terminal_payload():
     assert b"person@example.com" not in ciphertext
 
     assert security.decrypt_render_payload(ciphertext, key=PAYLOAD_KEY) == payload
-
-    purged = security.purge_render_payload_if_due(
-        {
-            "status": "sent",
-            "render_payload_ciphertext": ciphertext,
-            "payload_purge_at": datetime(2026, 6, 13, tzinfo=timezone.utc),
-        },
-        now=datetime(2026, 6, 14, tzinfo=timezone.utc),
-    )
-    assert purged["render_payload_ciphertext"] is None
 
 
 @pytest.mark.parametrize(

@@ -21,8 +21,6 @@ from src.Util.error_handler import ErrorCode, StripeFlowError
 from src.Util.stripe.config import (
     DEFAULT_STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
     SUPPORTED_STRIPE_API_VERSION,
-    load_stripe_config,
-    validate_stripe_runtime_readiness,
 )
 from src.Util.stripe.security import StripeWebhookSignatureError, verify_stripe_signature_header
 
@@ -212,16 +210,9 @@ def build_verified_provider_event(
     )
 
 
-def verify_runtime_ready_for_webhook(*, env: Mapping[str, str] | None = None) -> bool:
-    cfg = load_stripe_config(env=env)
-    readiness = validate_stripe_runtime_readiness(cfg)
-    return bool(readiness.ready or (cfg.webhooks_enabled and not readiness.critical_mismatches and not readiness.missing))
-
-
 __all__ = [
     "StripeWebhookVerificationError",
     "build_verified_provider_event",
     "extract_stripe_event_envelope",
-    "verify_runtime_ready_for_webhook",
     "verify_stripe_webhook_signature",
 ]

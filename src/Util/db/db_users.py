@@ -904,12 +904,6 @@ def assign_user_to_group(user_id: str, group_id: str, assigned_by: str = None) -
     return result is not None
 
 
-def remove_user_from_group(user_id: str, group_id: str, removed_by: str = None) -> bool:
-    """Remove user from a user group"""
-    from src.Util.db.db_user_groups import remove_user_from_group as remove_from_group
-    return remove_from_group(user_id, group_id, removed_by)
-
-
 # =================== USER SESSION MANAGEMENT WITH USER TYPES ===================
 
 
@@ -967,68 +961,6 @@ def get_admin_assigned_projects(user_id: str) -> List[str]:
     return handle_db_operation(
         _get,
         error_context=f"get_admin_assigned_projects(user_id={user_id})"
-    )
-
-
-def assign_admin_to_multiple_projects(user_id: str, project_ids: List[str], assigned_by: str = None) -> bool:
-    """Assign admin user to multiple projects through user groups"""
-    def _assign() -> bool:
-        if not project_ids:
-            return True
-
-        with get_connection() as con:
-            cur = con.cursor()
-
-            try:
-                con.begin()
-
-                current_user_type = get_user_type(user_id)
-                if current_user_type != 'admin':
-                    raise ValidationError(
-                        message="User is not an admin user",
-                        error_code=ErrorCode.INVALID_INPUT,
-                        details={"user_id": user_id, "user_type": current_user_type}
-                    )
-
-                for project_id in project_ids:
-                    cur.callproc('sp_find_admin_group_for_project', [project_id])
-                    admin_group_result = cur.fetchone()
-                    while cur.nextset():
-                        pass
-
-                    if not admin_group_result:
-                        raise NotFoundError(
-                            message="No admin group found for project",
-                            error_code=ErrorCode.GROUP_NOT_FOUND,
-                            details={"project_id": project_id}
-                        )
-
-                    admin_group_id = admin_group_result[0]
-
-                    cur.callproc('sp_check_user_in_group', [user_id, admin_group_id])
-                    membership_result = cur.fetchone()
-                    while cur.nextset():
-                        pass
-
-                    is_member = bool(membership_result[0]) if membership_result else False
-                    if is_member:
-                        continue
-
-                    member_id = generate_user_group_member_id()
-                    cur.callproc('sp_assign_user_to_group', [member_id, user_id, admin_group_id, assigned_by])
-                    while cur.nextset():
-                        pass
-
-                con.commit()
-                cache_manager.invalidate_user_cache(user_id)
-                return True
-            except Exception:
-                con.rollback()
-                raise
-
-    return handle_db_operation(
-        _assign,
-        error_context=f"assign_admin_to_multiple_projects(user_id={user_id}, project_count={len(project_ids)})"
     )
 
 
@@ -1242,48 +1174,6 @@ def create_admin_user(username: str, password: str,
 
 
 # =================== NEW DETAILED USER LIST ===================
-
-def list_users_with_access(
-        limit: int = 100,
-        offset: int = 0,
-        sort_by: str = 'username',
-        sort_order: str = 'asc',
-        search: Optional[str] = None,
-        user_type_filter: Optional[str] = None,
-        group_filter: Optional[str] = None,
-        project_filter: Optional[str] = None,
-        include_inactive: bool = False) -> List[Dict[str, Any]]:
-    """Return users together with aggregated group and project information."""
-
-    raw_rows = _retrieve_users_with_access_rows(
-        limit=limit,
-        offset=offset,
-        sort_by=sort_by,
-        sort_order=sort_order,
-        search=search,
-        user_type_filter=user_type_filter,
-        group_filter=group_filter,
-        project_filter=project_filter,
-        include_inactive=include_inactive
-    )
-
-    users: List[Dict[str, Any]] = []
-    for row in raw_rows:
-        users.append({
-            "id": row[0],
-            "user_hash": row[1],
-            "username": row[2],
-            "email": row[3],
-            "user_type": row[4],
-            "created_at": row[5],
-            "last_login": row[6],
-            "is_active": bool(row[7]),
-            "groups_json": row[8],
-            "projects_json": row[9]
-        })
-
-    return users
-
 
 def _retrieve_users_with_access_rows(
         limit: int,

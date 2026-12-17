@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from src.Util import auth_constants as constants
-from src.Util.billing.provider import ProviderReadiness
 
 
 SUPPORTED_STRIPE_SDK_VERSION = constants.SUPPORTED_STRIPE_SDK_VERSION
@@ -60,12 +59,6 @@ class StripeConfig:
             "portal": self.portal_enabled,
             "sync": self.sync_enabled,
         }
-
-    def is_feature_enabled(self, feature: str) -> bool:
-        normalized = str(feature or "").strip().lower()
-        if normalized not in self.primary_feature_flags:
-            raise StripeConfigError(f"unknown Stripe feature flag: {normalized or '<empty>'}")
-        return self.primary_feature_flags[normalized]
 
     def is_webhook_event_allowed(self, event_type: str) -> bool:
         return str(event_type or "").strip() in self.allowed_webhook_events
@@ -315,18 +308,6 @@ def _capabilities(cfg: StripeConfig) -> dict[str, bool]:
     }
 
 
-def provider_readiness_from_stripe_config(config: StripeConfig) -> ProviderReadiness:
-    readiness = validate_stripe_runtime_readiness(config)
-    return ProviderReadiness(
-        provider=constants.STRIPE_PROVIDER_NAME,
-        ready=readiness.ready,
-        status=readiness.status,
-        missing=tuple(readiness.missing),
-        degraded=tuple([*readiness.degraded, *readiness.critical_mismatches]),
-        capabilities=readiness.capabilities,
-    )
-
-
 __all__ = [
     "DEFAULT_STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS",
     "STRIPE_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS_ENV",
@@ -337,7 +318,6 @@ __all__ = [
     "StripeReadiness",
     "get_installed_stripe_sdk_version",
     "load_stripe_config",
-    "provider_readiness_from_stripe_config",
     "validate_allowed_webhook_events",
     "validate_stripe_runtime_readiness",
 ]

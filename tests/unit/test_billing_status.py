@@ -116,91 +116,6 @@ def test_malformed_status_values_use_only_safe_defaults(
     assert normalizer(malformed, default="also-not-a-status") == hard_fallback
 
 
-@pytest.mark.parametrize("status", billing_status.NORMALIZED_SUBSCRIPTION_STATUSES)
-def test_subscription_terminal_and_current_state_sets_are_exact(status: str) -> None:
-    assert billing_status.is_terminal_subscription_status(status) is (
-        status in {"free", "canceled", "former"}
-    )
-    assert billing_status.is_current_provider_confirmed_subscription_status(status) is (
-        status in {"trialing", "active"}
-    )
-
-
-@pytest.mark.parametrize("status", billing_status.NORMALIZED_PURCHASE_STATUSES)
-def test_purchase_terminal_state_set_is_exact(status: str) -> None:
-    assert billing_status.is_terminal_purchase_status(status) is (
-        status in {"refunded", "dispute_won", "dispute_lost"}
-    )
-
-
-def test_state_predicates_normalize_aliases_and_reject_malformed_values() -> None:
-    assert billing_status.is_terminal_subscription_status("cancelled") is True
-    assert billing_status.is_current_provider_confirmed_subscription_status(
-        "canceled-at-period-end"
-    ) is True
-    assert billing_status.is_terminal_purchase_status("won") is True
-
-    assert billing_status.is_terminal_subscription_status({}) is False
-    assert billing_status.is_current_provider_confirmed_subscription_status([]) is False
-    assert billing_status.is_terminal_purchase_status(None) is False
-
-
-@pytest.mark.parametrize("status", ["active", "trialing"])
-def test_current_paid_fact_without_cancellation_does_not_require_period_end(
-    status: str,
-) -> None:
-    assert billing_status.status_allows_current_paid_fact(
-        status,
-        cancel_at_period_end=False,
-        current_period_end="malformed",
-        now="malformed",
-    )
-
-
-@pytest.mark.parametrize(
-    "status",
-    [
-        status
-        for status in billing_status.NORMALIZED_SUBSCRIPTION_STATUSES
-        if status not in {"active", "trialing"}
-    ],
-)
-def test_non_current_subscription_never_allows_current_paid_fact(status: str) -> None:
-    assert not billing_status.status_allows_current_paid_fact(
-        status,
-        cancel_at_period_end=True,
-        current_period_end=NOW + timedelta(days=30),
-        now=NOW,
-    )
-
-
-@pytest.mark.parametrize("status", ["active", "trialing", "canceled-at-period-end"])
-@pytest.mark.parametrize(
-    ("period_end", "expected"),
-    [
-        (NOW + timedelta(seconds=1), True),
-        (NOW, False),
-        (NOW - timedelta(seconds=1), False),
-        (None, False),
-        ("not-a-datetime", False),
-    ],
-)
-def test_cancellation_is_current_only_before_a_valid_period_end(
-    status: str,
-    period_end: datetime | str | None,
-    expected: bool,
-) -> None:
-    assert (
-        billing_status.status_allows_current_paid_fact(
-            status,
-            cancel_at_period_end=True,
-            current_period_end=period_end,
-            now=NOW.isoformat().replace("+00:00", "Z"),
-        )
-        is expected
-    )
-
-
 @pytest.mark.parametrize(
     ("now", "expected"),
     [
@@ -360,13 +275,12 @@ def test_free_default_is_project_safe_and_coerces_malformed_metadata() -> None:
         "customer_ref": None,
         "subscription_ref": None,
     }
-    assert billing_status.free_default_billing_dict(
+    alternate = billing_status.free_default_billing_status(
         provider=" alternate ",
         classification_version="3",
-    )["provider"] == "alternate"
-    assert billing_status.free_default_billing_dict(classification_version="3")[
-        "classification_version"
-    ] == 3
+    ).to_dict()
+    assert alternate["provider"] == "alternate"
+    assert alternate["classification_version"] == 3
 
 
 @pytest.mark.parametrize(
@@ -553,47 +467,3 @@ def test_safe_purchase_row_handles_missing_and_malformed_values() -> None:
     assert purchase.last_synced_at is None
     assert purchase.stale_after is None
     assert purchase.classification_version == billing_status.BILLING_CONTRACT_VERSION
-
-
-@pytest.mark.parametrize(
-    ("snapshot", "expected_status"),
-    [
-        (None, "unknown"),
-        ({}, "unknown"),
-        ({"status": "canceled", "plan_code": "premium"}, "canceled"),
-        ({"status": "malformed", "plan_code": "premium"}, "unknown"),
-    ],
-)
-def test_provider_failure_without_a_current_paid_fact_fails_closed(
-    snapshot: dict[str, Any] | None,
-    expected_status: str,
-) -> None:
-    fallback = billing_status.safe_status_from_provider_failure(snapshot)
-
-    assert fallback.status == expected_status
-    assert fallback.plan_code == "free"
-    assert fallback.tier_code is None
-    assert fallback.tier_name is None
-
-
-def test_provider_failure_decays_active_fact_and_removes_paid_tier_metadata() -> None:
-    fallback = billing_status.safe_status_from_provider_failure(
-        {
-            "provider": "stripe",
-            "status": "active",
-            "plan_code": "premium",
-            "tier_code": "pro",
-            "tier_name": "Pro",
-            "link_status": "linked",
-            "customer_ref": "customer-local",
-            "subscription_ref": "subscription-local",
-        }
-    )
-
-    assert fallback.status == "stale"
-    assert fallback.plan_code == "free"
-    assert fallback.tier_code is None
-    assert fallback.tier_name is None
-    assert fallback.link_status == "linked"
-    assert fallback.customer_ref == "customer-local"
-    assert fallback.subscription_ref == "subscription-local"

@@ -171,49 +171,6 @@ def get_project_group_by_hash(group_hash: str) -> Optional[ProjectGroup]:
     )
 
 
-def get_project_group_by_name(group_name: str) -> Optional[ProjectGroup]:
-    """
-    Get project group by name using stored procedure.
-    
-    Args:
-        group_name: Project group name
-        
-    Returns:
-        ProjectGroup object if found, None otherwise
-        
-    Raises:
-        DatabaseError: On database operation errors
-    """
-    def _get():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_get_project_group_by_name', [group_name])
-            
-            result = cur.fetchone()
-            
-            # Clean up result sets
-            while cur.nextset():
-                pass
-            
-            if result:
-                # SP returns: id, group_hash, group_name, group_description, created_at, updated_at, created_by, is_active
-                return ProjectGroup(
-                    id=result[0],
-                    group_hash=result[1],
-                    group_name=result[2],
-                    group_description=result[3],
-                    created_at=result[4],
-                    updated_at=result[5],
-                    is_active=bool(result[7])
-                )
-        return None
-    
-    return handle_db_operation(
-        _get,
-        error_context=f"get_project_group_by_name(group_name={group_name})"
-    )
-
-
 def list_all_project_groups(
     limit: int = 100, 
     offset: int = 0,

@@ -14,7 +14,6 @@ from src.Util.billing.redaction import redact_billing_sensitive_data
 from src.Util.billing.security import decrypt_provider_ref
 from src.Util.error_handler import ErrorCode, StripeFlowError
 from src.Util.stripe.client import StripeBillingClient
-from src.Util.stripe.config import StripeConfig
 
 
 class StripeCheckoutError(StripeFlowError):
@@ -176,28 +175,10 @@ def create_checkout_session(
     )
 
 
-def create_checkout_session_from_config(
-    *,
-    intent: BillingCheckoutIntent,
-    customer: BillingCustomerOperationalRef,
-    config: StripeConfig,
-    decryption_keys_by_id: Mapping[str, str | bytes],
-    stripe_client: Any | None = None,
-) -> BillingHostedSession:
-    client = StripeBillingClient.from_config(config, stripe_client=stripe_client)
-    return create_checkout_session(
-        intent=intent,
-        customer=customer,
-        client=client,
-        decryption_keys_by_id=decryption_keys_by_id,
-    )
-
-
 __all__ = [
     "StripeCheckoutError",
     "build_checkout_metadata",
     "build_checkout_session_params",
     "create_checkout_session",
-    "create_checkout_session_from_config",
     "resolve_price_id_for_checkout",
 ]

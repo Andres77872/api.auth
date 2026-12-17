@@ -107,26 +107,6 @@ def fingerprint_from_digest(digest: bytes) -> str:
     return digest.hex()[:12]
 
 
-def fingerprint_patreon_identifier(
-    *,
-    raw_id: str | None = None,
-    identifier: str | None = None,
-    value: str | None = None,
-    kind: str = "user",
-    pepper: str | bytes,
-) -> str:
-    """Return a 12-hex-character support fingerprint for a Patreon ID."""
-
-    digest = hash_patreon_identifier(
-        raw_id=raw_id,
-        identifier=identifier,
-        value=value,
-        kind=kind,
-        pepper=pepper,
-    )
-    return fingerprint_from_digest(digest)
-
-
 def hash_patreon_email(
     *,
     email: str | None = None,
@@ -213,38 +193,6 @@ def parse_patreon_proof_token(token: str) -> tuple[str, str] | None:
     if not lookup_id or not secret:
         return None
     return lookup_id, secret
-
-
-def _dummy_proof_hash(pepper: str | bytes) -> bytes:
-    return hmac.digest(_ensure_bytes(pepper, name="pepper"), b"v1:patreon_link_proof:invalid:invalid", "sha256")
-
-
-def verify_patreon_proof_token(
-    *,
-    token: str,
-    expected_hash: bytes,
-    expires_at: datetime,
-    pepper: str | bytes,
-    purpose: str = PATREON_PROOF_PURPOSE,
-    now: datetime | None = None,
-) -> bool:
-    """Verify proof material with constant-time hash comparison on all paths."""
-
-    parsed = parse_patreon_proof_token(token)
-    if parsed is None:
-        candidate = _dummy_proof_hash(pepper)
-    else:
-        lookup_id, secret = parsed
-        candidate = hash_patreon_proof_token(
-            purpose=purpose,
-            lookup_id=lookup_id,
-            secret=secret,
-            pepper=pepper,
-        )
-    matches = hmac.compare_digest(candidate, expected_hash)
-    current_time = _ensure_aware_utc(now or datetime.now(timezone.utc))
-    expiry = _ensure_aware_utc(expires_at)
-    return bool(parsed is not None and matches and current_time <= expiry)
 
 
 def verify_s2s_bearer_token(
@@ -339,14 +287,6 @@ def compute_patreon_delivery_hash(
     if pepper:
         return hmac.digest(_ensure_bytes(pepper, name="delivery pepper"), material, "sha256")
     return hashlib.sha256(material).digest()
-
-
-def patreon_redaction_field_names() -> tuple[str, ...]:
-    return tuple(PATREON_REDACTION_FIELD_NAMES)
-
-
-def patreon_redaction_header_names() -> tuple[str, ...]:
-    return tuple(PATREON_REDACTION_HEADER_NAMES)
 
 
 def is_patreon_sensitive_field(name: str) -> bool:

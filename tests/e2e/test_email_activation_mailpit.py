@@ -406,7 +406,7 @@ def mailpit_server() -> LocalMailpitServer | ComposeMailpitServer:
 async def test_mailpit_activation_chain_register_add_deliver_verify_login(client, e2e_env, monkeypatch, request):
     """Proves route → outbox → worker → Mailpit → verify → activated-email login."""
     from src.Util.email.mailpit import MailpitClient
-    from src.workers.email_worker import DrainResult, EmailWorker
+    from src.workers.email_worker import EmailWorker
 
     # Docker uses the real disposable Mailpit service. Host-only focused runs keep
     # the hermetic in-process compatible server.
@@ -467,11 +467,8 @@ async def test_mailpit_activation_chain_register_add_deliver_verify_login(client
         assert add_response.status_code == 202
 
         worker = EmailWorker(worker_id="mailpit-test-worker", db_module=harness)
-        drain_result = DrainResult(
-            worker_id=worker.worker_id,
-            results=tuple(worker.drain_once(limit=10)),
-        )
-        assert drain_result.sent_count == 1
+        results = worker.drain_once(limit=10)
+        assert [result.status for result in results] == ["sent"]
 
         mailpit = MailpitClient(base_url=local_mailpit.api_base_url)
         message = mailpit.wait_for_message(to=email, subject_contains="Activate", timeout_seconds=10)

@@ -18,10 +18,6 @@ from src.Util.billing.security import decrypt_provider_ref
 from src.Util.stripe.client import StripeAPIError, StripeBillingClient
 
 
-class StripeSyncError(RuntimeError):
-    """Raised for invalid Stripe source-of-truth resync inputs."""
-
-
 @dataclass(frozen=True)
 class StripeSourceOfTruthResult:
     provider: str = "stripe"
@@ -46,12 +42,6 @@ def _decrypt_ref(encrypted_ref: Any, *, decryption_keys_by_id: Mapping[str, str 
     return decrypt_provider_ref(encrypted_ref=encrypted_ref, keys_by_id=decryption_keys_by_id)
 
 
-def retrieve_customer_source_of_truth(*, encrypted_customer_ref: Any, client: StripeBillingClient, decryption_keys_by_id: Mapping[str, str | bytes]) -> StripeSourceOfTruthResult:
-    raw_customer_id = _decrypt_ref(encrypted_customer_ref, decryption_keys_by_id=decryption_keys_by_id)
-    payload = client.retrieve_customer(raw_customer_id)
-    return StripeSourceOfTruthResult(object_type="customer", safe_metadata=_safe_metadata(status=payload.get("object")), payload=payload)
-
-
 def retrieve_subscription_source_of_truth(*, encrypted_subscription_ref: Any, client: StripeBillingClient, decryption_keys_by_id: Mapping[str, str | bytes]) -> StripeSourceOfTruthResult:
     raw_subscription_id = _decrypt_ref(encrypted_subscription_ref, decryption_keys_by_id=decryption_keys_by_id)
     payload = client.retrieve_subscription(raw_subscription_id)
@@ -68,12 +58,6 @@ def retrieve_charge_source_of_truth(*, encrypted_charge_ref: Any, client: Stripe
     raw_charge_id = _decrypt_ref(encrypted_charge_ref, decryption_keys_by_id=decryption_keys_by_id)
     payload = client.retrieve_charge(raw_charge_id)
     return StripeSourceOfTruthResult(object_type="charge", safe_metadata=_safe_metadata(status=payload.get("status"), refunded=payload.get("refunded")), payload=payload)
-
-
-def retrieve_dispute_source_of_truth(*, encrypted_dispute_ref: Any, client: StripeBillingClient, decryption_keys_by_id: Mapping[str, str | bytes]) -> StripeSourceOfTruthResult:
-    raw_dispute_id = _decrypt_ref(encrypted_dispute_ref, decryption_keys_by_id=decryption_keys_by_id)
-    payload = client.retrieve_dispute(raw_dispute_id)
-    return StripeSourceOfTruthResult(object_type="dispute", safe_metadata=_safe_metadata(status=payload.get("status")), payload=payload)
 
 
 # Preference when one customer has several subscriptions: the one that is live, newest first.
@@ -213,10 +197,7 @@ def source_of_truth_resync(
 
 __all__ = [
     "StripeSourceOfTruthResult",
-    "StripeSyncError",
     "retrieve_charge_source_of_truth",
-    "retrieve_customer_source_of_truth",
-    "retrieve_dispute_source_of_truth",
     "retrieve_payment_intent_source_of_truth",
     "retrieve_subscription_source_of_truth",
     "select_current_subscription",

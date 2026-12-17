@@ -24,15 +24,6 @@ from cryptography.fernet import Fernet
 HASH_VERSION = "v1"
 LOOKUP_ID_BYTES = 9  # 9 bytes -> 12 base64url chars without padding.
 SECRET_BYTES = 32  # 32 bytes -> 43 base64url chars without padding.
-TERMINAL_MESSAGE_STATUSES = {
-    "sent",
-    "delivered",
-    "bounced",
-    "complained",
-    "suppressed",
-    "dead",
-    "cancelled",
-}
 REDACTED = "[REDACTED]"
 
 
@@ -147,33 +138,6 @@ def generate_link_token(
     )
 
 
-def _dummy_link_hash(pepper: str | bytes) -> bytes:
-    return hmac.digest(_ensure_bytes(pepper, name="pepper"), b"v1:invalid:invalid:invalid", "sha256")
-
-
-def verify_link_token(
-    *,
-    token: str,
-    purpose: str,
-    expected_hash: bytes,
-    expires_at: datetime,
-    pepper: str | bytes,
-    now: datetime | None = None,
-) -> bool:
-    """Verify a presented link token with constant-time compare on all paths."""
-
-    parsed = parse_link_token(token)
-    if parsed is None:
-        return hmac.compare_digest(_dummy_link_hash(pepper), expected_hash)
-
-    lookup_id, secret = parsed
-    candidate = hash_link_token(purpose=purpose, lookup_id=lookup_id, secret=secret, pepper=pepper)
-    matches = hmac.compare_digest(candidate, expected_hash)
-    current_time = _ensure_aware_utc(now or datetime.now(timezone.utc))
-    expiry = _ensure_aware_utc(expires_at)
-    return bool(matches and current_time <= expiry)
-
-
 def validate_payload_key(key: str | bytes) -> bytes:
     """Validate a Fernet-compatible URL-safe base64 32-byte payload key."""
 
@@ -207,21 +171,6 @@ def decrypt_render_payload(ciphertext: bytes, *, key: str | bytes) -> dict[str, 
     if not isinstance(decoded, dict):
         raise ValueError("render payload must decrypt to a JSON object")
     return decoded
-
-
-def purge_render_payload_if_due(message: Mapping[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-    """Return a copy with ciphertext cleared once terminal purge time is due."""
-
-    updated = dict(message)
-    purge_at = updated.get("payload_purge_at")
-    status = str(updated.get("status") or "").lower()
-    if not isinstance(purge_at, datetime):
-        return updated
-
-    current_time = _ensure_aware_utc(now or datetime.now(timezone.utc))
-    if status in TERMINAL_MESSAGE_STATUSES and current_time >= _ensure_aware_utc(purge_at):
-        updated["render_payload_ciphertext"] = None
-    return updated
 
 
 def sanitize_email_log_value(value: Any) -> str:

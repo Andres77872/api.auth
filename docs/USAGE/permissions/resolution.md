@@ -233,7 +233,6 @@ stay as history and grant nothing.
   `sp_check_user_permission_for_project_with_deny`, `sp_get_user_role_for_project`, and
   `sp_get_user_scoped_roles` exist in `schemas/` but no Python code calls them. There is no active
   deny rule anywhere.
-- **`require_permission()`** in `src/middleware/authentication.py` is defined but no route uses it.
 
 
 ## Worked examples

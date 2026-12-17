@@ -17,10 +17,6 @@ follow. Step-by-step request handling is in [request-flow.md](request-flow.md).
 | Export | `src/Util/audit_export.py` | Validation, the `10,000` record cap, CSV and JSON streaming |
 | Routes | `src/routes/audit_logs.py`, `src/routes/admin_dashboard.py` | The read and export endpoints |
 
-`src/middleware/activity_logging.py` defines `ActivityLoggingMiddleware`, which would put the client
-IP and user agent in a context variable for activity logging. It is not registered in
-`src/main.py`.
-
 ## Tables
 
 | Table | Key columns | Notes |

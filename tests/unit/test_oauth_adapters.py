@@ -39,7 +39,7 @@ from src.Util.oauth.provider import (
     OAuthTransaction,
     TokenResponse,
 )
-from src.Util.oauth.registry import get_adapter, register_default_adapters, registered_provider_types
+from src.Util.oauth.registry import get_adapter, register_default_adapters
 
 
 pytestmark = pytest.mark.unit
@@ -96,7 +96,6 @@ def test_a_connection_cannot_disable_pkce_or_state(adapter):
 
 @pytest.mark.parametrize("provider_type", ["google", "microsoft", "github", "discord"])
 def test_built_in_types_reject_or_ignore_tenant_supplied_endpoints(provider_type):
-    adapter = get_adapter(provider_type) if provider_type in registered_provider_types() else None
     register_default_adapters()
     adapter = get_adapter(provider_type)
     assert adapter.capabilities.tenant_configurable_endpoints is False
@@ -108,7 +107,8 @@ def test_built_in_types_reject_or_ignore_tenant_supplied_endpoints(provider_type
 def test_registry_is_explicit_and_unknown_types_fail_closed():
     register_default_adapters()
     register_default_adapters()  # idempotent
-    assert set(registered_provider_types()) >= {"google", "github", "discord", "microsoft", "oidc"}
+    for provider_type in ("google", "github", "discord", "microsoft", "oidc"):
+        assert get_adapter(provider_type).provider_type == provider_type
     with pytest.raises(OAuthProviderUnknown):
         get_adapter("facebook")
 

@@ -137,14 +137,6 @@ def hash_route_value(value: str | None, config: EmailConfig) -> bytes | None:
     return hash_email(value, pepper=config.hash_pepper_bytes)
 
 
-def recipient_hash_hex(recipient_hash: bytes | str | None) -> str | None:
-    if recipient_hash is None:
-        return None
-    if isinstance(recipient_hash, bytes):
-        return recipient_hash.hex()
-    return str(recipient_hash)
-
-
 def allowed_link_origins() -> set[str]:
     """Exact trusted email origins; wildcard CORS entries confer no trust."""
     raw = os.environ.get("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
@@ -214,11 +206,6 @@ def _normalize_link_base(url: str | None, *, allow_path: bool = False) -> str | 
 
 def _normalize_origin(url: str | None) -> str | None:
     return _normalize_link_base(url)
-
-
-def _origin_allowed(origin: str) -> bool:
-    allowed = allowed_link_origins()
-    return origin in allowed
 
 
 def public_base_url(request: Request | None) -> str:

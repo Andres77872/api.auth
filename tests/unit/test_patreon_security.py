@@ -81,21 +81,6 @@ def _hash_identifier(module: ModuleType, raw_id: str, *, kind: str = "user") -> 
     )
 
 
-def _fingerprint_identifier(module: ModuleType, raw_id: str, *, kind: str = "user") -> str:
-    return _call_named(
-        module,
-        ("fingerprint_patreon_identifier",),
-        (
-            {"raw_id": raw_id, "kind": kind, "pepper": ID_PEPPER},
-            {"raw_id": raw_id, "kind": kind},
-            {"identifier": raw_id, "kind": kind, "pepper": ID_PEPPER},
-            {"identifier": raw_id, "kind": kind},
-            {"value": raw_id, "kind": kind, "pepper": ID_PEPPER},
-            {"value": raw_id, "kind": kind},
-        ),
-    )
-
-
 def _hash_email(module: ModuleType, email: str) -> bytes:
     return _call_named(
         module,
@@ -188,16 +173,6 @@ def test_provider_identifier_and_email_hashes_are_hmac_authority_not_raw_values(
     assert isinstance(email_hash, bytes)
     assert len(email_hash) == 32
     assert email_hash == same_email_hash
-
-
-def test_provider_identifier_fingerprint_is_short_non_reversible_support_marker():
-    module = _future_security_module()
-
-    fingerprint = _fingerprint_identifier(module, "user-fixture-linked-001", kind="user")
-
-    assert isinstance(fingerprint, str)
-    assert re.fullmatch(r"[a-f0-9]{12}", fingerprint)
-    assert "user-fixture" not in fingerprint
 
 
 def test_proof_split_token_generation_is_hash_only_and_url_safe():

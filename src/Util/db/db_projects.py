@@ -12,7 +12,7 @@ import secrets
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
 
-from src.Util.Models import Project, UserGroup
+from src.Util.Models import Project
 from src.Util.db_config import get_connection
 from src.Util.uuid_generator import generate_project_id, generate_user_group_id, generate_project_group_id, generate_project_group_member_id
 from src.Util.db_error_wrapper import handle_db_operation
@@ -513,27 +513,4 @@ def create_default_groups(project_id: str):
     return handle_db_operation(
         _create_defaults,
         error_context=f"create_default_groups(project_id={project_id})"
-    )
-
-
-def get_project_groups(project_id: str) -> List[UserGroup]:
-    """
-    Get all user groups that have access to a project.
-    
-    Args:
-        project_id: Project ID to get groups for
-        
-    Returns:
-        List of UserGroup objects that have access to the project
-        
-    Raises:
-        DatabaseError: On database operation errors
-    """
-    def _get_groups():
-        from src.Util.db.db_user_groups import get_user_groups_for_project
-        return get_user_groups_for_project(project_id)
-    
-    return handle_db_operation(
-        _get_groups,
-        error_context=f"get_project_groups(project_id={project_id})"
     )

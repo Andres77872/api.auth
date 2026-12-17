@@ -608,11 +608,6 @@ OAUTH_RATE_LIMITED_MESSAGE = "Too many OAuth attempts. Please try again later."
 OAUTH_USER_CANCELLED_MESSAGE = "Sign-in was cancelled at the provider."
 OAUTH_ACCOUNT_LINK_REQUIRED_MESSAGE = "Sign in with your existing method, then link this provider from your account."
 
-PATREON_NEUTRAL_PUBLIC_MESSAGE = "Patreon action could not be completed."
-PATREON_PROVIDER_UNAVAILABLE_MESSAGE = "Patreon service is not available."
-PATREON_RATE_LIMITED_MESSAGE = "Too many Patreon requests. Please try again later."
-PATREON_SECURITY_PUBLIC_MESSAGE = "Request could not be completed."
-
 BILLING_NEUTRAL_PUBLIC_MESSAGE = "Billing request could not be completed."
 BILLING_PROVIDER_UNAVAILABLE_MESSAGE = "Billing service is not available."
 BILLING_RATE_LIMITED_MESSAGE = "Too many billing requests. Please try again later."
@@ -670,45 +665,6 @@ OAUTH_ERROR_HTTP_STATUS: Dict[ErrorCode, int] = {
     ErrorCode.OAUTH_ACCOUNT_LINK_REQUIRED: 409,
 }
 
-PATREON_ERROR_PUBLIC_MESSAGES: Dict[ErrorCode, str] = {
-    ErrorCode.PATREON_PROVIDER_NOT_CONFIGURED: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_PROVIDER_DISABLED: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_CONFIGURATION_INVALID: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_CREATOR_API_UNAVAILABLE: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_CREATOR_API_TIMEOUT: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_CREATOR_API_RATE_LIMITED: PATREON_RATE_LIMITED_MESSAGE,
-    ErrorCode.PATREON_CREATOR_API_ERROR: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_LINK_ACTION_DENIED: PATREON_NEUTRAL_PUBLIC_MESSAGE,
-    ErrorCode.PATREON_LINK_CONFLICT: PATREON_NEUTRAL_PUBLIC_MESSAGE,
-    ErrorCode.PATREON_PROOF_INVALID: PATREON_NEUTRAL_PUBLIC_MESSAGE,
-    ErrorCode.PATREON_PROOF_RATE_LIMITED: PATREON_RATE_LIMITED_MESSAGE,
-    ErrorCode.PATREON_RATE_LIMITED: PATREON_RATE_LIMITED_MESSAGE,
-    ErrorCode.PATREON_WEBHOOK_SIGNATURE_INVALID: PATREON_SECURITY_PUBLIC_MESSAGE,
-    ErrorCode.PATREON_S2S_UNAUTHORIZED: PATREON_SECURITY_PUBLIC_MESSAGE,
-    ErrorCode.PATREON_SYNC_DEGRADED: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_TIER_MAP_NOT_READY: PATREON_PROVIDER_UNAVAILABLE_MESSAGE,
-    ErrorCode.PATREON_SECURITY_EVENT: PATREON_SECURITY_PUBLIC_MESSAGE,
-}
-
-PATREON_ERROR_HTTP_STATUS: Dict[ErrorCode, int] = {
-    ErrorCode.PATREON_PROVIDER_NOT_CONFIGURED: 503,
-    ErrorCode.PATREON_PROVIDER_DISABLED: 404,
-    ErrorCode.PATREON_CONFIGURATION_INVALID: 503,
-    ErrorCode.PATREON_CREATOR_API_UNAVAILABLE: 502,
-    ErrorCode.PATREON_CREATOR_API_TIMEOUT: 504,
-    ErrorCode.PATREON_CREATOR_API_RATE_LIMITED: 429,
-    ErrorCode.PATREON_CREATOR_API_ERROR: 502,
-    ErrorCode.PATREON_LINK_ACTION_DENIED: 202,
-    ErrorCode.PATREON_LINK_CONFLICT: 409,
-    ErrorCode.PATREON_PROOF_INVALID: 202,
-    ErrorCode.PATREON_PROOF_RATE_LIMITED: 429,
-    ErrorCode.PATREON_RATE_LIMITED: 429,
-    ErrorCode.PATREON_WEBHOOK_SIGNATURE_INVALID: 401,
-    ErrorCode.PATREON_S2S_UNAUTHORIZED: 401,
-    ErrorCode.PATREON_SYNC_DEGRADED: 503,
-    ErrorCode.PATREON_TIER_MAP_NOT_READY: 503,
-    ErrorCode.PATREON_SECURITY_EVENT: 401,
-}
 
 STRIPE_BILLING_ERROR_PUBLIC_MESSAGES: Dict[ErrorCode, str] = {
     ErrorCode.STRIPE_PROVIDER_NOT_CONFIGURED: BILLING_PROVIDER_UNAVAILABLE_MESSAGE,
@@ -1198,57 +1154,6 @@ class EmailFlowError(AppException):
         )
 
 
-class OAuthFlowError(AppException):
-    """Neutral Google OAuth/external-identity error."""
-
-    def __init__(
-        self,
-        message: str | None = None,
-        error_code: ErrorCode = ErrorCode.OAUTH_ID_TOKEN_INVALID,
-        status_code: Optional[int] = None,
-        details: Optional[Dict[str, Any]] = None,
-        original_error: Optional[Exception] = None,
-        error_context: Optional[str] = None,
-    ):
-        super().__init__(
-            message=message or OAUTH_ERROR_PUBLIC_MESSAGES.get(error_code, OAUTH_NEUTRAL_PUBLIC_MESSAGE),
-            error_code=error_code,
-            category=ErrorCategory.EXTERNAL,
-            status_code=status_code or OAUTH_ERROR_HTTP_STATUS.get(error_code, 401),
-            details=details,
-            original_error=original_error,
-            error_context=error_context,
-        )
-
-
-class PatreonFlowError(AppException):
-    """Neutral Patreon entitlement/link/provider error.
-
-    Public messages are intentionally generic: they do not reveal Patreon email,
-    membership existence, ownership, campaign/tier mapping, proof state, or
-    credential/configuration state.
-    """
-
-    def __init__(
-        self,
-        message: str | None = None,
-        error_code: ErrorCode = ErrorCode.PATREON_LINK_ACTION_DENIED,
-        status_code: Optional[int] = None,
-        details: Optional[Dict[str, Any]] = None,
-        original_error: Optional[Exception] = None,
-        error_context: Optional[str] = None,
-    ):
-        super().__init__(
-            message=message or PATREON_ERROR_PUBLIC_MESSAGES.get(error_code, PATREON_NEUTRAL_PUBLIC_MESSAGE),
-            error_code=error_code,
-            category=ErrorCategory.EXTERNAL,
-            status_code=status_code or PATREON_ERROR_HTTP_STATUS.get(error_code, 400),
-            details=details,
-            original_error=original_error,
-            error_context=error_context,
-        )
-
-
 class StripeFlowError(AppException):
     """Neutral billing/Stripe provider-fact error.
 
@@ -1475,100 +1380,6 @@ def create_change_password_rate_limit_error(
     return create_rate_limit_error(
         retry_after_seconds=retry_after_seconds,
         message="Rate limit exceeded",
-        details=safe_details,
-    )
-
-
-def create_oauth_error(
-    error_code: ErrorCode,
-    *,
-    message: Optional[str] = None,
-    status_code: Optional[int] = None,
-    details: Optional[Dict[str, Any]] = None,
-    original_error: Optional[Exception] = None,
-    error_context: Optional[str] = None,
-) -> OAuthFlowError:
-    """Create a neutral OAuth/provider error using the EXT_8xxx contract."""
-    return OAuthFlowError(
-        message=message,
-        error_code=error_code,
-        status_code=status_code,
-        details=details,
-        original_error=original_error,
-        error_context=error_context,
-    )
-
-
-def create_patreon_error(
-    error_code: ErrorCode,
-    *,
-    message: Optional[str] = None,
-    status_code: Optional[int] = None,
-    details: Optional[Dict[str, Any]] = None,
-    original_error: Optional[Exception] = None,
-    error_context: Optional[str] = None,
-) -> PatreonFlowError:
-    """Create a neutral Patreon error using the EXT_81xx contract."""
-    return PatreonFlowError(
-        message=message,
-        error_code=error_code,
-        status_code=status_code,
-        details=details,
-        original_error=original_error,
-        error_context=error_context,
-    )
-
-
-def create_patreon_rate_limit_error(
-    retry_after_seconds: int,
-    details: Optional[Dict[str, Any]] = None,
-) -> PatreonFlowError:
-    """Create the sanitized Patreon 429 posture with Retry-After metadata."""
-
-    retry_after = max(1, int(retry_after_seconds or 1))
-    safe_details = {"retry_after_seconds": retry_after}
-    if details:
-        safe_details.update(details)
-    return create_patreon_error(
-        ErrorCode.PATREON_RATE_LIMITED,
-        status_code=429,
-        details=safe_details,
-    )
-
-
-def create_stripe_error(
-    error_code: ErrorCode,
-    *,
-    message: Optional[str] = None,
-    status_code: Optional[int] = None,
-    details: Optional[Dict[str, Any]] = None,
-    original_error: Optional[Exception] = None,
-    error_context: Optional[str] = None,
-) -> StripeFlowError:
-    """Create a neutral billing/Stripe error using the EXT_82xx contract."""
-    return StripeFlowError(
-        message=message,
-        error_code=error_code,
-        status_code=status_code,
-        details=details,
-        original_error=original_error,
-        error_context=error_context,
-    )
-
-
-def create_billing_rate_limit_error(
-    retry_after_seconds: int,
-    details: Optional[Dict[str, Any]] = None,
-) -> StripeFlowError:
-    """Create the sanitized billing/Stripe 429 posture with Retry-After metadata."""
-
-    retry_after = max(1, int(retry_after_seconds or 1))
-    safe_details = {"retry_after_seconds": retry_after}
-    if details:
-        safe_details.update(details)
-    return create_stripe_error(
-        ErrorCode.BILLING_RATE_LIMITED,
-        status_code=429,
         details=safe_details,
     )
 

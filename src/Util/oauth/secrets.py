@@ -122,24 +122,6 @@ def decrypt_secret(
     return plaintext
 
 
-def reencrypt_secret(
-    *,
-    owner_id: str,
-    kind: str,
-    ciphertext: bytes | str,
-    key_id: str,
-    expected_digest: bytes | None = None,
-    settings: OAuthDeploymentSettings | None = None,
-) -> EncryptedSecret:
-    """Re-encrypt under the active key (encryption-key rotation)."""
-
-    settings = settings or load_oauth_settings()
-    plaintext = decrypt_secret(
-        owner_id=owner_id, kind=kind, ciphertext=ciphertext, key_id=key_id, expected_digest=expected_digest, settings=settings
-    )
-    return encrypt_secret(owner_id=owner_id, kind=kind, value=plaintext, settings=settings)
-
-
 __all__ = [
     "EncryptedSecret",
     "KIND_CLIENT_SECRET",
@@ -149,6 +131,5 @@ __all__ = [
     "decrypt_secret",
     "encrypt_secret",
     "fingerprint_from_digest",
-    "reencrypt_secret",
     "secret_hmac",
 ]

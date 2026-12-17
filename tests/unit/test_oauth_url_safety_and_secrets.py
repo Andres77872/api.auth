@@ -11,7 +11,6 @@ from src.Util.oauth.secrets import (
     OAuthSecretsNotReady,
     decrypt_secret,
     encrypt_secret,
-    reencrypt_secret,
     secret_hmac,
 )
 from src.Util.oauth.settings import load_oauth_settings
@@ -181,10 +180,11 @@ def test_encryption_key_rotation_keeps_the_row_binding_hmac_stable():
         OAUTH_SECRET_ENCRYPTION_KEY_ID="oauth-key-2",
         OAUTH_SECRET_DECRYPTION_KEYS_JSON=json.dumps({"oauth-key-1": old_key}),
     )
-    rotated = reencrypt_secret(
+    plaintext = decrypt_secret(
         owner_id="oac-1", kind=KIND_CLIENT_SECRET, ciphertext=original.ciphertext, key_id=original.key_id,
         expected_digest=original.digest, settings=rotated_settings,
     )
+    rotated = encrypt_secret(owner_id="oac-1", kind=KIND_CLIENT_SECRET, value=plaintext, settings=rotated_settings)
     assert rotated.key_id == "oauth-key-2"
     assert rotated.digest == original.digest, "rotation re-encrypts but must not change the HMAC"
     assert rotated.ciphertext != original.ciphertext

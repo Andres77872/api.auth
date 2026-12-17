@@ -11,27 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Mapping, Protocol, runtime_checkable
-
-
-@dataclass(frozen=True)
-class ProviderReadiness:
-    provider: str
-    ready: bool
-    status: str
-    missing: tuple[str, ...] = ()
-    degraded: tuple[str, ...] = ()
-    capabilities: Mapping[str, bool] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "provider": self.provider,
-            "ready": self.ready,
-            "status": self.status,
-            "missing": list(self.missing),
-            "degraded": list(self.degraded),
-            "capabilities": dict(self.capabilities),
-        }
+from typing import Any, Mapping
 
 
 @dataclass(frozen=True)
@@ -167,57 +147,13 @@ class BillingSyncResult:
     provider_object: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
-@runtime_checkable
-class BillingProviderAdapter(Protocol):
-    provider: str
-
-    def readiness(self) -> ProviderReadiness: ...
-
-    async def create_checkout_session(
-        self,
-        *,
-        intent: BillingCheckoutIntent,
-        customer: BillingCustomerOperationalRef,
-        idempotency_key: str,
-    ) -> BillingHostedSession: ...
-
-    async def create_portal_session(
-        self,
-        *,
-        customer: BillingCustomerOperationalRef,
-        return_url: str,
-        idempotency_key: str,
-    ) -> BillingHostedSession: ...
-
-    async def verify_webhook_event(
-        self,
-        *,
-        raw_body: bytes,
-        signature_header: str | None,
-    ) -> VerifiedProviderEvent: ...
-
-    async def classify_event(
-        self,
-        *,
-        event: VerifiedProviderEvent,
-    ) -> BillingClassificationResult: ...
-
-    async def source_of_truth_resync(
-        self,
-        *,
-        job: BillingSyncJob,
-    ) -> BillingSyncResult: ...
-
-
 __all__ = [
     "BillingCheckoutIntent",
     "BillingClassificationResult",
     "BillingCustomerOperationalRef",
     "BillingHostedSession",
-    "BillingProviderAdapter",
     "BillingProviderPriceRef",
     "BillingSyncJob",
     "BillingSyncResult",
-    "ProviderReadiness",
     "VerifiedProviderEvent",
 ]

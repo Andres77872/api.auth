@@ -1494,29 +1494,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-async def run_patreon_sync_once(
-    *,
-    worker_id: str | None = None,
-    mode: str | None = None,
-    client: Any | None = None,
-    db_module: Any | None = None,
-    config: Any | None = None,
-    member_id: str | None = None,
-    member_id_hash: bytes | str | None = None,
-    user_id: str | None = None,
-    campaign_id: str | None = None,
-    limit: int | None = None,
-) -> PatreonWorkerRunResult:
-    worker = PatreonSyncWorker(worker_id=worker_id, client=client, db_module=db_module, config=config)
-    return await worker.run_once(
-        mode=mode,
-        limit=limit,
-        member_id=member_id,
-        member_id_hash=member_id_hash,
-        user_id=user_id,
-        campaign_id=campaign_id,
-    )
-
-
 if __name__ == "__main__":  # pragma: no cover - command entry point.
     raise SystemExit(main())

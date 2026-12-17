@@ -45,7 +45,7 @@ def collation_key(value: Any) -> str:
 
 # Permission names that routers and middleware trust when they appear in session
 # permissions (project, user-group, billing and OAuth admin, bulk operations,
-# ``verify_admin_access`` / ``verify_root_access``). Consumer session permissions come
+# ``verify_admin_access``). Consumer session permissions come
 # from the user's global role, so whoever can put one of these names into a role can
 # grant it -- to themselves included. Only root may.
 RESERVED_PERMISSION_NAMES = frozenset({

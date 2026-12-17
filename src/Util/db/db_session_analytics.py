@@ -7,7 +7,7 @@ and analytics support for the multi-project authentication system.
 
 import logging
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, List
+from typing import Dict, Any
 
 from src.Util.db_config import get_connection, redis_client
 from src.Util.db_error_wrapper import handle_db_operation
@@ -32,114 +32,7 @@ def count_active_sessions() -> int:
         return 0
 
 
-def get_session_statistics() -> Dict[str, Any]:
-    """
-    Get comprehensive session statistics
-    
-    Returns:
-        Dictionary with session statistics
-    """
-    try:
-        # Get active sessions count
-        active_sessions = count_active_sessions()
-
-        # Get session distribution by user type (if possible)
-        session_info = {
-            "active_sessions": active_sessions,
-            "redis_available": True
-        }
-
-        # Try to get more detailed session info
-        try:
-            info = redis_client.info()
-            session_info.update({
-                "redis_memory": info.get("used_memory_human", "unknown"),
-                "redis_uptime": info.get("uptime_in_seconds", 0)
-            })
-        except:
-            pass
-
-        return session_info
-
-    except Exception as e:
-        logger.error(f"Failed to get session statistics: {str(e)}")
-        return {"active_sessions": 0, "redis_available": False}
-
-
 # =================== USER ANALYTICS ===================
-
-def get_user_status(user_id: str) -> Optional[bool]:
-    """
-    Get user's active status.
-    
-    Args:
-        user_id: User ID
-        
-    Returns:
-        User's active status or None if not found
-        
-    Raises:
-        DatabaseError: On database operation errors
-    """
-    def _get():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_get_user_status', [user_id])
-            result = cur.fetchone()
-            return bool(result[0]) if result else None
-    
-    return handle_db_operation(
-        _get,
-        error_context=f"get_user_status(user_id={user_id})"
-    )
-
-
-def set_user_status(user_id: str, is_active: bool, updated_by: Optional[str] = None) -> bool:
-    """
-    Set user's active status.
-    
-    Args:
-        user_id: User ID
-        is_active: New active status
-        updated_by: ID of user making the change
-        
-    Returns:
-        True if status set successfully
-        
-    Raises:
-        NotFoundError: If user not found
-        DatabaseError: On database operation errors
-    """
-    def _set():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_set_user_status', [user_id, is_active])
-            con.commit()
-            success = True
-
-            # Log the status change
-            try:
-                from src.Util.activity_logger import ActivityType, log_activity
-                log_activity(
-                    user_id=updated_by,
-                    activity_type=ActivityType.USER_STATUS_CHANGE.value,
-                    details={
-                        "target_user_id": user_id,
-                        "new_status": "active" if is_active else "inactive",
-                        "action": "activate" if is_active else "deactivate"
-                    },
-                    target_user_id=user_id
-                )
-            except:
-                pass  # Don't fail if activity logging fails
-
-            return success
-    
-    return handle_db_operation(
-        _set,
-        error_context=f"set_user_status(user_id={user_id}, is_active={is_active})"
-    )
-
 
 def get_recent_users_count(days: int = 30) -> int:
     """
@@ -200,54 +93,6 @@ def get_recent_projects_count(days: int = 30) -> int:
         _count,
         error_context=f"get_recent_projects_count(days={days})",
         default_return=0
-    )
-
-
-def get_project_members(project_id: str) -> List[Dict[str, Any]]:
-    """
-    Get all members of a project with their access details.
-    
-    Args:
-        project_id: Project ID
-        
-    Returns:
-        List of project members with details (empty list on error)
-        
-    Raises:
-        DatabaseError: On database operation errors
-        
-    Note:
-        Returns empty list on error to prevent breaking dashboards.
-    """
-    def _get():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_get_project_members', [project_id])
-            results = cur.fetchall()
-
-            members = []
-            for row in results:
-                member = {
-                    "user_id": row[0],
-                    "user_hash": row[1],
-                    "username": row[2],
-                    "email": row[3],
-                    "user_type": row[4],
-                    "is_active": bool(row[5]),
-                    "created_at": row[6],
-                    "granted_at": row[7],
-                    "granted_by": row[8],
-                    "access_through_group": row[9],
-                    "access_type": "root" if row[4] == "root" else ("admin" if row[4] == "admin" else "consumer")
-                }
-                members.append(member)
-
-            return members
-    
-    return handle_db_operation(
-        _get,
-        error_context=f"get_project_members(project_id={project_id})",
-        default_return=[]
     )
 
 

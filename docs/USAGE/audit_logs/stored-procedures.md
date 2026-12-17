@@ -23,9 +23,9 @@ Definitions: `schemas/stored_procedures/07_sessions_analytics.sql` (API audit),
 | `sp_get_activity_logs` | `p_limit`, `p_offset`, `p_user_id`, `p_project_id`, `p_activity_code`, `p_days`, `p_search` | Yes — activity feed, user activity, export |
 | `sp_count_activity_logs` | `p_user_id`, `p_project_id`, `p_activity_code`, `p_days`, `p_search` | Yes — activity feed, export |
 | `sp_get_recent_security_events` | `p_hours`, `p_limit` | Yes — security events |
-| `sp_get_activity_catalog` | `p_category` | No route (wrapper exists) |
-| `sp_get_activity_by_code` | `p_activity_code` | No route (wrapper exists) |
-| `sp_get_activity_stats` | `p_project_id`, `p_days` | No route (wrapper exists) |
+| `sp_get_activity_catalog` | `p_category` | No |
+| `sp_get_activity_by_code` | `p_activity_code` | No |
+| `sp_get_activity_stats` | `p_project_id`, `p_days` | No |
 | `sp_get_user_activity_summary` | `p_user_id`, `p_days` | No |
 | `sp_log_permission_change` | `p_audit_id`, `p_action_type`, `p_project_id`, `p_target_user_id`, `p_user_group_id`, `p_permission_id`, `p_permission_group_id`, `p_performed_by`, `p_old_values`, `p_new_values`, `p_ip_address`, `p_user_agent`, `p_table_name`, `p_record_id` | No (writes `permission_audit_log`) |
 | `sp_cleanup_old_activity_logs` | `p_retention_days`, `p_dry_run` | No |

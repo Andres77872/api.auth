@@ -28,11 +28,6 @@ def register(adapter: OAuthProviderAdapter, *, replace: bool = False) -> None:
         _REGISTRY[provider_type] = adapter
 
 
-def unregister(provider_type: str) -> None:
-    with _LOCK:
-        _REGISTRY.pop(str(provider_type).strip().lower(), None)
-
-
 def get_adapter(provider_type: str) -> OAuthProviderAdapter:
     adapter = _REGISTRY.get(str(provider_type or "").strip().lower())
     if adapter is None:
@@ -42,10 +37,6 @@ def get_adapter(provider_type: str) -> OAuthProviderAdapter:
 
 def is_registered(provider_type: str) -> bool:
     return str(provider_type or "").strip().lower() in _REGISTRY
-
-
-def registered_provider_types() -> tuple[str, ...]:
-    return tuple(sorted(_REGISTRY))
 
 
 def register_default_adapters() -> None:
@@ -67,6 +58,4 @@ __all__ = [
     "is_registered",
     "register",
     "register_default_adapters",
-    "registered_provider_types",
-    "unregister",
 ]

@@ -141,14 +141,6 @@ class PatreonConfig:
         }
 
     @property
-    def kill_switches(self) -> dict[str, bool]:
-        return {
-            **self.primary_feature_flags,
-            "creator_token_refresh": self.creator_token_refresh_enabled,
-            "raw_payload_capture": self.raw_payload_capture_enabled,
-        }
-
-    @property
     def tier_map_entries(self) -> tuple[PatreonTierMapEntry, ...]:
         return self.campaign_tier_maps
 
@@ -169,12 +161,6 @@ class PatreonConfig:
                 seen.add(campaign_id)
                 ordered.append(campaign_id)
         return tuple(ordered)
-
-    def is_feature_enabled(self, feature: str) -> bool:
-        normalized = str(feature or "").strip().lower()
-        if normalized not in self.kill_switches:
-            raise PatreonConfigError(f"unknown Patreon feature kill-switch: {normalized or '<empty>'}")
-        return self.kill_switches[normalized]
 
     def is_webhook_event_allowed(self, event_type: str) -> bool:
         return str(event_type or "").strip() in self.allowed_webhook_events
@@ -714,15 +700,3 @@ def validate_patreon_readiness(config: PatreonConfig) -> PatreonReadiness:
         )
 
     return PatreonReadiness(ready=True, status="ready")
-
-
-def patreon_disabled_or_not_ready_status(config: PatreonConfig) -> str:
-    """Return a neutral posture label for route/worker checks."""
-
-    return validate_patreon_readiness(config).status
-
-
-def is_patreon_feature_enabled(config: PatreonConfig, feature: str) -> bool:
-    """Return whether a Patreon kill switch allows a specific feature."""
-
-    return config.is_feature_enabled(feature)

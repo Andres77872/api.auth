@@ -90,19 +90,6 @@ class BillingConfig:
             result.setdefault(self.provider_ref_encryption_key_id, self.provider_ref_encryption_key)
         return result
 
-    def is_feature_enabled(self, feature: str) -> bool:
-        normalized = str(feature or "").strip().lower()
-        mapping = {
-            "billing": self.billing_enabled,
-            "s2s": self.s2s_enabled,
-            "checkout": self.checkout_enabled,
-            "portal": self.portal_enabled,
-            "sync": self.sync_enabled,
-        }
-        if normalized not in mapping:
-            raise BillingConfigError(f"unknown billing feature flag: {normalized or '<empty>'}")
-        return mapping[normalized]
-
 
 @dataclass(frozen=True)
 class BillingReadiness:
@@ -318,14 +305,6 @@ def validate_billing_readiness(
     )
 
 
-def billing_disabled_or_not_ready_status(config: BillingConfig) -> str:
-    return validate_billing_readiness(config).status
-
-
-def is_billing_feature_enabled(config: BillingConfig, feature: str) -> bool:
-    return config.is_feature_enabled(feature)
-
-
 __all__ = [
     "BILLING_CHECKOUT_ENABLED_ENV",
     "BILLING_ENABLED_ENV",
@@ -345,8 +324,6 @@ __all__ = [
     "BillingConfig",
     "BillingConfigError",
     "BillingReadiness",
-    "billing_disabled_or_not_ready_status",
-    "is_billing_feature_enabled",
     "is_return_url_allowed",
     "load_billing_config",
     "parse_return_url_allowlist",

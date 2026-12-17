@@ -486,34 +486,6 @@ async def _begin_checkout_with_db(
         return None
 
 
-def _synthetic_hosted_checkout(*, checkout_ref: str, purchase_ref: str | None, subscription_ref: str | None) -> BillingHostedSession:
-    """Test-only hosted-session seam.
-
-    Production routes no longer call this helper. It remains for older focused
-    unit tests that import the helper directly and for explicit monkeypatch seams.
-    """
-    return BillingHostedSession(
-        provider=constants.STRIPE_PROVIDER_NAME,
-        url=f"https://billing.example.test/checkout/{checkout_ref}",
-        hosted_ref=checkout_ref,
-        checkout_ref=checkout_ref,
-        purchase_ref=purchase_ref,
-        subscription_ref=subscription_ref,
-        safe_metadata={"contract_version": 2},
-    )
-
-
-def _synthetic_hosted_portal(portal_ref: str) -> BillingHostedSession:
-    """Test-only hosted-session seam; production portal requests fail closed."""
-    return BillingHostedSession(
-        provider=constants.STRIPE_PROVIDER_NAME,
-        url=f"https://billing.example.test/portal/{portal_ref}",
-        hosted_ref=portal_ref,
-        portal_ref=portal_ref,
-        safe_metadata={"contract_version": 2},
-    )
-
-
 def _response_from_checkout_session(session: Mapping[str, Any] | BillingHostedSession) -> BillingCheckoutSessionResponse:
     item = _plain_mapping(session)
     if not item and isinstance(session, BillingHostedSession):

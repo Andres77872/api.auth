@@ -22,7 +22,6 @@ from src.Util.email.provider import (
     WebhookVerificationError,
 )
 from src.Util.email.idempotency import (
-    EmailIdempotencyManager,
     IdempotencyKeyError,
     IdempotencyRecord,
     hash_idempotency_key,
@@ -45,9 +44,7 @@ from src.Util.email.security import (
     mask_email,
     normalize_email,
     parse_link_token,
-    purge_render_payload_if_due,
     sanitize_email_log_value,
-    verify_link_token,
 )
 from src.Util.email.templates import (
     EmailTemplateDisabled,
@@ -93,12 +90,10 @@ __all__ = [
     "mask_email",
     "normalize_email",
     "parse_link_token",
-    "purge_render_payload_if_due",
     "render_transactional_template",
     "render_transactional_template",
     "request_fingerprint",
     "sanitize_email_log_value",
     "validate_idempotency_key",
     "validate_email_readiness",
-    "verify_link_token",
 ]

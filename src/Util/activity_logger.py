@@ -12,8 +12,7 @@ import re
 import time
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional, Dict, Any, List, Union, Callable
-from functools import wraps
+from typing import Optional, Dict, Any, List, Union
 from contextvars import ContextVar
 
 from src.Util.admin_scope import call_audit_reader
@@ -239,11 +238,7 @@ BILLING_ACTIVITY_CATALOG_RANGE = {
     "act-cat-105": ActivityType.BILLING_RETENTION_PURGED.value,
     "act-cat-106": ActivityType.BILLING_KEY_ROTATION_COMPLETED.value,
 }
-BILLING_ACTIVITY_TYPES = tuple(BILLING_ACTIVITY_CATALOG_RANGE.values())
-BILLING_ACTIVITY_CATALOG_CODE_BY_TYPE = {
-    activity_type: catalog_id
-    for catalog_id, activity_type in BILLING_ACTIVITY_CATALOG_RANGE.items()
-}
+
 BILLING_ACTIVITY_FORBIDDEN_DETAIL_FIELDS = frozenset(
     field.lower().replace("-", "_") for field in BILLING_REDACTION_FIELD_NAMES
 )
@@ -262,23 +257,6 @@ def get_patreon_activity_catalog_code(activity_type: Union[ActivityType, str]) -
         return PATREON_ACTIVITY_CATALOG_CODE_BY_TYPE[value]
     except KeyError as exc:
         raise ValueError(f"Unknown Patreon activity type: {value}") from exc
-
-
-def is_billing_activity_type(activity_type: Union[ActivityType, str]) -> bool:
-    """Return True when an activity type belongs to the billing/Stripe catalog range."""
-
-    value = activity_type.value if isinstance(activity_type, ActivityType) else str(activity_type)
-    return value in BILLING_ACTIVITY_TYPES
-
-
-def get_billing_activity_catalog_code(activity_type: Union[ActivityType, str]) -> str:
-    """Return the seeded act-cat-091..106 catalog id for a billing/Stripe activity type."""
-
-    value = activity_type.value if isinstance(activity_type, ActivityType) else str(activity_type)
-    try:
-        return BILLING_ACTIVITY_CATALOG_CODE_BY_TYPE[value]
-    except KeyError as exc:
-        raise ValueError(f"Unknown billing activity type: {value}") from exc
 
 
 def _is_patreon_sensitive_detail_field(key: str) -> bool:
@@ -433,55 +411,6 @@ def build_billing_activity_details(action: str, **details: Any) -> Dict[str, Any
     payload: Dict[str, Any] = {"action": action}
     payload.update(details)
     return sanitize_billing_activity_details(payload)
-
-
-def assert_email_activity_catalog_alignment(catalog_codes: Optional[Dict[str, str]] = None) -> None:
-    """Fail loudly if email ActivityType values drift from act-cat-046..062.
-
-    Tests may pass a SQL-derived mapping. Without an argument, this validates the
-    enum side only so route/worker code can guard imports before emitting events.
-    """
-    enum_values = {item.value for item in ActivityType}
-    expected_values = set(EMAIL_ACTIVITY_CATALOG_RANGE.values())
-    missing_enum_values = expected_values - enum_values
-    if missing_enum_values:
-        raise RuntimeError(f"Missing email ActivityType values: {sorted(missing_enum_values)}")
-
-    if catalog_codes is not None:
-        missing_catalog_ids = set(EMAIL_ACTIVITY_CATALOG_RANGE) - set(catalog_codes)
-        mismatched_values = {
-            catalog_id: expected
-            for catalog_id, expected in EMAIL_ACTIVITY_CATALOG_RANGE.items()
-            if catalog_codes.get(catalog_id) != expected
-        }
-        if missing_catalog_ids or mismatched_values:
-            raise RuntimeError(
-                "Email activity catalog drift: "
-                f"missing={sorted(missing_catalog_ids)} mismatched={mismatched_values}"
-            )
-
-
-def assert_password_recovery_activity_catalog_alignment(catalog_codes: Optional[Dict[str, str]] = None) -> None:
-    """Fail loudly if password-recovery ActivityType values drift from SQL."""
-
-    enum_values = {item.value for item in ActivityType}
-    expected_values = set(PASSWORD_RECOVERY_ACTIVITY_CATALOG_RANGE.values())
-    missing_enum_values = expected_values - enum_values
-    if missing_enum_values:
-        raise RuntimeError(f"Missing password-recovery ActivityType values: {sorted(missing_enum_values)}")
-
-    if catalog_codes is not None:
-        missing_catalog_ids = set(PASSWORD_RECOVERY_ACTIVITY_CATALOG_RANGE) - set(catalog_codes)
-        mismatched_values = {
-            catalog_id: expected
-            for catalog_id, expected in PASSWORD_RECOVERY_ACTIVITY_CATALOG_RANGE.items()
-            if catalog_codes.get(catalog_id) != expected
-        }
-        if missing_catalog_ids or mismatched_values:
-            raise RuntimeError(
-                "Password-recovery activity catalog drift: "
-                f"missing={sorted(missing_catalog_ids)} mismatched={mismatched_values}"
-            )
 
 
 def assert_patreon_activity_catalog_alignment(catalog_codes: Optional[Dict[str, str]] = None) -> None:
@@ -859,123 +788,6 @@ class ActivityLogger:
 
         except Exception as e:
             raise DatabaseError("Failed to get activity by id", original_error=e) from e
-
-    @staticmethod
-    def get_activity_catalog(category: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        Get activity catalog entries
-        
-        Args:
-            category: Optional category filter
-            
-        Returns:
-            List of activity catalog entries
-        """
-        try:
-            with get_connection() as con:
-                cur = con.cursor()
-
-                # Call stored procedure to get catalog
-                cur.callproc('sp_get_activity_catalog', [category])
-
-                # Fetch results from stored procedure
-                results = cur.fetchall()
-
-                catalog = []
-                for row in results:
-                    entry = {
-                        "id": row[0],
-                        "activity_code": row[1],
-                        "activity_name": row[2],
-                        "activity_description": row[3],
-                        "activity_category": row[4],
-                        "severity_level": row[5],
-                        "requires_audit": row[6],
-                        "is_active": row[7]
-                    }
-                    catalog.append(entry)
-
-                return catalog
-
-        except Exception as e:
-            logger.error(f"Failed to get activity catalog: {str(e)}")
-            return []
-
-    @staticmethod
-    def get_activity_by_code(activity_code: str) -> Optional[Dict[str, Any]]:
-        """
-        Get activity catalog entry by code
-        
-        Args:
-            activity_code: Activity code to lookup
-            
-        Returns:
-            Activity catalog entry or None
-        """
-        try:
-            with get_connection() as con:
-                cur = con.cursor()
-
-                # Call stored procedure
-                cur.callproc('sp_get_activity_by_code', [activity_code])
-
-                # Fetch result
-                row = cur.fetchone()
-                if row:
-                    return {
-                        "id": row[0],
-                        "activity_code": row[1],
-                        "activity_name": row[2],
-                        "activity_description": row[3],
-                        "activity_category": row[4],
-                        "severity_level": row[5],
-                        "requires_audit": row[6],
-                        "is_active": row[7]
-                    }
-
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get activity by code: {str(e)}")
-            return None
-
-    @staticmethod
-    def get_activity_stats(project_id: Optional[str] = None, days: int = 30) -> List[Dict[str, Any]]:
-        """
-        Get activity statistics by category
-        
-        Args:
-            project_id: Optional project filter
-            days: Number of days to look back
-            
-        Returns:
-            List of activity statistics
-        """
-        try:
-            with get_connection() as con:
-                cur = con.cursor()
-
-                # Call stored procedure
-                cur.callproc('sp_get_activity_stats', [project_id, days])
-
-                # Fetch results
-                results = cur.fetchall()
-
-                stats = []
-                for row in results:
-                    stat = {
-                        "activity_category": row[0],
-                        "severity_level": row[1],
-                        "activity_count": row[2],
-                        "unique_users": row[3]
-                    }
-                    stats.append(stat)
-
-                return stats
-
-        except Exception as e:
-            logger.error(f"Failed to get activity stats: {str(e)}")
-            return []
 
     @staticmethod
     def log_user_login(user_id: str, project_id: Optional[str] = None, ip_address: Optional[str] = None,
@@ -1373,26 +1185,6 @@ class ActivityLogger:
             **kwargs,
         )
 
-    @staticmethod
-    def log_billing_activity(
-            activity_type: Union[ActivityType, str],
-            details: Union[Dict[str, Any], str],
-            user_id: Optional[str] = None,
-            **kwargs
-    ) -> bool:
-        """Log a billing/Stripe activity using only seeded act-cat-091..106 values."""
-        value = activity_type.value if isinstance(activity_type, ActivityType) else str(activity_type)
-        if not is_billing_activity_type(value):
-            raise ValueError(f"Unknown billing activity type: {value}")
-
-        return ActivityLogger.log_activity(
-            user_id=user_id,
-            activity_type=value,
-            details=sanitize_billing_activity_details(details),
-            **ActivityLogger._get_request_context(),
-            **kwargs,
-        )
-
     # ========== Context Management ==========
 
     @staticmethod
@@ -1426,16 +1218,6 @@ def log_activity(user_id: Optional[str], activity_type: str, details: Union[Dict
     return activity_logger.log_activity(user_id, activity_type, details, **kwargs)
 
 
-def log_billing_activity(
-        activity_type: Union[ActivityType, str],
-        details: Union[Dict[str, Any], str],
-        user_id: Optional[str] = None,
-        **kwargs
-) -> bool:
-    """Convenience function for logging redacted billing/Stripe activities."""
-    return activity_logger.log_billing_activity(activity_type, details, user_id=user_id, **kwargs)
-
-
 def log_patreon_activity(activity_type: Union[ActivityType, str], details: Union[Dict[str, Any], str], **kwargs) -> bool:
     """Convenience function for logging redacted Patreon activities."""
     return activity_logger.log_patreon_activity(activity_type, details, **kwargs)
@@ -1454,21 +1236,6 @@ def count_activity_logs(**kwargs) -> int:
 def get_activity_by_id(activity_id: str, *, allowed_projects: Optional[frozenset[str]] = None) -> Optional[Dict[str, Any]]:
     """Convenience function for getting a single activity by ID"""
     return activity_logger.get_activity_by_id(activity_id, allowed_projects=allowed_projects)
-
-
-def get_activity_catalog(category: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Convenience function for getting activity catalog"""
-    return activity_logger.get_activity_catalog(category)
-
-
-def get_activity_by_code(activity_code: str) -> Optional[Dict[str, Any]]:
-    """Convenience function for getting activity by code"""
-    return activity_logger.get_activity_by_code(activity_code)
-
-
-def get_activity_stats(project_id: Optional[str] = None, days: int = 30) -> List[Dict[str, Any]]:
-    """Convenience function for getting activity statistics"""
-    return activity_logger.get_activity_stats(project_id, days)
 
 
 def get_recent_security_events(p_hours: int = 24, p_limit: int = 100, *, allowed_projects: Optional[frozenset[str]] = None) -> List[Dict[str, Any]]:
@@ -1496,188 +1263,6 @@ def get_recent_security_events(p_hours: int = 24, p_limit: int = 100, *, allowed
 
     except Exception as e:
         raise DatabaseError("Failed to get recent security events", original_error=e) from e
-
-
-# ========== Context Manager for Auto-Logging ==========
-
-class LogActivity:
-    """
-    Context manager for automatic activity logging
-    
-    Usage:
-        with LogActivity(user_id, ActivityType.USER_UPDATE, target_user_id=target_id) as log:
-            # Perform operation
-            result = update_user(data)
-            # Add details to log
-            log.add_details({"updated_fields": ["email", "name"]})
-    """
-    
-    def __init__(self, user_id: str, activity_type: ActivityType, 
-                 auto_log: bool = True, **kwargs):
-        self.user_id = user_id
-        self.activity_type = activity_type
-        self.auto_log = auto_log
-        self.kwargs = kwargs
-        self.details = {}
-        self.logged = False
-        
-    def add_details(self, details: Union[Dict[str, Any], str]):
-        """Add details to the log"""
-        if isinstance(details, dict):
-            self.details.update(details)
-        else:
-            self.details['info'] = details
-            
-    def __enter__(self):
-        return self
-        
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.auto_log and not self.logged and exc_type is None:
-            self.log()
-        return False
-        
-    def log(self):
-        """Manually trigger logging"""
-        if not self.logged:
-            ActivityLogger.log_activity(
-                user_id=self.user_id,
-                activity_type=self.activity_type.value,
-                details=self.details if self.details else "Operation completed",
-                **ActivityLogger._get_request_context(),
-                **self.kwargs
-            )
-            self.logged = True
-
-
-# ========== Decorator for Endpoint Auto-Logging ==========
-
-def log_endpoint_activity(activity_type: ActivityType, 
-                          extract_details: Optional[Callable] = None):
-    """
-    Decorator for automatic endpoint activity logging
-    
-    Args:
-        activity_type: Type of activity to log
-        extract_details: Optional function to extract details from args/kwargs
-        
-    Usage:
-        @log_endpoint_activity(ActivityType.USER_UPDATE)
-        async def update_user_endpoint(user_hash: str, data: dict, current_user=Depends(...)):
-            # Your endpoint logic
-            return result
-            
-        @log_endpoint_activity(
-            ActivityType.PROJECT_CREATION,
-            extract_details=lambda *args, **kwargs: {"project": kwargs.get("project_name")}
-        )
-        async def create_project_endpoint(project_name: str, current_user=Depends(...)):
-            # Your endpoint logic
-            return result
-    """
-    def decorator(func: Callable):
-        @wraps(func)
-        async def async_wrapper(*args, **kwargs):
-            # Extract user_id from kwargs (assumes FastAPI dependency injection)
-            current_user = kwargs.get('current_user') or kwargs.get('credentials')
-            user_id = None
-            
-            if current_user:
-                # Handle different user object types
-                if isinstance(current_user, dict):
-                    user_id = current_user.get('user_id') or current_user.get('id')
-                elif hasattr(current_user, 'id'):
-                    user_id = current_user.id
-                elif hasattr(current_user, 'user_id'):
-                    user_id = current_user.user_id
-            
-            # Execute the function
-            try:
-                result = await func(*args, **kwargs)
-                
-                # Extract details if function provided
-                details = {}
-                if extract_details:
-                    try:
-                        details = extract_details(*args, **kwargs)
-                    except Exception as e:
-                        logger.warning(f"Failed to extract details for logging: {e}")
-                        details = {"error": "Failed to extract details"}
-                
-                # Log the activity
-                if user_id:
-                    ActivityLogger.log_activity(
-                        user_id=user_id,
-                        activity_type=activity_type.value,
-                        details=details if details else "Endpoint executed successfully",
-                        **ActivityLogger._get_request_context()
-                    )
-                
-                return result
-                
-            except Exception as e:
-                # Log failed attempts too
-                if user_id:
-                    ActivityLogger.log_activity(
-                        user_id=user_id,
-                        activity_type=activity_type.value,
-                        details={"error": str(e), "status": "failed"},
-                        **ActivityLogger._get_request_context()
-                    )
-                raise
-                
-        @wraps(func)
-        def sync_wrapper(*args, **kwargs):
-            # For synchronous functions
-            current_user = kwargs.get('current_user') or kwargs.get('credentials')
-            user_id = None
-            
-            if current_user:
-                if isinstance(current_user, dict):
-                    user_id = current_user.get('user_id') or current_user.get('id')
-                elif hasattr(current_user, 'id'):
-                    user_id = current_user.id
-                elif hasattr(current_user, 'user_id'):
-                    user_id = current_user.user_id
-            
-            try:
-                result = func(*args, **kwargs)
-                
-                details = {}
-                if extract_details:
-                    try:
-                        details = extract_details(*args, **kwargs)
-                    except Exception as e:
-                        logger.warning(f"Failed to extract details for logging: {e}")
-                        details = {"error": "Failed to extract details"}
-                
-                if user_id:
-                    ActivityLogger.log_activity(
-                        user_id=user_id,
-                        activity_type=activity_type.value,
-                        details=details if details else "Operation completed successfully",
-                        **ActivityLogger._get_request_context()
-                    )
-                
-                return result
-                
-            except Exception as e:
-                if user_id:
-                    ActivityLogger.log_activity(
-                        user_id=user_id,
-                        activity_type=activity_type.value,
-                        details={"error": str(e), "status": "failed"},
-                        **ActivityLogger._get_request_context()
-                    )
-                raise
-        
-        # Return appropriate wrapper based on function type
-        import inspect
-        if inspect.iscoroutinefunction(func):
-            return async_wrapper
-        else:
-            return sync_wrapper
-            
-    return decorator
 
 
 # ========== Request Context Helpers ==========

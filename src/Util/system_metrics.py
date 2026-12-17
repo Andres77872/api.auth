@@ -351,27 +351,6 @@ class SystemMetrics:
             }
 
     @staticmethod
-    def get_email_metrics() -> Dict[str, Any]:
-        """Return email delivery metrics grouped for health/ops surfaces."""
-
-        provider = SystemMetrics.get_email_provider_health()
-        outbox = SystemMetrics.get_email_outbox_metrics()
-        worker = SystemMetrics.get_email_worker_metrics()
-        return {
-            "provider": provider,
-            "outbox": outbox,
-            "worker": worker,
-            "metrics": {
-                "email_queue_depth": outbox.get("queue_depth", 0),
-                "email_oldest_pending_age_seconds": outbox.get("oldest_pending_age_seconds"),
-                "email_dlq_depth": outbox.get("dlq_depth", 0),
-                "email_send_success_ratio": outbox.get("success_ratio"),
-                "email_provider_send_p95_ms": None,
-                "email_webhook_invalid_signature_count": None,
-            },
-        }
-
-    @staticmethod
     def _safe_int(value: Any, default: int = 0) -> int:
         try:
             if isinstance(value, bool):
@@ -1851,11 +1830,6 @@ def get_database_health() -> Dict[str, Any]:
 def get_redis_health() -> Dict[str, Any]:
     """Get Redis health"""
     return system_metrics.get_redis_health()
-
-
-def get_email_metrics() -> Dict[str, Any]:
-    """Get transactional auth email delivery metrics"""
-    return system_metrics.get_email_metrics()
 
 
 def get_patreon_metrics() -> Dict[str, Any]:

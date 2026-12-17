@@ -83,9 +83,6 @@ NORMALIZED_LINK_STATUSES = (
 )
 LINK_STATUS_SET = frozenset(NORMALIZED_LINK_STATUSES)
 
-CURRENT_PROVIDER_CONFIRMED_SUBSCRIPTION_STATUSES = frozenset(
-    {SUBSCRIPTION_STATUS_TRIALING, SUBSCRIPTION_STATUS_ACTIVE}
-)
 NON_CURRENT_SUBSCRIPTION_STATUSES = frozenset(
     {
         SUBSCRIPTION_STATUS_FREE,
@@ -98,16 +95,6 @@ NON_CURRENT_SUBSCRIPTION_STATUSES = frozenset(
         SUBSCRIPTION_STATUS_FORMER,
         SUBSCRIPTION_STATUS_STALE,
         SUBSCRIPTION_STATUS_UNKNOWN,
-    }
-)
-TERMINAL_SUBSCRIPTION_STATUSES = frozenset(
-    {SUBSCRIPTION_STATUS_FREE, SUBSCRIPTION_STATUS_CANCELED, SUBSCRIPTION_STATUS_FORMER}
-)
-TERMINAL_PURCHASE_STATUSES = frozenset(
-    {
-        PURCHASE_STATUS_REFUNDED,
-        PURCHASE_STATUS_DISPUTE_WON,
-        PURCHASE_STATUS_DISPUTE_LOST,
     }
 )
 
@@ -133,10 +120,6 @@ _LINK_ALIASES = {
     "blocked": LINK_STATUS_REVOKED,
     "proof_required": LINK_STATUS_PENDING,
 }
-
-
-class BillingStatusError(ValueError):
-    """Raised when billing status data cannot be normalized safely."""
 
 
 @dataclass(frozen=True)
@@ -280,40 +263,6 @@ def normalize_link_status(value: Any, *, default: str = LINK_STATUS_NONE) -> str
     return default if default in LINK_STATUS_SET else LINK_STATUS_NONE
 
 
-def is_terminal_subscription_status(status: Any) -> bool:
-    return normalize_subscription_status(status) in TERMINAL_SUBSCRIPTION_STATUSES
-
-
-def is_terminal_purchase_status(status: Any) -> bool:
-    return normalize_purchase_status(status) in TERMINAL_PURCHASE_STATUSES
-
-
-def is_current_provider_confirmed_subscription_status(status: Any) -> bool:
-    return normalize_subscription_status(status) in CURRENT_PROVIDER_CONFIRMED_SUBSCRIPTION_STATUSES
-
-
-def status_allows_current_paid_fact(
-    status: Any,
-    *,
-    cancel_at_period_end: bool = False,
-    current_period_end: datetime | str | None = None,
-    now: datetime | str | None = None,
-) -> bool:
-    """Return whether the normalized provider fact is currently paid/trialing.
-
-    This is not a product entitlement decision. It only says the provider fact is
-    currently paid/trialing enough for a consumer to project with its own rules.
-    """
-
-    normalized = normalize_subscription_status(status)
-    if normalized not in CURRENT_PROVIDER_CONFIRMED_SUBSCRIPTION_STATUSES:
-        return False
-    if not cancel_at_period_end:
-        return True
-    period_end = _parse_datetime(current_period_end)
-    return bool(period_end and period_end > _utc_now(now))
-
-
 def should_mark_stale(stale_after: datetime | str | None, *, now: datetime | str | None = None) -> bool:
     boundary = _parse_datetime(stale_after)
     return bool(boundary and _utc_now(now) >= boundary)
@@ -390,10 +339,6 @@ def free_default_billing_status(
     )
 
 
-def free_default_billing_dict(**kwargs: Any) -> dict[str, Any]:
-    return free_default_billing_status(**kwargs).to_dict()
-
-
 def safe_status_from_row(
     row: Mapping[str, Any] | None,
     *,
@@ -452,28 +397,8 @@ def safe_purchase_from_row(
     )
 
 
-def safe_status_from_provider_failure(current_snapshot: Mapping[str, Any] | None) -> SafeBillingStatus:
-    """Preserve last safe fact as stale, or return unknown/free if absent."""
-
-    if not current_snapshot:
-        return SafeBillingStatus(status=SUBSCRIPTION_STATUS_UNKNOWN, plan_code=SUBSCRIPTION_STATUS_FREE)
-    snapshot = safe_status_from_row(current_snapshot)
-    stale_status = stale_safe_status(snapshot.status)
-    payload = snapshot.to_dict()
-    payload.update(
-        {
-            "status": stale_status,
-            "plan_code": terminal_no_paid_plan_code(stale_status, snapshot.plan_code),
-            "tier_code": None,
-            "tier_name": None,
-        }
-    )
-    return SafeBillingStatus(**payload)
-
-
 __all__ = [
     "BILLING_CONTRACT_VERSION",
-    "CURRENT_PROVIDER_CONFIRMED_SUBSCRIPTION_STATUSES",
     "LINK_STATUS_LINKED",
     "LINK_STATUS_NONE",
     "LINK_STATUS_PENDING",
@@ -510,19 +435,13 @@ __all__ = [
     "SafePurchaseStatus",
     "apply_purchase_freshness",
     "apply_subscription_freshness",
-    "free_default_billing_dict",
     "free_default_billing_status",
-    "is_current_provider_confirmed_subscription_status",
-    "is_terminal_purchase_status",
-    "is_terminal_subscription_status",
     "normalize_link_status",
     "normalize_purchase_status",
     "normalize_subscription_status",
     "safe_purchase_from_row",
-    "safe_status_from_provider_failure",
     "safe_status_from_row",
     "should_mark_stale",
-    "status_allows_current_paid_fact",
     "stale_safe_status",
     "terminal_no_paid_plan_code",
 ]

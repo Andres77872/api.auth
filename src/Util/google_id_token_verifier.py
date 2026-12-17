@@ -77,13 +77,6 @@ def validate_jose_header(id_token: str) -> dict[str, Any]:
     return header
 
 
-def _unverified_claims(id_token: str) -> dict[str, Any]:
-    parts = id_token.split(".")
-    if len(parts) != 3:
-        raise GoogleIDTokenValidationError("Malformed ID token claims")
-    return _b64url_decode_json(parts[1])
-
-
 def resolve_jwks_cache_ttl_seconds(headers: Mapping[str, Any] | None, *, default_seconds: int = MAX_JWKS_CACHE_TTL_SECONDS) -> int:
     """Honor provider cache headers but cap JWKS cache TTL at one hour."""
 
@@ -159,24 +152,6 @@ def parse_hosted_domains_policy(raw_domains: Any) -> tuple[HostedDomainPolicy | 
     if normalized == {"*"}:
         return HostedDomainPolicy(restricted=False, allowed_domains=frozenset({"*"})), []
     return HostedDomainPolicy(restricted=True, allowed_domains=frozenset(normalized)), []
-
-
-def _hosted_domain_allowed(hd: Any, allowed_hosted_domains: Any) -> bool:
-    """Whether a Google ID token's ``hd`` claim satisfies ``allowed_hosted_domains``.
-
-    Open by default: an empty allow-list or sole ``"*"`` permits any account
-    (including Workspace accounts and consumer accounts without ``hd``). A
-    restricted allow-list requires a verified non-empty string ``hd`` claim
-    matching one of the configured domains (case-insensitive).
-    """
-    policy, problems = parse_hosted_domains_policy(allowed_hosted_domains)
-    if problems or policy is None:
-        return False
-    if not policy.restricted:
-        return True
-    if not isinstance(hd, str) or not hd or hd != hd.strip():
-        return False
-    return hd.lower() in policy.allowed_domains
 
 
 def _audience_matches(actual: Any, expected: str) -> bool:

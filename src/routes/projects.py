@@ -61,14 +61,6 @@ class ProjectMembersResponse(BaseModel):
     statistics: Optional[Dict[str, Any]] = None
 
 
-class AddMemberToProjectResponse(BaseModel):
-    """Response model for adding member to project"""
-    success: bool
-    message: Optional[str] = None
-    member: Optional[Dict[str, Any]] = None
-    project: Optional[ProjectInfo] = None
-
-
 def _require_admin_caller(session_data, message: str) -> AdminScope:
     """Resolve the caller's project admin scope, rejecting callers that have none.
 

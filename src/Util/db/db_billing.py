@@ -885,14 +885,6 @@ def delete_billing_group(*, id: str) -> dict[str, Any] | None:
     )
 
 
-def resolve_billing_group_by_webhook_secret_hmac(*, provider: str, stripe_webhook_secret_hmac: bytes) -> dict[str, Any] | None:
-    return _callproc_one(
-        "sp_billing_group_resolve_by_webhook_secret_hmac",
-        [provider, stripe_webhook_secret_hmac],
-        context=f"resolve_billing_group_by_webhook_secret_hmac(provider={provider})",
-    )
-
-
 def attach_project_to_billing_group(*, id: str, billing_group_id: str, project_id: str, added_by: str | None) -> dict[str, Any] | None:
     return _callproc_one(
         "sp_billing_group_attach_project",
@@ -1222,7 +1214,6 @@ __all__ = [
     "list_catalog_for_group",
     "list_catalog_for_project",
     "observe_subscription",
-    "resolve_billing_group_by_webhook_secret_hmac",
     "resolve_event_scope",
     "resolve_user_billing_group",
     "record_purchase_event",

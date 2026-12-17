@@ -2,7 +2,7 @@
 
 Session permissions come from the caller's global role, and routers grant power on names
 such as `admin`, `global_admin` or `manage_users` (bulk operations, project and user-group
-admin, `verify_root_access`). Without a guard, a consumer with `manage_roles` could create a
+admin, `verify_admin_access`). Without a guard, a consumer with `manage_roles` could create a
 permission named `admin`, put it in a group, link the group to a role and give itself that
 role. Those names are now reserved: only root may create them, attach them to a group, link
 such a group to a role, assign or remove a role granting them, or edit/delete the objects

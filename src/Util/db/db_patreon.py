@@ -360,22 +360,6 @@ def link_patreon_account(
     )
 
 
-def relink_patreon_account(
-    *,
-    user_id: str,
-    unlinked_by: str | None,
-    reason: str | None,
-) -> dict[str, Any] | None:
-    """Call `sp_patreon_relink_account`."""
-
-    return _callproc_one(
-        "sp_patreon_relink_account",
-        [user_id, unlinked_by, reason],
-        context=f"relink_patreon_account(user_id={user_id})",
-        commit=True,
-    )
-
-
 def unlink_patreon_account(
     *,
     user_id: str,
@@ -1150,7 +1134,6 @@ __all__ = [
     "record_patreon_webhook_delivery",
     "record_patreon_activity",
     "record_patreon_creator_token_degraded",
-    "relink_patreon_account",
     "quarantine_patreon_raw_payload",
     "run_patreon_retention_purge",
     "unlink_patreon_account",

@@ -31,7 +31,7 @@ from src.Util.db.db_enhanced import (
     check_admin_project_access,
 )
 # Import project group management functions
-from src.Util.db.db_project_groups import create_project_group, get_project_group_by_id, get_project_group_by_hash, get_project_group_by_name, list_all_project_groups, update_project_group, delete_project_group, count_project_groups, assign_project_to_group, remove_project_from_group, get_project_groups_for_project, get_projects_in_group, get_users_with_access_to_project_group
+from src.Util.db.db_project_groups import create_project_group, get_project_group_by_id, get_project_group_by_hash, list_all_project_groups, update_project_group, delete_project_group, count_project_groups, assign_project_to_group, remove_project_from_group, get_project_groups_for_project, get_projects_in_group, get_users_with_access_to_project_group
 # Import project management functions
 from src.Util.db.db_projects import (
     create_project,
@@ -44,11 +44,10 @@ from src.Util.db.db_projects import (
     delete_project,
     search_projects,
     get_project_stats,
-    get_project_groups,
     create_default_groups
 )
 # Import session analytics functions
-from src.Util.db.db_session_analytics import count_active_sessions, get_session_statistics, get_user_status, set_user_status, get_recent_users_count, get_recent_projects_count, get_project_members, check_database_health, check_redis_health, get_recent_activity_count
+from src.Util.db.db_session_analytics import count_active_sessions, get_recent_users_count, get_recent_projects_count, check_database_health, check_redis_health, get_recent_activity_count
 # Import audit analytics functions
 from src.Util.db.db_audit_analytics import (
     get_audit_logs,
@@ -83,10 +82,9 @@ from src.Util.db.db_user_groups import (
     grant_user_group_project_group_access,
     revoke_user_group_project_group_access,
     get_project_groups_for_user_group,
-    check_user_group_project_group_access
 )
 # Import user management functions
-from src.Util.db.db_users import create_root_user, create_admin_user, create_consumer_user, get_user_by_credentials, get_user_by_id, get_user_by_hash, update_user, set_user_active_status, delete_user, hard_delete_user, list_users, list_users_with_access, count_users, search_users, check_username_email_available, change_user_password, get_user_type, get_admin_assigned_projects, assign_admin_to_multiple_projects, add_admin_to_project, remove_admin_from_project, check_admin_multi_project_access, get_admin_project_assignments_with_details, update_user_type, get_user_project_access, assign_user_to_group, remove_user_from_group, invalidate_user_sessions
+from src.Util.db.db_users import create_root_user, create_admin_user, create_consumer_user, get_user_by_credentials, get_user_by_id, get_user_by_hash, update_user, set_user_active_status, delete_user, hard_delete_user, list_users, count_users, search_users, check_username_email_available, change_user_password, get_user_type, get_admin_assigned_projects, add_admin_to_project, remove_admin_from_project, check_admin_multi_project_access, get_admin_project_assignments_with_details, update_user_type, get_user_project_access, assign_user_to_group, invalidate_user_sessions
 # Import permission assignment functions
 from src.Util.db.db_permission_assignments import (
     assign_permission_group_to_user_group,
@@ -135,7 +133,6 @@ from src.Util.db import db_billing
 from src.Util.db import db_email
 from src.Util.db.db_email import (
     add_user_email_and_enqueue,
-    anonymize_user_email_data,
     apply_email_provider_event,
     begin_email_idempotency,
     claim_email_messages,
@@ -145,8 +142,6 @@ from src.Util.db.db_email import (
     enqueue_admin_password_reset_link,
     enqueue_password_reset_link,
     finalize_email_message,
-    get_email_delivery_attempts,
-    get_email_idempotency,
     get_email_outbox_health,
     is_recipient_suppressed,
     list_admin_user_emails,
@@ -280,14 +275,12 @@ __all__ = [
     'delete_user',
     'hard_delete_user',
     'list_users',
-    'list_users_with_access',
     'count_users',
     'search_users',
     'check_username_email_available',
     'change_user_password',
     'get_user_type',
     'get_admin_assigned_projects',
-    'assign_admin_to_multiple_projects',
     'add_admin_to_project',
     'remove_admin_from_project',
     'check_admin_multi_project_access',
@@ -296,7 +289,6 @@ __all__ = [
     'get_user_project_access',
     'get_user_groups_in_project',
     'assign_user_to_group',
-    'remove_user_from_group',
 
     # Project management
     'create_project',
@@ -309,7 +301,6 @@ __all__ = [
     'delete_project',
     'search_projects',
     'get_project_stats',
-    'get_project_groups',
     'create_default_groups',
 
     # Session management
@@ -338,13 +329,11 @@ __all__ = [
     'grant_user_group_project_group_access',
     'revoke_user_group_project_group_access',
     'get_project_groups_for_user_group',
-    'check_user_group_project_group_access',
 
     # Project group management
     'create_project_group',
     'get_project_group_by_id',
     'get_project_group_by_hash',
-    'get_project_group_by_name',
     'list_all_project_groups',
     'update_project_group',
     'delete_project_group',
@@ -357,12 +346,8 @@ __all__ = [
     'get_user_permissions',
     # Session Analytics
     'count_active_sessions',
-    'get_session_statistics',
-    'get_user_status',
-    'set_user_status',
     'get_recent_users_count',
     'get_recent_projects_count',
-    'get_project_members',
     'check_database_health',
     'check_redis_health',
     'get_recent_activity_count',
@@ -421,7 +406,6 @@ __all__ = [
     # Transactional Auth Email
     'db_email',
     'add_user_email_and_enqueue',
-    'anonymize_user_email_data',
     'apply_email_provider_event',
     'begin_email_idempotency',
     'claim_email_messages',
@@ -431,8 +415,6 @@ __all__ = [
     'enqueue_admin_password_reset_link',
     'enqueue_password_reset_link',
     'finalize_email_message',
-    'get_email_delivery_attempts',
-    'get_email_idempotency',
     'get_email_outbox_health',
     'is_recipient_suppressed',
     'list_admin_user_emails',

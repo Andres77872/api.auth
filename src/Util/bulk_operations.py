@@ -570,46 +570,6 @@ class BulkOperations:
             logger.error(f"Error updating user status: {e}")
             return False
 
-    @staticmethod
-    def get_bulk_operation_template() -> Dict[str, Any]:
-        """
-        Get a template for bulk operations
-        
-        Returns:
-            Template structure for bulk operations
-        """
-        return {
-            "bulk_update_users": {
-                "description": "Update multiple users",
-                "format": [
-                    {
-                        "user_hash": "usr-12345...",
-                        "username": "new_username",
-                        "email": "new_email@example.com",
-                        "user_type": "consumer|admin|root",
-                        "is_active": True
-                    }
-                ]
-            },
-            "bulk_delete_users": {
-                "description": "Delete multiple users",
-                "format": ["usr-12345...", "usr-67890..."]
-            },
-            "bulk_assign_roles": {
-                "description": "Assign roles to multiple users in a project",
-                "format": [
-                    {
-                        "user_hash": "usr-12345...",
-                        "role_id": 1
-                    }
-                ]
-            },
-            "bulk_add_to_group": {
-                "description": "Add multiple users to a user group",
-                "format": ["usr-12345...", "usr-67890..."]
-            }
-        }
-
 
 # Global instance
 bulk_operations = BulkOperations()
@@ -637,8 +597,3 @@ def bulk_assign_roles(project_hash: str, role_assignments: List[Dict[str, Any]],
 def bulk_add_users_to_group(user_group_hash: str, user_hashes: List[str], assigned_by: int = None) -> Dict[str, Any]:
     """Bulk add users to group"""
     return bulk_operations.bulk_add_users_to_group(user_group_hash, user_hashes, assigned_by)
-
-
-def get_bulk_operation_template() -> Dict[str, Any]:
-    """Get bulk operation template"""
-    return bulk_operations.get_bulk_operation_template()

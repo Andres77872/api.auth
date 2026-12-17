@@ -70,36 +70,6 @@ class ProcessResult:
     attempt_metadata: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class DrainResult:
-    worker_id: str
-    results: tuple[ProcessResult, ...]
-
-    @property
-    def sent_count(self) -> int:
-        return sum(1 for result in self.results if result.status == "sent")
-
-    @property
-    def suppressed_count(self) -> int:
-        return sum(1 for result in self.results if result.status == "suppressed")
-
-    @property
-    def retry_count(self) -> int:
-        return sum(1 for result in self.results if result.status == "retry")
-
-    @property
-    def dead_count(self) -> int:
-        return sum(1 for result in self.results if result.status == "dead")
-
-    @property
-    def cancelled_count(self) -> int:
-        return sum(1 for result in self.results if result.status == "cancelled")
-
-    @property
-    def processed_count(self) -> int:
-        return len(self.results)
-
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -643,19 +613,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker = EmailWorker(worker_id=args.worker_id)
     worker.run_forever(once=args.once)
     return 0
-
-
-def drain_outbox_once(
-    *,
-    worker_id: str | None = None,
-    limit: int | None = None,
-    provider: EmailProvider | None = None,
-) -> DrainResult:
-    """Convenience helper for tests and local one-shot outbox draining."""
-
-    worker = EmailWorker(worker_id=worker_id, provider=provider)
-    results = tuple(worker.drain_once(limit=limit))
-    return DrainResult(worker_id=worker.worker_id, results=results)
 
 
 if __name__ == "__main__":  # pragma: no cover - command entry point.

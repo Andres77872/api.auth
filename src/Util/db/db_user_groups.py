@@ -909,30 +909,3 @@ def get_project_groups_for_user_group(user_group_id: str) -> List[dict]:
         _get,
         error_context=f"get_project_groups_for_user_group(user_group_id={user_group_id})"
     )
-
-
-def check_user_group_project_group_access(user_group_id: str, project_group_id: str) -> bool:
-    """
-    Check if a user group has access to a project group.
-    
-    Args:
-        user_group_id: User group ID to check
-        project_group_id: Project group ID to check
-        
-    Returns:
-        True if user group has access, False otherwise
-        
-    Raises:
-        DatabaseError: On database operation errors
-    """
-    def _check():
-        with get_connection() as con:
-            cur = con.cursor()
-            cur.callproc('sp_check_user_group_project_group_access', [user_group_id, project_group_id])
-            result = cur.fetchone()
-            return bool(result[0]) if result else False
-    
-    return handle_db_operation(
-        _check,
-        error_context=f"check_user_group_project_group_access(user_group_id={user_group_id}, project_group_id={project_group_id})"
-    )

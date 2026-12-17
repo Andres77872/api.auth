@@ -8,11 +8,10 @@ send callbacks, and does not project product access. Consumers pull safe facts.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from src.Util.billing.redaction import redact_billing_sensitive_data, sanitize_billing_sensitive_text
@@ -92,18 +91,6 @@ def _coerce_int(value: Any, default: int) -> int:
         return default
 
 
-def _utc_now(now: datetime | str | None = None) -> datetime:
-    if isinstance(now, datetime):
-        parsed = now
-    elif isinstance(now, str) and now.strip():
-        parsed = datetime.fromisoformat(now.strip().replace("Z", "+00:00"))
-    else:
-        parsed = datetime.now(timezone.utc)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
-
-
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
@@ -167,13 +154,6 @@ def sync_job_dedupe_hmac(
     if not key:
         raise BillingSyncError("billing sync HMAC secret is required")
     return hmac.digest(key, material, "sha256")
-
-
-def sync_job_dedupe_key(*parts: Any) -> bytes:
-    """Return a non-reversible local dedupe hash from internal opaque parts."""
-
-    material = ":".join(_clean_text(part) or "" for part in parts).encode("utf-8")
-    return hashlib.sha256(material).digest()
 
 
 def claimed_sync_job_from_row(row: Mapping[str, Any]) -> ClaimedBillingSyncJob:
@@ -310,28 +290,6 @@ def decide_retry_backoff(
     )
 
 
-def fail_sync_job(
-    *,
-    job_id: str,
-    error: Any = None,
-    attempts: int = 0,
-    max_attempts: int = DEFAULT_SYNC_MAX_ATTEMPTS,
-    db_module: Any = None,
-) -> dict[str, Any] | None:
-    decision = decide_retry_backoff(error=error, attempts=attempts, max_attempts=max_attempts)
-    return complete_sync_job(
-        job_id=job_id,
-        status=decision.status,
-        retry_after_seconds=decision.retry_after_seconds,
-        last_error=error or decision.reason,
-        db_module=db_module,
-    )
-
-
-def not_before_after(seconds: int, *, now: datetime | str | None = None) -> datetime:
-    return _utc_now(now) + timedelta(seconds=max(1, _coerce_int(seconds, 1)))
-
-
 __all__ = [
     "BillingSyncBackoffDecision",
     "BillingSyncError",
@@ -353,11 +311,8 @@ __all__ = [
     "complete_sync_job",
     "decide_retry_backoff",
     "enqueue_sync_job",
-    "fail_sync_job",
     "normalize_job_type",
-    "not_before_after",
     "redacted_error_text",
     "safe_metadata",
     "sync_job_dedupe_hmac",
-    "sync_job_dedupe_key",
 ]

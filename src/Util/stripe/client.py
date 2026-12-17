@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from src.Util.billing.redaction import redact_billing_sensitive_data, sanitize_billing_sensitive_text
-from src.Util.error_handler import ErrorCode, StripeFlowError
 from src.Util.stripe.config import SUPPORTED_STRIPE_API_VERSION
 
 
@@ -171,9 +170,6 @@ class StripeBillingClient:
             options=self._options(idempotency_key=idempotency_key),
             **params,
         )
-
-    def retrieve_customer(self, customer_id: str) -> dict[str, Any]:
-        return self._call("customer_retrieve", self.sdk_client.v1.customers.retrieve, _required_text(customer_id, name="Stripe customer id"), options=self._options())
 
     def create_checkout_session(self, *, params: Mapping[str, Any], idempotency_key: str) -> dict[str, Any]:
         return self._call(
@@ -354,9 +350,6 @@ class StripeBillingClient:
     def retrieve_charge(self, charge_id: str) -> dict[str, Any]:
         return self._call("charge_retrieve", self.sdk_client.v1.charges.retrieve, _required_text(charge_id, name="Stripe charge id"), options=self._options())
 
-    def retrieve_dispute(self, dispute_id: str) -> dict[str, Any]:
-        return self._call("dispute_retrieve", self.sdk_client.v1.disputes.retrieve, _required_text(dispute_id, name="Stripe dispute id"), options=self._options())
-
     def retrieve_account(self) -> dict[str, Any]:
         """Auth probe: retrieve the account that owns this secret key.
 
@@ -366,19 +359,9 @@ class StripeBillingClient:
         return self._call("account_retrieve", self.sdk_client.v1.accounts.retrieve_current, options=self._options())
 
 
-def stripe_flow_error_from_api_error(error: StripeAPIError, *, fallback_code: ErrorCode = ErrorCode.STRIPE_CHECKOUT_UNAVAILABLE) -> StripeFlowError:
-    return StripeFlowError(
-        error_code=fallback_code,
-        status_code=429 if error.retry_after_seconds else 503,
-        details=_safe_metadata(retry_after_seconds=error.retry_after_seconds, provider_status=error.status_code),
-        original_error=error,
-    )
-
-
 __all__ = [
     "REDACTED_STRIPE_ERROR",
     "StripeAPIError",
     "StripeBillingClient",
     "StripeClientConfigurationError",
-    "stripe_flow_error_from_api_error",
 ]
