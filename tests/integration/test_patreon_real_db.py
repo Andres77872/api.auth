@@ -60,8 +60,29 @@ def _utc(**delta) -> datetime:
 
 
 @pytest.fixture
-def consumer(real_factory):
-    return real_factory.create_user(user_type="consumer")
+def create_consumer(real_factory, real_db_conn):
+    owners = []
+
+    def create():
+        user = real_factory.create_user(user_type="consumer")
+        owners.append(user["id"])
+        return user
+
+    yield create
+
+    # Close only this test's links before the factory deactivates their owners.
+    # Otherwise a simulated worker lease can block the next maintenance check.
+    real_db_conn.rollback()
+    with _real_db():
+        for uid in owners:
+            if _count(real_db_conn, "SELECT COUNT(*) FROM user_external_accounts "
+                      "WHERE user_id=%s AND provider='patreon' AND status='linked'", (uid,)):
+                db_patreon.unlink_patreon_account(user_id=uid, unlinked_by=uid, reason="test", history_id=None)
+
+
+@pytest.fixture
+def consumer(create_consumer):
+    return create_consumer()
 
 
 @pytest.fixture
@@ -331,8 +352,8 @@ def test_confirmation_rolls_back_and_same_proof_can_recover(consumer, real_db_co
                       (uid, saved["external_account_id"])) == 1
 
 
-def test_concurrent_confirmations_have_one_winner_and_one_recovery(consumer, campaign, real_factory, real_db_conn):
-    owners = [consumer["id"], real_factory.create_user()["id"]]
+def test_concurrent_confirmations_have_one_winner_and_one_recovery(consumer, campaign, create_consumer, real_db_conn):
+    owners = [consumer["id"], create_consumer()["id"]]
     subject = _digest()
     barrier = Barrier(2)
 
@@ -413,8 +434,8 @@ def test_proof_is_single_use_and_a_replay_releases_nothing(consumer, campaign):
     assert "proof_id" not in replay and "member_id_hash" not in replay
 
 
-def test_proof_rejects_wrong_secret_and_other_users(consumer, campaign, real_factory):
-    other = real_factory.create_user(user_type="consumer")
+def test_proof_rejects_wrong_secret_and_other_users(consumer, campaign, create_consumer):
+    other = create_consumer()
     token_hash = _digest()
     with _real_db():
         lookup_id = _create_proof(consumer["id"], campaign, token_hash)
@@ -454,8 +475,8 @@ def test_relink_after_unlink_gets_a_fresh_membership(consumer, campaign):
     assert observed["current_updated"] in (1, True)
 
 
-def test_same_member_cannot_be_linked_to_a_second_user(consumer, campaign, real_factory):
-    other = real_factory.create_user(user_type="consumer")
+def test_same_member_cannot_be_linked_to_a_second_user(consumer, campaign, create_consumer):
+    other = create_consumer()
     member_hash = _digest()
     with _real_db():
         _link(consumer["id"], campaign, _digest(), member_hash)

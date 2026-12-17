@@ -237,3 +237,11 @@ async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(cl
     with real_db_conn.cursor() as cursor:
         cursor.execute("SELECT status FROM patreon_link_proofs WHERE user_id=%s", (chain["user"]["id"],))
         assert cursor.fetchone()["status"] == "consumed"
+
+    removed = await client.delete("/auth/patreon/link", headers=auth_headers)
+    assert removed.status_code == 200
+    after = await client.get(LINK_STATUS_PATH, headers=auth_headers)
+    assert after.status_code == 200
+    assert after.json()["link_status"] == "unlinked"
+    assert after.json()["entitlement"]["status"] == "free"
+    assert after.json()["entitlement"].get("tier_code") is None

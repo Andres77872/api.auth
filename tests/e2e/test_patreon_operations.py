@@ -199,6 +199,8 @@ def queue(key, *, limit=3):
 
 
 def test_exhausted_jobs_cannot_be_claimed_or_renewed(real_db_conn):
+    from scripts.migrations.patreon_link_upgrade import maintenance_lock
+
     jobs = []
     for status, attempts in (("retry", 269), ("pending", 8), ("running", 8)):
         job = queue(secrets.token_bytes(32), limit=8)
@@ -211,6 +213,9 @@ def test_exhausted_jobs_cannot_be_claimed_or_renewed(real_db_conn):
     assert health["ready_jobs"] >= 1 and health["oldest_ready_age_seconds"] >= 0
     [claimed] = db.claim_patreon_sync_jobs(worker_id="worker", limit=1, lease_seconds=60)
     assert claimed["id"] == live and claimed["attempts"] == claimed["claim_version"] == 1
+    # The maintenance connection is closed by the fixture, releasing its named lock.
+    with real_db_conn.cursor() as cur, pytest.raises(RuntimeError, match="Drain active Patreon leases"):
+        maintenance_lock(cur)
     for job in jobs:
         assert one(real_db_conn, "SELECT status FROM patreon_sync_jobs WHERE id=%s", (job,))["status"] == "failed"
         assert not db.renew_patreon_sync_job(job_id=job, worker_id="old", claim_version=1, lease_seconds=60)
@@ -435,6 +440,7 @@ async def test_webhook_burst_is_one_scan_and_older_event_cannot_restore_paid_acc
         value = db.get_entitlement_by_user_hash(user["user_hash"])
         assert value["entitlement_status"] == "former" and value["tier_code"] is None
         db.unlink_patreon_account(user_id=user["id"], unlinked_by=user["id"], reason="test", history_id=None)
+    db.unlink_patreon_account(user_id=inactive["id"], unlinked_by=None, reason="test", history_id=None)
 
 
 @pytest.mark.asyncio

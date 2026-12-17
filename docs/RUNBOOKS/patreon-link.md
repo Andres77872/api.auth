@@ -31,6 +31,24 @@ Secondary switches:
 
 Do not use destructive schema rollback after live Patreon data exists.
 
+## Check an existing database before scheduling DDL
+
+Confirm the intended MySQL host, port and database independently of the API
+origin. Exported variables take precedence over values in the env file.
+Use an operator account that can inspect stored routine bodies. A restricted
+application account can execute a routine without seeing its definition.
+
+```bash
+python scripts/migrations/patreon_link_upgrade.py --env-file .env --verify &&
+python scripts/migrations/patreon_repair.py --env-file .env --dry-run
+```
+
+If verification passes, the definitions match the intended release and the
+repair preview is clean, skip both apply steps. The upgrade dry run describes
+the replacement plan even on an up-to-date database. A failed verification
+requires investigating the target, permissions and differences before making
+changes. Follow the recovery guidance below for interrupted upgrades.
+
 ## Existing installations with the original Patreon schema
 
 Coordinate a maintenance window for the API and all workers. This upgrade
@@ -46,6 +64,12 @@ applying. Do not elevate the normal application user.
 
 ```bash
 python scripts/migrations/patreon_link_upgrade.py --env-file .env --dry-run
+```
+
+Only proceed for an installation that needs the upgrade, after draining
+writers and verifying a recoverable backup.
+
+```bash
 python scripts/migrations/patreon_link_upgrade.py --env-file .env --apply --backup-dir ".migration-backups/patreon-$(date -u +%Y%m%dT%H%M%SZ)"
 python scripts/migrations/patreon_link_upgrade.py --env-file .env --verify
 python scripts/migrations/patreon_repair.py --env-file .env --dry-run
@@ -448,8 +472,10 @@ RUN_PATREON_E2E=1 .venv/bin/python -m scripts.patreon_pilot --resync
 The check compares the previous observation, a durable `202 queued` receipt
 and a subsequent `linked/active` read with the expected tier, a newer UTC
 timestamp and unexpired freshness. It waits up to three minutes for that
-change. Separately verify the real e-mail, membership change, signed event
-and global closure. Record only aggregate evidence.
+change. For the external pilot, confirm real mail and the cross-project
+link first. Correlate the signed event, completed job and changed tier in
+both projects **before** requesting a manual resync. Finish with global
+unlink and check both sessions again. Record only aggregate evidence.
 
 ## Non-Destructive Rollback
 
