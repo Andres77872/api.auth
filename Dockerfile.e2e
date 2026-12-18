@@ -8,12 +8,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /workspace
 
+# git installs magic_auth_client from GitHub master (requirements.txt).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt requirements-assistant.txt requirements-test.txt /tmp/api-auth-deps/
-RUN python -m pip install --upgrade \
+# Layer A: tooling and every pinned dependency except magic_auth_client.
+RUN cd /tmp/api-auth-deps \
+    && grep -v 'magic_auth_client.git' requirements.txt > requirements.pypi.txt \
+    && python -m pip install --upgrade \
         pip==26.1.2 \
         setuptools==83.0.0 \
         wheel==0.47.0 \
-    && python -m pip install -r /tmp/api-auth-deps/requirements-test.txt
+    && python -m pip install -r requirements.pypi.txt
+
+# Layer B: magic_auth_client from GitHub master. The ADD puts the master revision
+# in the cache key, so a new SDK commit reinstalls only this layer.
+ADD https://github.com/Andres77872/magic_auth_client.git#master /tmp/magic_auth_client/
+RUN python -m pip install -r /tmp/api-auth-deps/requirements-test.txt \
+    && python -m pip check \
+    && rm -rf /tmp/magic_auth_client
 
 ENTRYPOINT ["bash", "scripts/e2e-entrypoint.sh"]
 CMD ["python", "-m", "pytest", "tests/e2e"]

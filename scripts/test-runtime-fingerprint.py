@@ -22,13 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_REQUIREMENTS_PATTERN = "requirements*.txt"
 _INLINE_COMMENT = re.compile(r"\s+#.*$")
 RUNTIME_TOOLING_EXCLUSIONS = frozenset({"pip", "setuptools", "wheel"})
-# The SDK publishes its immutable, checksummed wheel as a GitHub release.
-# Resolve its exact version without permitting branch, repository or arbitrary URL dependencies.
-AUTH_SDK_WHEEL = re.compile(
-    r"https://github\.com/Andres77872/magic_auth_client/releases/download/"
-    r"v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)/magic_auth_client-(?P=version)-py3-none-any\.whl"
-    r"#sha256=[0-9a-f]{64}"
-)
+# Every service installs the shared SDK from GitHub master (global rule). This exact URL is
+# the only URL requirement accepted: no other branch, commit, repository or wheel. Its pin is
+# the installed version, which the fingerprint records; the SDK bumps it on every push.
+AUTH_SDK_NAME = "magic-auth-client"
+AUTH_SDK_MASTER = "git+https://github.com/Andres77872/magic_auth_client.git@master"
+TRACKED_SDK_PIN = "master"
 
 
 class RuntimeFingerprintError(RuntimeError):
@@ -124,7 +123,7 @@ def collect_pinned_requirements(root: Path = ROOT) -> tuple[tuple[str, str], ...
             f"no root requirement files match {ROOT_REQUIREMENTS_PATTERN!r}"
         )
 
-    pins: dict[str, tuple[Version, str]] = {}
+    pins: dict[str, tuple[Version | None, str]] = {}
     visited: set[Path] = set()
     active_stack: list[Path] = []
 
@@ -174,11 +173,19 @@ def collect_pinned_requirements(root: Path = ROOT) -> tuple[tuple[str, str], ...
                     ) from exc
 
                 if requirement.url is not None:
-                    wheel = AUTH_SDK_WHEEL.fullmatch(requirement.url)
-                    if (not wheel or canonicalize_name(requirement.name) != "magic-auth-client"
-                            or requirement.extras != {"mcp"} or requirement.marker is not None):
+                    if (requirement.url != AUTH_SDK_MASTER
+                            or canonicalize_name(requirement.name) != AUTH_SDK_NAME
+                            or requirement.extras != {"mcp"} or requirement.marker is not None
+                            or requirement.specifier):
                         raise RuntimeFingerprintError(f"{source}: unverified URL requirements are not supported")
-                    requirement = Requirement(f"magic-auth-client[mcp]=={wheel['version']}")
+                    previous = pins.get(AUTH_SDK_NAME)
+                    if previous is not None and previous[0] is not None:
+                        raise RuntimeFingerprintError(
+                            f"{source}: conflicting pins for {AUTH_SDK_NAME}: "
+                            f"{previous[1]} and {TRACKED_SDK_PIN}"
+                        )
+                    pins[AUTH_SDK_NAME] = (None, TRACKED_SDK_PIN)
+                    continue
                 if requirement.marker is not None and not requirement.marker.evaluate():
                     continue
 
@@ -229,7 +236,8 @@ def resolve_installed_requirements(
     lookup = version_lookup or importlib.metadata.version
     pairs: list[str] = []
     for name, pinned_version_text in collect_pinned_requirements(root):
-        pinned_version = Version(pinned_version_text)
+        tracked = name == AUTH_SDK_NAME and pinned_version_text == TRACKED_SDK_PIN
+        pinned_version = None if tracked else Version(pinned_version_text)
         try:
             installed_version_text = lookup(name)
         except importlib.metadata.PackageNotFoundError as exc:
@@ -248,7 +256,7 @@ def resolve_installed_requirements(
                 f"installed distribution has an invalid version: "
                 f"{name}=={installed_version_text}"
             ) from exc
-        if installed_version != pinned_version:
+        if not tracked and installed_version != pinned_version:
             raise RuntimeFingerprintError(
                 f"installed distribution version mismatch for {name}: "
                 f"required {pinned_version}, installed {installed_version}"

@@ -9,7 +9,19 @@ WORKDIR /nn
 
 COPY requirements.txt requirements-assistant.txt /nn
 
-RUN pip install -r requirements.txt
+# Layer A: every pinned dependency except magic_auth_client. It stays cached
+# until a requirements file changes.
+RUN grep -v 'magic_auth_client.git' requirements.txt > requirements.pypi.txt \
+    && pip install -r requirements.pypi.txt \
+    && rm requirements.pypi.txt
+
+# Layer B: magic_auth_client from GitHub master. Docker cannot see branch changes
+# inside RUN; this input puts the master revision in the cache key, so a new SDK
+# commit reinstalls only this layer.
+ADD https://github.com/Andres77872/magic_auth_client.git#master /tmp/magic_auth_client/
+RUN pip install -r requirements.txt \
+    && pip check \
+    && rm -rf /tmp/magic_auth_client
 
 COPY src /nn/src
 COPY docs/USAGE /nn/docs/USAGE
