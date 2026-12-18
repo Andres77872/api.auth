@@ -280,7 +280,7 @@ BEGIN
     WHERE (p_provider_type IS NULL OR p_provider_type = '' OR oc.provider_type = p_provider_type)
       AND (p_status IS NULL OR p_status = '' OR oc.status = p_status)
       AND (p_search IS NULL OR p_search = '' OR oc.display_name LIKE CONCAT('%', p_search, '%'))
-    ORDER BY oc.display_name, oc.created_at
+    ORDER BY oc.display_name, oc.created_at, oc.id
     LIMIT p_limit OFFSET p_offset;
 
     SELECT COUNT(*) AS total

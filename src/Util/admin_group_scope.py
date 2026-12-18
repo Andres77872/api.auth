@@ -6,9 +6,10 @@ import inspect
 
 from src.Util.admin_scope import (
     is_project_admin_group_name, require_admin_scope, resolve_admin_scope,
-    require_user_in_scope, user_in_scope,
+    require_user_in_scope, users_in_scope,
 )
 from src.Util.db_config import get_connection
+from src.Util.text_search import MAX_SEARCH_LENGTH, MAX_SEARCH_WORDS, words_predicate
 from src.Util.db_transaction import after_commit, group_transaction
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError, NotFoundError, ErrorCode,
@@ -71,6 +72,26 @@ def group_in_scope(scope, kind, group_id):
     return bool(projects) and scope.allows_all_projects(projects)
 
 
+def groups_in_scope(scope, kind, group_ids):
+    """The ids (as strings) among ``group_ids`` that ``group_in_scope`` accepts, read in one query."""
+    ids = sorted({str(group_id) for group_id in group_ids})
+    if scope.is_root or not ids:
+        return frozenset(ids)
+    footprints = {}
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT group_id, project_id FROM ({FOOTPRINTS[kind]}) footprint"
+                f" WHERE group_id IN ({','.join(['%s'] * len(ids))})",
+                ids,
+            )
+            for group_id, project_id in cursor.fetchall():
+                footprints.setdefault(str(group_id), set()).add(str(project_id))
+    return frozenset(
+        group_id for group_id, projects in footprints.items() if scope.allows_all_projects(projects)
+    )
+
+
 def require_group_in_scope(scope, kind, group):
     if not group_in_scope(scope, kind, group.id):
         raise AuthorizationError(
@@ -88,51 +109,140 @@ def require_ordinary_group(scope, *names):
 
 
 def visible_users(users):
+    """The users ``user_in_scope`` accepts, in their order, with one scope query for the list."""
     scope = current_scope()
-    return [user for user in users if user_in_scope(scope, user.id, getattr(user, "user_type", None))]
+    users = list(users)
+    if scope.is_root:
+        return users
+    allowed = users_in_scope(scope, [(user.id, getattr(user, "user_type", None)) for user in users])
+    return [user for user in users if str(user.id) in allowed]
 
 
 def visible_groups(groups, kind="user"):
-    scope = current_scope()
-    return [group for group in groups if group_in_scope(scope, kind, group.id)]
+    """The groups ``group_in_scope`` accepts, in their order, with one footprint query for the list."""
+    groups = list(groups)
+    allowed = groups_in_scope(current_scope(), kind, [group.id for group in groups])
+    return [group for group in groups if str(group.id) in allowed]
 
 
 def visible_project_group_links(links):
-    scope = current_scope()
-    return [link for link in links if group_in_scope(scope, "project", link["group_id"])]
+    """The project-group links whose group ``group_in_scope`` accepts, with one footprint query."""
+    links = list(links)
+    allowed = groups_in_scope(current_scope(), "project", [link["group_id"] for link in links])
+    return [link for link in links if str(link["group_id"]) in allowed]
 
 
-def scoped_group_page(kind, scope, limit, offset, sort_by, sort_order, search):
-    """Filter in SQL before LIMIT/OFFSET; count uses the identical predicate."""
+GROUP_SORT_FIELDS = ("name", "group_name", "created_at", "updated_at")
+DEFAULT_GROUP_FILTERS = ("include", "exclude", "only")
+GROUP_SEARCH_DOC = (
+    f"Words to find (up to {MAX_SEARCH_WORDS}, at most {MAX_SEARCH_LENGTH} characters, case-insensitive). Each "
+    "must appear in the group's name, its description or the name of the project it belongs to "
+    "(`scope_project`); `%` and `_` match themselves."
+)
+GROUP_SORT_DOC = (
+    "Sort field: `group_name` (default), `name`, `created_at` or `updated_at`. `name` lists a project's default "
+    "groups under the project's name (admin, user, read-only) and other groups under their own name. Any other "
+    "value sorts by `group_name`. Ties are broken by group, so pages never overlap."
+)
+DEFAULT_GROUPS_DOC = (
+    "`include` (default) lists every group, `exclude` leaves out the groups created with each project "
+    "(`default_role` / `is_project_default`) and `only` lists just those."
+)
+# Order of a project's default user groups under the `name` sort (a project has one default
+# project group, so project groups need none).
+_DEFAULT_RANK = {
+    "user": """CASE
+        WHEN g.group_name = CONCAT('admin_', p.id) THEN 1
+        WHEN g.group_name = CONCAT('user_', p.id) THEN 2
+        WHEN g.group_name = CONCAT('readonly_', p.id) THEN 3
+        ELSE 0 END""",
+}
+
+
+def scoped_group_page(kind, scope, limit, offset, sort_by, sort_order, search, *,
+                      default_groups="include", granted_project_group_id=None):
+    """One page of the groups the caller may administer, plus the number of matches.
+
+    Filtering happens in SQL before LIMIT/OFFSET and the count uses the identical predicate, so
+    ``total`` describes the filtered list. Root sees every active group; others see groups whose
+    whole footprint is inside their scope.
+
+    - ``search``: every word must appear in the group's name, its description or the name of the
+      project it belongs to (the ``scope_project`` responses report). Case-insensitive; ``%`` and
+      ``_`` are literal.
+    - ``default_groups``: ``include`` (default), ``exclude`` or ``only`` projects' default groups.
+    - ``sort_by``: ``name`` orders a project's default groups by the project's name (admin, user,
+      read-only), other groups by their name; ``group_name``, ``created_at`` and ``updated_at``
+      sort by that column; anything else by ``group_name``. Ties fall back to the group id, so
+      pages never overlap.
+    - ``granted_project_group_id``: only user groups with an active grant of that project group.
+    """
     from src.Util.Models import UserGroup, ProjectGroup
+    from src.Util.db.db_group_projects import DEFAULT_GROUP, GROUP_PROJECT_ID
 
     if not scope.is_root and not scope.project_ids:
         return [], 0
-    params = []
+    if default_groups not in DEFAULT_GROUP_FILTERS:
+        raise ValueError(f"Unknown default_groups filter: {default_groups}")
+    if granted_project_group_id is not None and kind != "user":
+        raise ValueError("Only user groups are granted project groups")
+
+    # The group's project, joined only when the caller may see it named.
+    join = f"LEFT JOIN projects p ON p.id = {GROUP_PROJECT_ID[kind]}"
+    join_params = []
     predicate = "g.is_active = 1"
+    params = []
     if not scope.is_root:
         ids = sorted(scope.project_ids)
         placeholders = ",".join(["%s"] * len(ids))
+        join += f" AND p.id IN ({placeholders})"
+        join_params.extend(ids)
         predicate += (
             f" AND EXISTS (SELECT 1 FROM ({FOOTPRINTS[kind]}) f WHERE f.group_id = g.id)"
             f" AND NOT EXISTS (SELECT 1 FROM ({FOOTPRINTS[kind]}) f"
             f" WHERE f.group_id = g.id AND f.project_id NOT IN ({placeholders}))"
         )
         params.extend(ids)
-    if search is not None:
-        predicate += " AND g.group_name LIKE %s"
-        params.append(f"%{search}%")
-    sort = sort_by if sort_by in {"group_name", "created_at", "updated_at"} else "group_name"
+    if granted_project_group_id is not None:
+        predicate += (
+            " AND EXISTS (SELECT 1 FROM user_group_project_groups link"
+            " WHERE link.user_group_id = g.id AND link.project_group_id = %s AND link.is_active = 1)"
+        )
+        params.append(granted_project_group_id)
+    search_sql, search_params = words_predicate(
+        ("g.group_name", "g.group_description", "p.project_name"), search,
+    )
+    if search_sql:
+        predicate += f" AND {search_sql}"
+        params.extend(search_params)
+    is_default = f"(p.id IS NOT NULL AND {DEFAULT_GROUP[kind]})"
+    if default_groups == "exclude":
+        predicate += f" AND NOT {is_default}"
+    elif default_groups == "only":
+        predicate += f" AND {is_default}"
+
     direction = "DESC" if str(sort_order).lower() == "desc" else "ASC"
+    field = str(sort_by or "").lower()
+    if field not in GROUP_SORT_FIELDS:
+        field = "group_name"
+    if field == "name":
+        keys = [f"CASE WHEN {is_default} THEN p.project_name ELSE g.group_name END"]
+        if kind in _DEFAULT_RANK:
+            keys.append(_DEFAULT_RANK[kind])
+        keys.append("g.group_name")
+        order = ", ".join(f"{key} {direction}" for key in keys)
+    else:
+        order = f"g.{field} {direction}"
+    source = f"FROM {TABLES[kind]} g {join} WHERE {predicate}"
+    all_params = [*join_params, *params]
     with get_connection() as connection:
         with connection.cursor() as cursor:
-            cursor.execute(f"SELECT COUNT(*) FROM {TABLES[kind]} g WHERE {predicate}", params)
+            cursor.execute(f"SELECT COUNT(*) {source}", all_params)
             total = cursor.fetchone()[0]
             cursor.execute(
                 f"SELECT g.id, g.group_hash, g.group_name, g.group_description, g.created_at, g.updated_at"
-                f" FROM {TABLES[kind]} g WHERE {predicate}"
-                f" ORDER BY g.{sort} {direction}, g.id {direction} LIMIT %s OFFSET %s",
-                [*params, limit, offset],
+                f" {source} ORDER BY {order}, g.id {direction} LIMIT %s OFFSET %s",
+                [*all_params, limit, offset],
             )
             model = UserGroup if kind == "user" else ProjectGroup
             groups = [model(id=row[0], group_hash=row[1], group_name=row[2],
@@ -166,9 +276,10 @@ def _affected_user_groups(scope, project_group):
                 WHERE link.project_group_id = %s AND link.is_active = 1""",
                 (project_group.id,))
             groups = cursor.fetchall()
+    administered = groups_in_scope(scope, "user", [group_id for group_id, _ in groups])
     for group_id, name in groups:
         require_ordinary_group(scope, name)
-        if not group_in_scope(scope, "user", group_id):
+        if str(group_id) not in administered:
             raise AuthorizationError(message="An affected user group is outside your administrative scope",
                                      error_code=ErrorCode.PROJECT_ACCESS_DENIED)
 

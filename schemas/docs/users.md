@@ -421,4 +421,9 @@ An update whose only change is `last_login` writes no `user_update` row: that is
 stamp, and the sign-in itself is logged as `user_login` or `oauth_login_succeeded`. The stamp
 leaves `updated_at` alone too: `tr_users_updated_at` sets it on every other update.
 
+`trg_after_user_insert` writes the only `user_registration` row of a new account; the
+registration route writes none. Its `user_id` is `created_by`, or the new account itself when
+nobody created it, and `target_user_id` is the new account. `user_logout` comes from the API, not
+a trigger: `POST /auth/logout` writes it when the logout ends a live session.
+
 See [audit.md](audit.md) for complete audit logging documentation.

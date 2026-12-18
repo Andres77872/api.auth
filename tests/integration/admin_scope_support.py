@@ -110,6 +110,37 @@ def _first_assigned(user_id, *_args, **_kwargs):
     return assigned[0] if assigned else None
 
 
+def _project_row(project):
+    return {"id": project.id, "project_hash": project.project_hash, "project_name": project.project_name,
+            "project_description": project.project_description}
+
+
+def _type_info(user_id, user_hash, username, user_type):
+    from src.Util.db.db_user_access import type_info
+
+    projects = [_project_row(project) for project in ACCESSIBLE.get(str(user_id), [])]
+    return type_info(user_id, user_hash, username, user_type, admin_projects=_assigned(user_id), projects=projects)
+
+
+def _user_page_access(rows, *_args, group_names=True, permission_user_ids=(), **_kwargs):
+    """The batch type info of a user page; directory users belong to no groups."""
+    infos = {str(row["id"]): _type_info(row["id"], row["user_hash"], row["username"], row["user_type"])
+             for row in rows}
+    return infos, {str(user_id): list(PERMISSIONS.get(str(user_id), [])) for user_id in permission_user_ids}
+
+
+def _read_user_access(user, *_args, permissions=True, **_kwargs):
+    """A directory user's profile reads; projects are those in ACCESSIBLE, groups none."""
+    from src.Util.db.db_user_access import UserAccess
+
+    projects = [_project_row(project) for project in ACCESSIBLE.get(str(user.id), [])]
+    return UserAccess(
+        type_info=_type_info(user.id, user.user_hash, user.username, user.user_type),
+        groups=[], projects=projects,
+        permissions=list(PERMISSIONS.get(str(user.id), [])) if permissions and projects else [],
+    )
+
+
 DIRECTORY = {
     "get_user_type": _user_type,
     "is_root_user": lambda user_id, *a, **k: _user_type(user_id) == "root",
@@ -120,6 +151,11 @@ DIRECTORY = {
     "check_admin_project_access": _admin_access,
     "check_admin_multi_project_access": _admin_access,
     "get_user_accessible_projects": lambda user_id, *a, **k: list(ACCESSIBLE.get(str(user_id), [])),
+    "admin_assignments_by_user": lambda user_ids, *a, **k: {
+        str(user_id): _assignment_details(user_id) for user_id in user_ids
+    },
+    "user_page_access": _user_page_access,
+    "read_user_access": _read_user_access,
     "get_user_by_hash": lambda user_hash, *a, **k: USERS.get(user_hash),
     "get_user_by_id": lambda user_id, *a, **k: USERS_BY_ID.get(str(user_id)),
     "get_project_by_hash": lambda project_hash, *a, **k: PROJECTS.get(project_hash),

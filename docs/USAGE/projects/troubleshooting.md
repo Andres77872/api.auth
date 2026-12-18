@@ -39,11 +39,12 @@ Cause, by caller:
 
 - consumer: no active chain reaches it, or it is archived;
 - admin user: not assigned to it, or it is archived;
-- root: it is archived, or it is on a later page. Root pagination reports `total` as the page size
-  and `has_more: false`.
+- root: it is archived;
+- anyone: it is on a later page (`has_more: true`), or a `search` word is not in its name,
+  description or hash.
 
-Fix: for root, keep paging until a page has fewer than `limit` rows, or use `search`. For the
-others, check the chain or the assignment. An archived project is still readable by root with
+Fix: page on while `has_more` is `true`, or search for a word of its name. Otherwise check the
+chain or the assignment. An archived project is still readable by root with
 `GET /projects/{project_hash}`.
 
 ### 404 for a project that used to work

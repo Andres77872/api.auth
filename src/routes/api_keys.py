@@ -27,8 +27,7 @@ from src.Util.db import (
     create_api_key,
     get_api_key_by_public_id,
     revoke_api_key_with_cache_invalidation,
-    list_user_api_keys,
-    list_project_api_keys,
+    api_key_page,
     update_api_key,
     get_user_by_hash,
     get_project_by_hash,
@@ -120,29 +119,15 @@ def _listing_scope(current_user: dict) -> AdminScope:
     return require_admin_scope(resolve_admin_scope(current_user.get("user_id")))
 
 
-def _all_user_keys(owner_user_id: str) -> list:
-    """Every key a user owns, newest first, paged through ``list_user_api_keys``."""
-    keys: list = []
-    offset, page_size = 0, 200
-    while True:
-        page, total = list_user_api_keys(owner_user_id=owner_user_id, limit=page_size, offset=offset)
-        keys.extend(page)
-        offset += page_size
-        if len(page) < page_size or offset >= total:
-            return keys
-
-
 def _scoped_user_keys(owner_user_id: str, scope: AdminScope, *, project_id=None, limit: int, offset: int):
     """A page of a user's keys restricted to ``scope`` (and to ``project_id`` when given).
 
-    ``total`` counts every matching key, not only this page.
+    Both filters run in SQL before the page is cut, so ``total`` counts every matching key.
     """
-    keys = [
-        key for key in _all_user_keys(owner_user_id)
-        if scope.allows_project(key.get("project_id"))
-        and (project_id is None or str(key.get("project_id")) == str(project_id))
-    ]
-    return keys[offset:offset + limit], len(keys)
+    project_ids = None if scope.is_root else scope.project_ids
+    if project_id is not None:
+        project_ids = [project_id] if scope.allows_project(project_id) else []
+    return api_key_page(owner_user_id=owner_user_id, project_ids=project_ids, limit=limit, offset=offset)
 
 
 def _require_key_owner_authority(is_root: bool, owner_type: Optional[str]) -> None:
@@ -416,12 +401,12 @@ async def admin_list_api_keys(
       they administer, and the user must reach at least one of those projects.
     - Only `project_hash`: that project's keys; admins must administer it.
     - Root with neither filter: `400`.
-    - Admin with neither filter: keys from every project the admin administers
-      (each project paged with the same `limit`/`offset`, concatenated, cut to
-      `limit`; `total` is the sum).
+    - Admin with neither filter: keys from every project the admin administers,
+      paged as one list.
     - `active_only` applies to project listings only; `user_hash` listings
-      always include revoked and expired keys. For `user_hash` listings
-      `total` counts every matching key.
+      always include revoked and expired keys.
+    - Every listing is newest first (ties broken by key id). Filters apply
+      before `limit`/`offset`, and `total` counts every matching key.
 
     **Responses:** `200` with `data.keys`, `data.total`, `data.limit`,
     `data.offset`; `400` as above; `403` outside the admin's scope; `404` for an
@@ -477,25 +462,19 @@ async def admin_list_api_keys(
                     "offset": offset,
                 },
             }
-        # For admin without project filter, we list per-project
-        # Aggregate results across all admin projects
-        all_keys = []
-        total = 0
-        for admin_project_id in admin_project_ids:
-            keys, count = list_project_api_keys(
-                project_id=admin_project_id,
-                limit=limit,
-                offset=offset,
-                active_only=active_only,
-                include_root=is_root,
-            )
-            all_keys.extend(keys)
-            total += count
+        # One page over all of them, so later pages neither repeat nor drop keys.
+        keys, total = api_key_page(
+            project_ids=admin_project_ids,
+            active_only=active_only,
+            include_root=False,
+            limit=limit,
+            offset=offset,
+        )
         return {
             "success": True,
             "message": "API keys retrieved successfully",
             "data": {
-                "keys": [_format_key_response(k) for k in all_keys[:limit]],
+                "keys": [_format_key_response(k) for k in keys],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -504,12 +483,12 @@ async def admin_list_api_keys(
 
     # Root or admin with specific project filter
     if target_project_id:
-        keys, total = list_project_api_keys(
-            project_id=target_project_id,
-            limit=limit,
-            offset=offset,
+        keys, total = api_key_page(
+            project_ids=[target_project_id],
             active_only=active_only,
             include_root=is_root,
+            limit=limit,
+            offset=offset,
         )
     else:
         # There is no "list all keys" procedure: root must name a user or project.
@@ -865,12 +844,12 @@ async def admin_list_project_api_keys(
     project = _resolve_project_by_hash(project_hash)
     _assert_admin_scope_for_project(current_user_id, project.id, is_root)
 
-    keys, total = list_project_api_keys(
-        project_id=project.id,
-        limit=limit,
-        offset=offset,
+    keys, total = api_key_page(
+        project_ids=[project.id],
         active_only=active_only,
         include_root=is_root,
+        limit=limit,
+        offset=offset,
     )
 
     request.state.audit_affected_project_id = project.id

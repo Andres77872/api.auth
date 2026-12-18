@@ -9,6 +9,7 @@ into effective permissions is in [Permission resolution](resolution.md).
 | --- | --- |
 | Routes (prefix `/permissions`, OpenAPI tag "Permission Assignments") | `src/routes/permission_assignments.py` |
 | Database access | `src/Util/db/db_permission_assignments.py`; permission-group lookups use `src/Util/db/db_global_roles.py` |
+| Group and project scope | `src/Util/admin_scope.py`, `src/Util/admin_group_scope.py`; group projects for `scope_project` in `src/Util/db/db_group_projects.py` |
 | Stored procedures | `schemas/stored_procedures/06_permission_assignments.sql` |
 | Tables | `schemas/tables/02_create_tables.sql` |
 | Activity triggers | `schemas/triggers/02_permission_activity_triggers.sql` |
@@ -36,7 +37,7 @@ projects suites) and the role and permission tables owned by the [roles suite](.
 | `sp_get_user_permission_groups` | Direct groups of a user or of the caller |
 | `sp_get_users_with_permission_group` | Usage query: users |
 | `sp_get_user_all_permissions` | `GET /permissions/users/me/permissions` |
-| `sp_check_user_has_permission_extended` | `GET /permissions/users/me/permissions/check/{permission_name}` and the admin guard |
+| `sp_check_user_has_permission_extended` | `GET /permissions/users/me/permissions/check/{permission_name}` and the catalog-write guard |
 | `sp_get_user_permission_sources` | `GET /permissions/users/me/permission-sources` |
 | `sp_add_permission_group_to_project_catalog`, `sp_remove_permission_group_from_project_catalog` | Catalog add and remove |
 | `sp_get_project_cataloged_permission_groups`, `sp_get_permission_group_cataloged_projects` | Catalog reads |
@@ -67,12 +68,18 @@ The same file also defines project-scoped role and grant/deny procedures and
 
 - **Assignments stay out of the auth-time set.** Route guards trust reserved names such as `admin`
   and `manage_users` in session permissions, so user-group and direct assignments are kept out of the
-  auth-time set. This router still makes reserved names root-only, because its own guard trusts
-  `manage_roles` from an assignment: without that rule any delegate could hand the delegation on.
-- **The admin guard is wider than the `/roles` guard.** It accepts `manage_roles` from any source, so
-  ordinary user-group assignment work can be delegated through a user group or a direct assignment without granting
-  `/roles` access. Only root can delegate or withdraw it; see
-  [Permissions scenarios](scenarios.md#delegate-the-permissions-admin-routes-to-a-team).
+  auth-time set. This router still makes reserved names root-only, because its catalog-write guard
+  trusts `manage_roles` from an assignment: without that rule an admin could hand that delegation to
+  the members of its groups.
+- **User groups follow group scope.** The user-group routes and the usage listings use the scope of
+  `/admin/user-groups`: root everywhere, an admin only for groups whose every project it administers,
+  and only root for changes to `admin_*` groups. No permission name grants that scope, so a consumer
+  holding `manage_roles` gets `403`: it administers no project. Responses copy the listed columns
+  only, so the internal ids the procedures select stay out.
+- **The catalog-write guard is wider than the `/roles` guard.** It accepts `manage_roles` from any
+  source, so catalog upkeep can be delegated through a user group or a direct assignment without
+  granting `/roles` access. Only root can delegate or withdraw it; see
+  [Permissions scenarios](scenarios.md#delegate-permissions-work-to-a-team).
 - **Catalogs are metadata.** Both project catalogs exist to drive UI suggestions. No resolver or guard
   reads them.
 - **Envelope.** Responses omit the `success` field that `/roles` responses carry; clients should rely

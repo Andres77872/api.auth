@@ -112,7 +112,7 @@ Operations → Runbooks.
 
 MCP management and personal connections are implemented separately under `src/mcp_auth/`. The dashboard at `/mcp` uses `/admin/mcp` and users can list or revoke their grants at `/auth/mcp/connections`. OAuth clients discover the public protocol endpoints from the resource and issuer metadata.
 
-API version `3.0.0` registers **242 HTTP method/path operations across 27 `src/routes/*.py`
+API version `3.0.0` registers **246 HTTP method/path operations across 27 `src/routes/*.py`
 modules** (`assistant.py` adds one WebSocket endpoint and no HTTP operations). The count excludes
 FastAPI's built-in `/docs`, `/redoc` and `/openapi.json` routes and the routes declared directly in
 `src/main.py` (`/ping`, the `/documentation` wiki, `/llms.txt`
@@ -130,8 +130,8 @@ document.
 | User types | `/user-types` | `user_types_auth.py` | 10 | Admin/root |
 | Projects | `/projects` | `projects.py` | 11 | Mixed session/admin |
 | User groups | `/admin/user-groups` | `admin_user_groups.py` | 13 | Admin/permission |
-| Project groups | `/admin/project-groups` | `admin_project_groups.py` | 7 | Admin/permission |
-| Roles | `/roles` | `global_roles.py` | 28 | Mixed session/admin |
+| Project groups | `/admin/project-groups` | `admin_project_groups.py` | 8 | Admin/permission |
+| Roles | `/roles` | `global_roles.py` | 31 | Mixed session/admin |
 | Permission assignments | `/permissions` | `permission_assignments.py` | 17 | Mixed session/admin |
 | Admin billing | `/admin/billing` | `admin_billing.py` | 22 | Admin/manage_billing; credentials root-only |
 | Admin OAuth | `/admin/oauth` | `admin_oauth.py` | 19 | Admin; connections, credentials and catalog root-only |

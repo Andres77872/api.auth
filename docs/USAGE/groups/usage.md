@@ -45,7 +45,8 @@ curl "http://localhost:8000/admin/user-groups?search=platform&sort_by=created_at
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Each item has `member_count` (active users). `pagination.total` respects search and administrative scope.
+Each item has `member_count`: its active members, for an admin only those the admin may administer.
+`pagination.total` respects search and administrative scope.
 
 ## Inspect a user group
 

@@ -33,14 +33,18 @@ The target project in the path is independent of the project the caller's sessio
 
 ### List projects
 
-`GET /projects` branches on the caller:
+`GET /projects` first works out which projects the caller can see:
 
-| Caller | Source | Paging |
-| --- | --- | --- |
-| Root without `search` | `sp_list_all_projects` (active, non-archived, newest first) | In SQL; `total` is the page size |
-| Root with `search` | `sp_search_projects` (name or description, by name, `LIMIT limit`) | `offset` ignored |
-| Admin user | `sp_get_admin_project_assignments_with_details`, filtered by `search` in Python | Sliced in Python; `total` is the full count |
-| Anyone else | `sp_get_user_accessible_projects` | Sliced in Python; `total` is the full count |
+| Caller | Visible projects |
+| --- | --- |
+| Root | Every project |
+| Admin user | The assigned project IDs already in the caller's `AdminScope` (`sp_get_admin_assigned_projects`) |
+| Anyone else | `sp_get_user_accessible_projects` |
+
+`project_page()` then reads one page with inline SQL: active, non-archived projects among the
+visible ones, every `search` word in the name, description or hash, ordered by `sort_by` and then
+the project id, cut with `LIMIT`/`OFFSET`. A `COUNT(*)` over the same predicate and parameters
+gives `pagination.total`. A caller who sees no projects gets an empty page without a query.
 
 Each row is labelled `admin_access` (root and admin users) or `group_access`.
 
@@ -79,8 +83,9 @@ Each row is labelled `admin_access` (root and admin users) or `group_access`.
    - `PUT`: `sp_update_project` (`COALESCE` keeps omitted fields).
    - `DELETE`: `sp_delete_project` deactivates the project, its `project_group_members` rows and
      its project-group memberships.
-   - `/members`: `sp_get_project_members_paginated_scoped` over `v_user_project_access`, then each
-     consumer's user groups.
+   - `/members`: `sp_get_project_members_paginated_scoped` over `v_user_project_access`, then the
+     user groups of the page's consumers and which of them the caller administers, one query each
+     for the whole page.
    - `/groups`: `sp_get_user_groups_for_project`, sliced in Python.
    - `/owner`: look up `new_owner_hash` (`404` `NF_4001`), then raise `501`.
    - `/archive`: raise `501`.

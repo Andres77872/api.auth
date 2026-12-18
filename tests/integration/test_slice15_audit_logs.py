@@ -32,6 +32,7 @@ def _patch_audit(**extra_mocks):
         "get_user_api_activity_summary": MagicMock(return_value={"summary": {}, "endpoint_activity": []}),
         "get_recent_activity": MagicMock(return_value=[]),
         "get_activity_security_events": MagicMock(return_value=[]),
+        "count_security_events": MagicMock(return_value={"api_audit": {}, "activity_log": {}}),
         "get_user_by_id": MagicMock(return_value=None),
         "_check_export_count": MagicMock(return_value=0),
     }
@@ -156,10 +157,12 @@ class TestSecurityEvents:
                 "username": "otheruser", "activity_name": "Login Failed",
                 "activity_description": "User failed to login",
             }]),
+            count_security_events=MagicMock(return_value={"api_audit": {"warning": 1}, "activity_log": {"warning": 1}}),
         ):
             response = await client.get("/admin/audit/security-events", headers=_admin_headers())
             assert response.status_code == 200
             data = response.json()
+            assert [event["source"] for event in data["events"]] == ["api_audit", "activity_log"]
             assert data["summary"]["total"] == 2
             assert data["summary"]["by_source"]["api_audit"] == 1
 
@@ -207,14 +210,23 @@ class TestSecurityEvents:
 
     @pytest.mark.asyncio
     async def test_filter_by_severity(self, client, integration_env):
+        """The severity filter runs in the database, before each source's limit, and the
+        summary counts every matching event, not only the returned ones."""
         with _patch_audit(
             get_security_events=MagicMock(return_value=[
                 {"id": "a1", "http_method": "GET", "endpoint_path": "/admin", "user_id": "u1", "username": "u", "client_ip": "1.1.1.1", "response_status": 403, "error_code": None, "error_message": None, "request_timestamp": "2026-04-16T12:00:00Z", "duration_ms": 10, "tags": None, "metadata": None},
-                {"id": "a2", "http_method": "POST", "endpoint_path": "/auth/login", "user_id": "u2", "username": "u", "client_ip": "1.1.1.1", "response_status": 401, "error_code": None, "error_message": None, "request_timestamp": "2026-04-16T11:00:00Z", "duration_ms": 30, "tags": None, "metadata": None},
             ]),
-        ):
-            response = await client.get("/admin/audit/security-events?severity=critical", headers=_admin_headers())
-            assert response.json()["summary"]["total"] == 1
+            count_security_events=MagicMock(return_value={"api_audit": {"critical": 7}, "activity_log": {"critical": 2}}),
+        ) as mocks:
+            response = await client.get("/admin/audit/security-events?severity=critical&limit=1", headers=_admin_headers())
+            data = response.json()
+            assert [event["id"] for event in data["events"]] == ["a1"]
+            assert data["summary"]["total"] == 9
+            assert data["summary"]["by_severity"] == {"critical": 9}
+            assert data["summary"]["by_source"] == {"api_audit": 7, "activity_log": 2}
+            assert mocks["get_security_events"].call_args.kwargs["severity"] == "critical"
+            assert mocks["get_activity_security_events"].call_args.kwargs["severity"] == "critical"
+            assert mocks["count_security_events"].call_args.kwargs["severity"] == "critical"
 
     @pytest.mark.asyncio
     async def test_filter_by_source_api_audit(self, client, integration_env):
@@ -226,6 +238,7 @@ class TestSecurityEvents:
                 "request_timestamp": "2026-04-16T12:00:00Z", "duration_ms": 10,
                 "tags": None, "metadata": None,
             }]),
+            count_security_events=MagicMock(return_value={"api_audit": {"critical": 1}, "activity_log": {}}),
         ) as mocks:
             response = await client.get("/admin/audit/security-events?source=api_audit", headers=_admin_headers())
             assert response.status_code == 200
@@ -234,6 +247,7 @@ class TestSecurityEvents:
             assert by_source["activity_log"] == 0
             # The filter must skip the activity-log reader, not just drop its rows.
             mocks["get_activity_security_events"].assert_not_called()
+            assert mocks["count_security_events"].call_args.kwargs["sources"] == ["api_audit"]
 
     @pytest.mark.asyncio
     async def test_merged_total_limit_enforced(self, client, integration_env):
@@ -246,12 +260,14 @@ class TestSecurityEvents:
             get_activity_security_events=MagicMock(return_value=[
                 {"id": "act-1", "user_id": "usr-3", "activity_type": "user_login_failed", "details": "Failed login", "ip_address": "10.0.0.1", "severity_level": "warning", "created_at": "2026-04-16T10:00:00Z", "username": "otheruser", "activity_name": "Login Failed", "activity_description": "User failed to login"},
             ]),
+            count_security_events=MagicMock(return_value={"api_audit": {"critical": 1, "warning": 1}, "activity_log": {"warning": 1}}),
         ):
             response = await client.get("/admin/audit/security-events?limit=2", headers=_admin_headers())
             data = response.json()
-            # limit=2 on merged result, not per-source
-            assert data["summary"]["total"] == 2
+            # limit=2 on merged result, not per-source; the summary still counts all three
             assert len(data["events"]) == 2
+            assert data["summary"]["total"] == 3
+            assert data["summary"]["by_severity"] == {"critical": 1, "warning": 2}
 
 
 # ─── GET /admin/audit/statistics ────────────────────────────────────────────

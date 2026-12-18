@@ -125,8 +125,13 @@ BEGIN
         );
     END IF;
 
-    -- Key updated: name or description changed (not revocation/reactivation)
-    IF (NEW.name != OLD.name OR NEW.description != OLD.description)
+    -- Key updated: name, description or expiry changed (not revocation/reactivation).
+    -- <=> because description and expires_at may be NULL: with !=, NULL to a value (or
+    -- back) never counts as a change. Text compares as BINARY because the collation
+    -- ignores case. last_used_at changes on every use and is deliberately not compared.
+    IF (NOT (BINARY NEW.name <=> BINARY OLD.name)
+        OR NOT (BINARY NEW.description <=> BINARY OLD.description)
+        OR NOT (NEW.expires_at <=> OLD.expires_at))
        AND NOT (NEW.is_active = FALSE AND OLD.is_active = TRUE AND NEW.revoked_at IS NOT NULL)
        AND NOT (NEW.is_active = TRUE AND OLD.is_active = FALSE
                 AND NEW.expires_at IS NOT NULL
@@ -149,7 +154,9 @@ BEGIN
                 'old_name', OLD.name,
                 'new_name', NEW.name,
                 'old_description', OLD.description,
-                'new_description', NEW.description
+                'new_description', NEW.description,
+                'old_expires_at', OLD.expires_at,
+                'new_expires_at', NEW.expires_at
             ),
             'info',
             NOW()

@@ -7,7 +7,7 @@ and access control for the group-based multi-project authentication system.
 
 import logging
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Path, Form, Body
 from fastapi.security import HTTPAuthorizationCredentials
@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from src.Util.Models import (
     ListUserGroupsResponse, CreateUserGroupResponse, UserGroupDetailsResponse,
     UpdateUserGroupResponse, DeleteUserGroupResponse, AssignUserToGroupResponse,
-    RemoveUserFromGroupResponse, UserInfo, UserGroupInfo, ProjectInfo, PaginationInfo, 
+    RemoveUserFromGroupResponse, UserInfo, AdminUserGroupInfo, ProjectInfo, PaginationInfo, 
     GroupMembersPaginatedResponse, BulkAddUsersToGroupRequest, BulkAddUsersToGroupResponse, 
     UserGroupsForUserResponse,
     # Groups-of-Groups Architecture models
@@ -28,11 +28,10 @@ from src.Util.activity_logger import ActivityLogger, ActivityType
 from src.Util.db import (
     validate_session, get_user_by_hash, get_project_by_hash,
     create_user_group, get_user_group_by_hash,
-    list_all_user_groups, update_user_group,
+    update_user_group,
     delete_user_group, assign_user_to_user_group,
     remove_user_from_user_group, get_users_in_group,
     get_projects_for_user_group, get_user_groups_for_user,
-    get_total_user_groups_count,
     # Groups-of-Groups Architecture functions
     grant_user_group_project_group_access, revoke_user_group_project_group_access,
     get_project_groups_for_user_group,
@@ -49,9 +48,16 @@ from src.Util.admin_group_scope import (
     group_authorization, current_scope, creation_scope_project_id, scoped_group_page,
     visible_users, visible_groups, visible_project_group_links,
     revoke_project_sessions_losing_access,
+    DEFAULT_GROUPS_DOC, GROUP_SEARCH_DOC, GROUP_SORT_DOC,
 )
+from src.Util.text_search import MAX_SEARCH_LENGTH
 from src.Util.admin_scope import require_admin_scope, resolve_admin_scope
 from src.Util.db.db_project_groups import get_projects_in_group
+from src.Util.db.db_group_members import user_group_member_counts, user_group_members_page
+from src.Util.db.db_group_projects import (
+    NO_PROJECT_GROUP_PROJECT, NO_USER_GROUP_PROJECT, project_group_projects, scope_visibility,
+    user_group_projects,
+)
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -96,16 +102,27 @@ def _require_root_for_admin_group(session_data, *group_names) -> None:
         )
 
 
+def _user_group_project(group) -> dict:
+    """`scope_project` and `default_role` of one user group, limited to projects the caller sees."""
+    projects = user_group_projects([group.id], scope_visibility(current_scope()))
+    return projects.get(str(group.id), NO_USER_GROUP_PROJECT)
+
+
+def _with_group_projects(links: list) -> list:
+    """Project-group link dicts plus `scope_project` and `is_project_default`."""
+    projects = project_group_projects([link["group_id"] for link in links], scope_visibility(current_scope()))
+    return [{**link, **projects.get(str(link["group_id"]), NO_PROJECT_GROUP_PROJECT)} for link in links]
+
+
 @router.get("", response_model=ListUserGroupsResponse)
 @group_authorization("user", "list")
 async def list_user_groups(
         limit: int = Query(50, ge=1, le=1000, description="Maximum number of groups to return (1-1000)."),
         offset: int = Query(0, ge=0, description="Number of groups to skip."),
-        sort_by: str = Query('group_name', description=(
-            "Sort field: `group_name` (default), `created_at` or `updated_at`. Any other value sorts by `group_name`."
-        )),
+        sort_by: str = Query('group_name', description=GROUP_SORT_DOC),
         sort_order: str = Query('asc', description="`desc` (case-insensitive) for descending; any other value sorts ascending."),
-        search: str = Query(None, description="Case-insensitive substring match on the group name."),
+        search: Optional[str] = Query(None, max_length=MAX_SEARCH_LENGTH, description=GROUP_SEARCH_DOC),
+        default_groups: Literal["include", "exclude", "only"] = Query("include", description=DEFAULT_GROUPS_DOC),
         session_data=Depends(require_admin)
 ) -> ListUserGroupsResponse:
     """
@@ -114,29 +131,30 @@ async def list_user_groups(
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly cookie); the
     caller must be root or an admin assigned to every administrative project in the group.
 
-    **Pagination:** filtering precedes pagination; `pagination.total` respects search and scope.
+    **Pagination:** scope, `search` and `default_groups` filter before `limit`/`offset`, and
+    `pagination.total` counts the matches.
 
-    **Responses:** 401 missing, invalid or expired access token; 403 missing permission.
+    **Responses:** 401 missing, invalid or expired access token; 403 missing permission; 400 `VAL_3001`
+    invalid `default_groups`, a `search` over 200 characters or another query value out of range.
     """
-    # Get all user groups with sorting parameters
-    if current_scope().is_root:
-        user_groups = list_all_user_groups(limit, offset, sort_by, sort_order, search)
-        total_count = get_total_user_groups_count(search)
-    else:
-        user_groups, total_count = scoped_group_page(
-            "user", current_scope(), limit, offset, sort_by, sort_order, search,
-        )
+    user_groups, total_count = scoped_group_page(
+        "user", current_scope(), limit, offset, sort_by, sort_order, search,
+        default_groups=default_groups,
+    )
 
-    # Add member counts
+    # Add member counts and the project each group belongs to, one query each for the page
+    group_ids = [group.id for group in user_groups]
+    projects = user_group_projects(group_ids, scope_visibility(current_scope()))
+    member_counts = user_group_member_counts(group_ids, current_scope())
     groups_with_counts = []
     for group in user_groups:
-        members = visible_users(get_users_in_group(group.id))
-        group_info = UserGroupInfo(
+        group_info = AdminUserGroupInfo(
             group_hash=group.group_hash,
             group_name=group.group_name,
             description=group.group_description,
-            member_count=len(members),
-            created_at=group.created_at
+            member_count=member_counts.get(str(group.id), 0),
+            created_at=group.created_at,
+            **projects.get(str(group.id), NO_USER_GROUP_PROJECT),
         )
         groups_with_counts.append(group_info)
 
@@ -203,11 +221,12 @@ async def create_user_group_endpoint(
             details={"operation": "create_user_group"}
         )
 
-    group_info = UserGroupInfo(
+    group_info = AdminUserGroupInfo(
         group_hash=new_group.group_hash,
         group_name=new_group.group_name,
         description=new_group.group_description,
-        created_at=new_group.created_at
+        created_at=new_group.created_at,
+        **_user_group_project(new_group),
     )
 
     return CreateUserGroupResponse(
@@ -254,13 +273,16 @@ async def get_user_group_details(
     accessible_projects = get_projects_for_user_group(user_group.id)
 
     # Get project groups (groups-of-groups architecture)
-    project_groups = visible_project_group_links(get_project_groups_for_user_group(user_group.id))
+    project_groups = _with_group_projects(
+        visible_project_group_links(get_project_groups_for_user_group(user_group.id))
+    )
 
-    group_info = UserGroupInfo(
+    group_info = AdminUserGroupInfo(
         group_hash=user_group.group_hash,
         group_name=user_group.group_name,
         description=user_group.group_description,
-        created_at=user_group.created_at
+        created_at=user_group.created_at,
+        **_user_group_project(user_group),
     )
 
     member_list = [
@@ -275,7 +297,8 @@ async def get_user_group_details(
     project_list = [
         ProjectInfo(
             project_hash=project[1],
-            project_name=project[2]
+            project_name=project[2],
+            project_description=project[3] if len(project) > 3 else None,
         ) for project in accessible_projects
     ]
 
@@ -349,10 +372,11 @@ async def update_user_group_endpoint(
             details={"operation": "update_user_group"}
         )
 
-    group_info = UserGroupInfo(
+    group_info = AdminUserGroupInfo(
         group_hash=updated_group.group_hash,
         group_name=updated_group.group_name,
-        description=updated_group.group_description
+        description=updated_group.group_description,
+        **_user_group_project(user_group),
     )
 
     return UpdateUserGroupResponse(
@@ -730,12 +754,15 @@ async def list_project_groups_for_user_group(
         )
 
     # Get project groups for this user group
-    project_groups = visible_project_group_links(get_project_groups_for_user_group(user_group.id))
+    project_groups = _with_group_projects(
+        visible_project_group_links(get_project_groups_for_user_group(user_group.id))
+    )
 
-    user_group_info = UserGroupInfo(
+    user_group_info = AdminUserGroupInfo(
         group_hash=user_group.group_hash,
         group_name=user_group.group_name,
-        description=user_group.group_description
+        description=user_group.group_description,
+        **_user_group_project(user_group),
     )
 
     return ListProjectGroupsForUserGroupResponse(
@@ -776,18 +803,15 @@ async def get_group_members_with_pagination(
             details={"group_hash": group_hash}
         )
 
-    # Get all members first for total count
-    all_members = visible_users(get_users_in_group(user_group.id))
-    total_count = len(all_members)
-
-    # Apply pagination
-    paginated_members = all_members[offset:offset + limit]
+    # One page of the members the caller may see, and how many there are, paged in SQL
+    paginated_members, total_count = user_group_members_page(
+        user_group.id, current_scope(), limit=limit, offset=offset,
+    )
 
     # Format member data
     members_data = []
     for member in paginated_members:
-        # Use assigned_at from the membership record as joined_at
-        # This is set by get_users_in_group from sp_get_users_in_group stored procedure
+        # The membership's assigned_at (when it was last (re)activated) is the joined_at
         joined_date = getattr(member, 'assigned_at', None)
         member_info = {
             "user_hash": member.user_hash,
@@ -806,10 +830,11 @@ async def get_group_members_with_pagination(
         has_more=offset + limit < total_count
     )
 
-    user_group_info = UserGroupInfo(
+    user_group_info = AdminUserGroupInfo(
         group_hash=user_group.group_hash,
         group_name=user_group.group_name,
-        description=user_group.group_description
+        description=user_group.group_description,
+        **_user_group_project(user_group),
     )
 
     return GroupMembersPaginatedResponse(
@@ -969,6 +994,7 @@ async def get_user_groups(
 
     # Get user's groups
     user_groups = visible_groups(get_user_groups_for_user(target_user.id))
+    projects = user_group_projects([group.id for group in user_groups], scope_visibility(current_scope()))
 
     # Format group data
     groups_data = []
@@ -979,7 +1005,8 @@ async def get_user_groups(
             "group_hash": group.group_hash,
             "group_name": group.group_name,
             "description": group.group_description,
-            "joined_at": (joined_date.isoformat() + "Z") if joined_date else None
+            "joined_at": (joined_date.isoformat() + "Z") if joined_date else None,
+            **projects.get(str(group.id), NO_USER_GROUP_PROJECT),
         }
         groups_data.append(group_info)
 

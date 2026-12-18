@@ -94,8 +94,8 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
         audit_id = generate_audit_id()
         request_id = request.headers.get("X-Request-ID", generate_request_id())
         
-        # Start timing
-        start_time = time.time()
+        # Start timing. A monotonic clock: a wall-clock step would skew the duration.
+        start_time = time.perf_counter()
         
         # Extract user context (set by authentication middleware)
         user_id = None
@@ -181,8 +181,8 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
                 response = payload_too_large_response(request.scope)
             
             # Calculate duration
-            duration_ms = int((time.time() - start_time) * 1000)
-            
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
+
             # Get response status
             status_code = response.status_code
             
@@ -266,6 +266,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
                     affected_project_id=getattr(request.state, "audit_affected_project_id", None)
                     if 200 <= status_code < 300 else None,
                     api_key_actor=getattr(request.state, "audit_api_key_actor", None),
+                    duration_ms=duration_ms,
                     **self._request_capture(body_state, captures_body, body_excluded),
                 )
             
@@ -283,7 +284,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
             
         except Exception as e:
             # Log failed request
-            duration_ms = int((time.time() - start_time) * 1000)
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
             
             # Extract error info
             status_code = 413 if body_state.exceeded else 500
@@ -333,6 +334,7 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
                     tags=tags,
                     security_event=is_security,
                     api_key_actor=getattr(request.state, "audit_api_key_actor", None),
+                    duration_ms=duration_ms,
                     **self._request_capture(body_state, captures_body, body_excluded),
                 )
             except Exception as log_error:

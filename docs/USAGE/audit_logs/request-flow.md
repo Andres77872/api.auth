@@ -25,12 +25,15 @@ request
        /openapi.json, /documentation, /auth/validate or /webhooks/email (exact or sub-path)
        read user, session_id (never token bytes), project and auth_method from request.state
        redact headers/query; enable capture of at most 64 KiB during normal body reads
+       start a monotonic clock (time.perf_counter)
        CALL sp_log_api_request  (synchronous, before the route runs; response_status = 0)
   -> RequestValidationMiddleware, CORS, route handler
   <- response
+       duration_ms = clock reading when the response is ready (also when the handler raised)
        compute security_event and tags from path, method, status and user type
        attach a background task: update bounded request capture, then CALL sp_update_api_response
-         (status, is_success, duration, tags, security_event, resource guess)
+         (status, is_success = 2xx or 3xx, tags, security_event, resource guess),
+         then UPDATE duration_ms with the measured value,
          in one transaction, preserving the initial request_timestamp
   <- response sent, then the background task runs
 ```
@@ -41,6 +44,11 @@ Consequences:
   Missing `User-Agent` and streamed body overflows are recorded too. Declared oversized
   requests are rejected before audit and appear only in structured body-limit warnings.
 - Until the background task runs, the row shows `response_status = 0` and `is_success = null`.
+- `duration_ms` is the middleware's measurement, not a difference of the stored timestamps: those
+  are whole seconds. The procedure does not write it, so a row completed by older code during an
+  upgrade has `duration_ms = null`.
+- `is_success` is true for 2xx and 3xx. The OAuth flows answer `303` and `307`, and a redirect is
+  not a failure.
 - Audit capture does not force a body read. Complete JSON up to 64 KiB is redacted;
   larger/incomplete bodies contain omission notes, and raw webhook bodies stay excluded.
   `request_size_bytes` counts actual bytes read; metadata records whether the read completed.
@@ -60,10 +68,19 @@ Activity rows come from three places:
   handler has a `credentials` parameter?
     validate_session -> LogContext (user, project)
   run the handler
-    success and log_success and activity_type -> ActivityLogger.log_activity(...)
+    returned and log_success and activity_type -> ActivityLogger.log_activity(...)
+      unless the handler returned a 4xx/5xx response (a 429 it answered itself)
+      or called mark_activity_not_performed(request) (a replay, nothing queued)
+      affected_project_id = request.state.audit_affected_project_id, when the handler set it
     AppException or unexpected error and activity_type
       -> log_activity(failure type, ..., success = false)
   no LogContext (no `credentials` parameter, or require_auth=False) -> no activity row
+
+@log_unauthenticated_operation(operation_name, activity_type)   sign-in routes
+  run the handler
+    returned a user_id -> log_activity(...), with project_id and affected_project_id taken
+      from request.state.audit_affected_project_id (set by /auth/login once access is checked)
+    AppException or unexpected error -> log_activity(failure type, user_id = null, ...)
 
 services (email, OAuth, Patreon, billing, password flows)
   -> ActivityLogger.log_activity(...) with domain details
@@ -85,8 +102,20 @@ unauthenticated decorator used by the sign-in routes applies the same rule.
 The audit reads, `GET /auth/validate`, `GET /users/profile`, `GET /users/access-summary` and the
 API-key reads pass `activity_type=None`, so reading them writes no activity row. The API-key
 changes under `/users/api-keys` pass `None` as well, because the `user_project_api_keys` triggers
-already write the `api_key_*` row. The dashboard routes pass `admin_action` with
-`log_success=False`, so only their failures (for example a `403`) are logged.
+already write the `api_key_*` row. `POST /auth/register` passes `None` for the same reason:
+`trg_after_user_insert` writes the `user_registration` row for every new account. The dashboard
+routes pass `admin_action` with `log_success=False`, so only their failures (for example a `403`)
+are logged.
+
+`POST /auth/logout` runs with `require_auth=False`, because it also accepts an expired access token,
+so its decorator has no user. The handler writes `user_logout` itself, from the refresh family it
+revokes, and only when that family was still active: a repeated logout writes nothing.
+
+`POST /users/me/emails` and `POST /users/me/emails/{email_id}/resend` answer a neutral `202` whatever
+happened. They write their activity row only when an activation link was queued, and call
+`mark_activity_not_performed` otherwise: on an idempotent replay, when the address is already
+activated, suppressed or cooling down, when a resend names an unknown or non-pending address, and
+when the enqueue fails. A `429` they return (rate limit, resend cooldown) writes no row either.
 
 ## Reading endpoints
 

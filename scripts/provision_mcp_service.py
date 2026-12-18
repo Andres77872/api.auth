@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 if __name__ == "__main__":
@@ -96,6 +97,85 @@ def provision(*, project: str, audience: str, service: str, clients: list[tuple[
         return {**plan, "resource_id": saved["id"], "missing": [], "created": True}
 
 
+def provision_gemini(manifest, *, apply=False):
+    """Verify one Google-hosted CIMD and add only its approved external resource."""
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from src.mcp_auth.admin import BindingSelection, Profile, PublishedClientCreate
+    from src.mcp_auth.catalog import Catalog
+    from src.mcp_auth.client_metadata import ClientDocument, MAX_CLIENT_ID_LENGTH
+    from src.mcp_auth.config import INTERNAL_RESOURCE, Settings, digest
+    from src.Util.db_transaction import group_transaction
+    from src.Util.oauth.http import guarded_get_json
+
+    class Plan(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+        issuer: str
+        audience: str
+        profile: Profile
+        client_id: str = Field(max_length=MAX_CLIENT_ID_LENGTH)
+
+    plan = Plan.model_validate(manifest)
+    settings = Settings.from_env()
+    if not settings or plan.issuer != settings.issuer or plan.audience == settings.resource:
+        raise ValueError("Expected an external MCP resource at the configured issuer.")
+
+    # Only the operator command does a fetch. Never dereference arbitrary IDs
+    # in authorize, exchange, introspection or the browser's management API.
+    match = re.fullmatch(
+        r"https://accountlinking\.google\.com/clientidmetadata/user_bound_provider/"
+        r"(user_bound_custom-mcp-[A-Za-z0-9_-]+)", plan.client_id,
+    )
+    if not match:
+        raise ValueError("Expected the exact Gemini Apps client metadata URL.")
+    raw, _ = guarded_get_json(plan.client_id)
+    document = ClientDocument.model_validate(raw)
+    expected = {
+        f"https://oauth-redirect{env}.googleusercontent.com/{path}/{match[1]}"
+        for env in ("", "-sandbox", "-test") for path in ("r", "a")
+    }
+    if (document.client_id != plan.client_id or document.client_name != "Google"
+            or set(document.redirect_uris) != expected or document.token_endpoint_auth_method != "none"
+            or set(document.grant_types) != {"authorization_code", "refresh_token"}
+            or set(document.response_types) != {"code"}):
+        raise ValueError("Google's client identity, callbacks or grants changed. Review before registering.")
+
+    catalog = Catalog()
+    with group_transaction() as db:
+        # Serialize a concurrent profile change with this exact registration.
+        if apply:
+            with db.cursor() as cur:
+                cur.execute("SELECT resource_id FROM mcp_oauth_resources "
+                            "WHERE audience_digest=UNHEX(SHA2(%s,256)) FOR UPDATE", (plan.audience,))
+                if not cur.fetchone():
+                    raise ValueError("Register the external resource before adding Gemini.")
+        internal = catalog.resource_by_id(INTERNAL_RESOURCE)
+        service = catalog.resource_for(plan.audience)
+        if (not internal or internal.audience != settings.resource or not service or not service.enabled
+                or service.admin_only or not service.secret_digest or plan.profile not in service.profiles
+                or not service.project_hashes or len(service.project_hashes) != 1):
+            raise ValueError("Check issuer, active resource, login project and profile in MCP management.")
+        key = service.resource_id
+        previous = catalog.client(plan.client_id)
+        if previous:
+            link = previous.binding(key)
+            if (not previous.enabled or previous.secret_digest or previous.resource_ids != (key,)
+                    or set(previous.redirect_uris) != expected or not link or link.profile != plan.profile):
+                raise ValueError("Existing registration differs. Review it in MCP management.")
+        elif apply:
+            catalog.save_published_client(PublishedClientCreate(
+                client_metadata_url=plan.client_id,
+                document=document.model_copy(update={"client_name": "Gemini (Google)"}),
+                resource_ids=[key], bindings=[BindingSelection(resource_id=key, profile=plan.profile)],
+                enabled=True,
+            ))
+            if not catalog.client(plan.client_id):
+                raise ValueError("Client ID did not round-trip. Check the catalog schema.")
+        return {"issuer": plan.issuer, "audience": plan.audience, "profile": plan.profile,
+                "client_fingerprint": digest(plan.client_id)[:12], "callbacks": len(expected),
+                "action": "unchanged" if previous else "created" if apply else "create"}
+
+
 def reconcile_bindings(manifest, *, apply=False):
     """Add or update only the specified pairs. Never rotate credentials or replace callbacks."""
     import hashlib
@@ -104,12 +184,13 @@ def reconcile_bindings(manifest, *, apply=False):
     from src.mcp_auth.admin import BindingSelection, ClientUpdate, HistoricalRestriction, Profile, ResourceUpdate
     from src.mcp_auth.bindings import check_history
     from src.mcp_auth.catalog import Catalog
+    from src.mcp_auth.client_metadata import MAX_CLIENT_ID_LENGTH
     from src.mcp_auth.config import INTERNAL_RESOURCE, Settings
     from src.Util.db_transaction import group_transaction
 
     class Assignment(HistoricalRestriction):
         model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-        client_id: str = Field(min_length=1, max_length=100)
+        client_id: str = Field(min_length=1, max_length=MAX_CLIENT_ID_LENGTH)
         revision: int = Field(ge=1)
         profile: Profile
 
@@ -180,6 +261,9 @@ def reconcile_bindings(manifest, *, apply=False):
 
 
 def main() -> None:
+    from pymysql import MySQLError
+    from pydantic import ValidationError
+
     from src.Util.env_loader import load_env_file
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -190,17 +274,27 @@ def main() -> None:
     parser.add_argument("--profile")
     parser.add_argument("--admin-only", action="store_true")
     parser.add_argument("--client", nargs=2, action="append", metavar=("NAME", "CALLBACK"))
-    parser.add_argument("--bindings", type=Path, help="Manifest for a registered resource and exact client IDs")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--bindings", type=Path, help="Manifest for a registered resource and exact client IDs")
+    modes.add_argument("--gemini", type=Path, help="Verify and register one Gemini Apps client from a private manifest")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--output", type=Path, help="Private credential export for a new resource only")
     args = parser.parse_args()
     if not load_env_file(args.env_file):
         parser.error("Missing api.auth configuration file.")
     try:
-        if args.bindings:
+        if args.bindings or args.gemini:
             if args.output or args.client or args.audience or args.project_hash or args.service_name or args.profile or args.admin_only:
-                parser.error("Use --bindings alone or with --apply.")
-            result = reconcile_bindings(json.loads(args.bindings.read_text()), apply=args.apply)
+                parser.error("Use a manifest alone or with --apply.")
+            if args.gemini:
+                try:
+                    result = provision_gemini(json.loads(args.gemini.read_text()), apply=args.apply)
+                except ValidationError:
+                    parser.error("Invalid Gemini manifest or client metadata. Check the source and public fields.")
+                except MySQLError:
+                    parser.error("Cannot register Gemini. Check the database and run schema_sync.py --mcp-only --verify.")
+            else:
+                result = reconcile_bindings(json.loads(args.bindings.read_text()), apply=args.apply)
         else:
             if not all((args.project_hash, args.audience, args.service_name, args.client)):
                 parser.error("Supply the project, audience, service name and dedicated clients.")

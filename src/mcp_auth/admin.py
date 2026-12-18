@@ -19,7 +19,7 @@ from redis.exceptions import RedisError
 
 from src.mcp_auth.approvals import ApprovalQueue
 from src.mcp_auth.client_metadata import ClientDocument
-from src.mcp_auth.config import check_callback
+from src.mcp_auth.config import check_callback, digest
 from src.routes.admin_oauth import require_oauth_root
 from src.Util.auth_lifecycle import validate_access_session
 from src.Util.Models import EnhancedUserLogin
@@ -257,7 +257,7 @@ def mutate(request, response, action, fn, *args):
     log.info(
         "MCP administration action=%s id=%s actor=%s",
         action,
-        result["id"],
+        digest(result["id"])[:12] if action.startswith("client.") else result["id"],
         getattr(request.state, "user_id", None),
     )
     return result

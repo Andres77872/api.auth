@@ -28,6 +28,22 @@ FOOTPRINTS = {UA.id: {'prj-A'}, UB.id: {'prj-B'}, UM.id: {'prj-A', 'prj-B'},
               UE.id: set(), PA.id: {'prj-A'}, PB.id: {'prj-B'}, PM.id: {'prj-A', 'prj-B'}}
 
 
+def _groups_in_scope(scope, kind, ids):
+    """``groups_in_scope`` over FOOTPRINTS: the groups whose whole footprint the scope holds."""
+    ids = {str(group_id) for group_id in ids}
+    if scope.is_root:
+        return frozenset(ids)
+    return frozenset(group_id for group_id in ids
+                     if FOOTPRINTS.get(group_id) and scope.allows_all_projects(FOOTPRINTS[group_id]))
+
+
+def _members_page(group_id, scope, *, limit, offset):
+    """The SQL member page, answered with ``user_in_scope`` over the group's three members."""
+    from src.Util.admin_scope import user_in_scope
+    visible = [user for user in (MEMBER_A, MEMBER_B, ROOT) if user_in_scope(scope, user.id, user.user_type)]
+    return visible[offset:offset + limit], len(visible)
+
+
 @pytest.mark.parametrize('kind,operation', [('user', 'typo'), ('project', 'bulk_assign'), ('unknown', 'read')])
 def test_unknown_authorization_operations_fail_closed(kind, operation):
     from src.Util.admin_group_scope import group_authorization
@@ -56,6 +72,8 @@ def seams():
     extra.extend([
         (f'{UG}.get_project_group_by_hash', MagicMock(side_effect=lambda h: GROUPS.get(h))),
         (f'{UG}.get_users_in_group', MagicMock(return_value=[MEMBER_A, MEMBER_B, ROOT])),
+        (f'{UG}.user_group_members_page', MagicMock(side_effect=_members_page)),
+        ('src.Util.admin_group_scope.groups_in_scope', MagicMock(side_effect=_groups_in_scope)),
         (f'{UG}.get_projects_for_user_group', MagicMock(return_value=[])),
         (f'{UG}.get_project_groups_for_user_group', MagicMock(return_value=[])),
         (f'{UG}.get_user_groups_for_user', MagicMock(return_value=[UA, UB, UM, UE])),

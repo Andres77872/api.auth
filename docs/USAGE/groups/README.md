@@ -36,7 +36,7 @@ USER -> USER_GROUP -> PROJECT_GROUP -> PROJECT
 | --- | --- | --- | --- |
 | User groups, membership, grants | `/admin/user-groups` | Live root/admin identity and full project scope | Form fields; bulk member add takes JSON |
 | Project groups and their projects | `/admin/project-groups` | Live root/admin identity and full project scope | Form fields |
-| Permission groups on a user group | `/permissions/admin/user-groups/{group_hash}/permission-groups` | See [permissions reference](../permissions/reference.md) | Form fields |
+| Permission groups on a user group | `/permissions/admin/user-groups/{group_hash}/permission-groups` | Live root/admin identity and full project scope; see [permissions reference](../permissions/reference.md) | Form fields |
 
 Endpoint tables, fields and response shapes are in [reference.md](reference.md).
 

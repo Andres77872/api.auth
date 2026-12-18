@@ -364,6 +364,14 @@ def remove_permission_group_from_project_catalog(permission_group_id: str, proje
     )
 
 
+# What a project's permission-group catalog shows. Any authenticated user may read any
+# project's catalog, so it carries no internal ids and not who added an entry.
+CATALOGED_PERMISSION_GROUP_FIELDS = (
+    "group_hash", "group_name", "group_display_name", "group_description", "group_category",
+    "catalog_purpose", "notes", "added_at",
+)
+
+
 def get_project_cataloged_permission_groups(project_id: str):
     """
     Get permission groups cataloged for a project (METADATA - for UI suggestions only).
@@ -372,7 +380,7 @@ def get_project_cataloged_permission_groups(project_id: str):
         project_id: Project ID
         
     Returns:
-        List of permission group dictionaries
+        List of permission group dictionaries with only ``CATALOGED_PERMISSION_GROUP_FIELDS``
         
     Raises:
         DatabaseError: On database operation errors
@@ -384,10 +392,11 @@ def get_project_cataloged_permission_groups(project_id: str):
             cur.callproc('sp_get_project_cataloged_permission_groups', (project_id,))
             return cur.fetchall()
     
-    return handle_db_operation(
+    rows = handle_db_operation(
         _get,
         error_context=f"get_project_cataloged_permission_groups(project_id={project_id})"
     )
+    return [{field: row.get(field) for field in CATALOGED_PERMISSION_GROUP_FIELDS} for row in rows or []]
 
 
 def get_permission_group_cataloged_projects(permission_group_id: str):

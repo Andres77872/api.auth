@@ -35,15 +35,17 @@ currently falls short. The access chain that connects users to projects is descr
 | --- | --- |
 | `sp_create_project` | `POST /projects` |
 | `sp_get_project_by_hash` | Every route with `{project_hash}`: active projects, archived included |
-| `sp_list_all_projects`, `sp_search_projects` | `GET /projects` for root |
-| `sp_get_admin_project_assignments_with_details` | `GET /projects` for admin users |
-| `sp_get_user_accessible_projects` | `GET /projects` for other callers; group-reach checks |
+| `sp_get_admin_assigned_projects` | The admin user's scope, which limits `GET /projects` for admin users |
+| `sp_get_user_accessible_projects` | The projects `GET /projects` lists for other callers; group-reach checks |
 | `sp_update_project` | `PUT /projects/{project_hash}` |
 | `sp_delete_project` | `DELETE /projects/{project_hash}` |
 | `sp_get_project_members_paginated_scoped` | `GET /projects/{project_hash}/members` |
 | `sp_get_user_groups_for_project` | `GET /projects/{project_hash}/groups` |
 | `sp_get_project_statistics` | `statistics` on details and `/stats`: project row, access counts, then per-group member counts |
 | `sp_get_project_groups_for_project` | `project_groups` on details |
+
+`GET /projects` reads its page with inline SQL in `project_page()` (`src/Util/db/db_projects.py`)
+rather than a procedure, so search, sorting and the total share one predicate.
 
 `sp_archive_project` and `sp_unarchive_project` exist but no code calls them. There is no
 ownership-transfer procedure.
@@ -94,7 +96,7 @@ The archive flag has no API writer, but it is enforced wherever a project is res
 | `sp_get_user_accessible_projects`, `sp_check_user_project_access`, `sp_get_user_groups_in_project_by_hash` | Project excluded from group reach, root included |
 | `sp_get_admin_assigned_projects` and related admin procedures | Excluded from admin assignments |
 | `v_user_project_access` | No rows, so `GET /projects/{project_hash}/members` is empty |
-| `sp_list_all_projects`, `sp_search_projects`, `sp_get_projects_in_project_group`, `sp_get_projects_for_user_group` | Excluded from listings and counts |
+| `GET /projects` (`project_page()`), `sp_get_projects_in_project_group`, `sp_get_projects_for_user_group` | Excluded from listings and counts |
 | Login and `POST /auth/switch-project` | `403` `AUTHZ_2003` |
 | Access-token validation (`reconstruct_auth_context()` in `src/Util/auth_lifecycle.py`) | `401`, refresh family revoked |
 | `sp_validate_api_key` | Key rejected |
@@ -116,10 +118,8 @@ The archive flag has no API writer, but it is enforced wherever a project is res
 
 - **No session count.** `statistics.active_sessions` is always `null`; `sp_get_project_statistics`
   reports group-based access only.
-- **Root pagination.** For root, `GET /projects` reports `pagination.total` as the page size and
-  `has_more` as `false`.
-- **Python-side paging.** For admin users and consumers `GET /projects` loads every reachable
-  project and slices in Python; `GET /projects/{project_hash}/groups` does the same.
+- **Python-side paging.** `GET /projects/{project_hash}/groups` loads every user group that reaches
+  the project and slices the page in Python.
 - **Stubs.** `PATCH /projects/{project_hash}/owner` and `/archive` always end in `501` `INT_7006`.
 - **Partial create.** The `projects` row is committed before `create_default_groups()` runs. If the
   bootstrap fails, the request fails but the project exists without its default groups.

@@ -9,7 +9,7 @@ into permissions is in [Permission resolution](../permissions/resolution.md).
 
 **Cause.** The `/roles` guard checks `manage_roles` through the caller's **role** only, live from the
 database. A grant through a user group or a direct assignment shows up in
-`GET /permissions/users/me/permissions` and opens the `/permissions` admin routes, but not `/roles`.
+`GET /permissions/users/me/permissions` and opens the `/permissions` catalog writes, but not `/roles`.
 
 **Fix.** Put `manage_roles` in a group linked to the caller's role. It is a reserved name, so root has
 to do it; see [Delegate role management to a consumer](scenarios.md#delegate-role-management-to-a-consumer).
@@ -95,12 +95,12 @@ failure (known defect).
 **Fix.** Check `GET /roles/users/{user_hash}/role` first; a `null` role on an active user whose role was
 never deleted means there is nothing to remove.
 
-### List results stop early or `pagination.total` looks wrong
+### List results stop early
 
-**Cause.** `pagination.total` is the number of items in the current page, not the overall count.
-`limit` is capped at `100`.
+**Cause.** `limit` is capped at `100`, so a longer catalog spans several pages.
 
-**Fix.** Page with `offset` until a page returns fewer than `limit` items.
+**Fix.** Page with `offset` while `pagination.has_more` is `true`; `pagination.total` counts every
+active item.
 
 ### The project role catalog did not restrict anything
 

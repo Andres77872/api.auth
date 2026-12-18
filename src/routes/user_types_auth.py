@@ -44,6 +44,7 @@ from src.Util.Models import (
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.db import validate_session, get_user_by_hash, create_root_user, create_admin_user, get_user_type, get_admin_project_assignments_with_details, update_user_type, is_root_user, is_admin_user, get_user_type_info, list_users, count_users, get_project_by_id, add_admin_to_project, remove_admin_from_project
 from src.Util.admin_scope import require_admin_scope, resolve_admin_scope, user_in_scope
+from src.Util.db.db_user_access import admin_assignments_by_user
 from src.Util.db.db_user_directory import directory_page, directory_type_counts
 from src.Util.error_handler import (
     AuthenticationError, AuthorizationError, ValidationError,
@@ -502,13 +503,15 @@ async def list_users_by_type(
         project_filter = [r["project_hash"] for r in get_admin_project_assignments_with_details(current_user.id) or []
                           if scope.allows_project(r["project_id"])]
     users, total_count = directory_page(scope, user_type=user_type, limit=limit, offset=offset, include_self=False)
+    # The project assignments of every admin on the page, in one query.
+    assignments = admin_assignments_by_user(user["id"] for user in users if user["user_type"] == "admin")
     user_list = []
     for user in users:
         item = {key: user[key] for key in ("user_hash", "username", "email", "user_type", "created_at", "is_active")}
         if user["user_type"] == "admin":
             item["assigned_projects"] = [
                 {key: row[key] for key in ("project_id", "project_hash", "project_name")}
-                for row in get_admin_project_assignments_with_details(user["id"]) or []
+                for row in assignments.get(str(user["id"]), [])
                 if scope.allows_project(row["project_id"])
             ]
         user_list.append(item)

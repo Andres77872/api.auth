@@ -24,7 +24,7 @@ from src.Util.db import (
     create_api_key,
     get_api_key_by_public_id,
     revoke_api_key_with_cache_invalidation,
-    list_user_api_keys,
+    api_key_page,
     update_api_key,
     get_user_by_hash,
     get_project_by_hash,
@@ -119,6 +119,12 @@ def _format_key_response(key_data: dict, include_token: bool = False, token: Opt
         "secret_last4": key_data.get("secret_last4"),
         "hash_algorithm": key_data.get("hash_algorithm"),
     }
+    # The list/detail stored procedures JOIN the project in; pass its public hash and name
+    # through so callers need not resolve the internal project_id. Only when present, so the
+    # create response keeps its shape.
+    for project_key in ("project_hash", "project_name"):
+        if project_key in key_data:
+            response[project_key] = key_data.get(project_key)
     if include_token and token:
         response["api_key"] = token
     return response
@@ -280,11 +286,11 @@ async def user_list_api_keys(
     request: Request,
     project_hash: Optional[str] = Query(
         None,
-        description="Keep only keys for this project hash (applied to the fetched page).",
+        description="Only keys for this project hash.",
     ),
     active_only: bool = Query(
         False,
-        description="Keep only keys with `is_active=true` (applied to the fetched page).",
+        description="Only keys with `is_active=true`.",
     ),
     limit: int = Query(50, ge=1, le=200, description="Page size (1-200)."),
     offset: int = Query(0, ge=0, description="Number of keys to skip."),
@@ -301,32 +307,26 @@ async def user_list_api_keys(
       and expired keys are included unless `active_only=true`.
     - `404` — unknown `project_hash`.
 
-    Filters are applied after the `limit`/`offset` page is fetched, so a
-    filtered page may hold fewer than `limit` keys and `total` then counts only
-    the filtered page.
+    Keys are newest first (ties broken by key id). The filters apply before the
+    `limit`/`offset` page is cut, and `total` counts every matching key.
     """
     current_user_id = current_user.get("user_id")
 
-    keys, total = list_user_api_keys(
-        owner_user_id=current_user_id,
-        limit=limit,
-        offset=offset,
-    )
-
-    # If project_hash filter provided, filter results
+    project = None
     if project_hash:
         project = handle_db_operation(
             lambda: get_project_by_hash(project_hash),
             error_context=f"project lookup for hash {mask_uuid(project_hash)}",
             not_found_message=f"Project not found: {mask_uuid(project_hash)}",
         )
-        keys = [k for k in keys if str(k.get("project_id")) == str(project.id)]
-        total = len(keys)
 
-    # If active_only filter, filter results
-    if active_only:
-        keys = [k for k in keys if k.get("is_active")]
-        total = len(keys)
+    keys, total = api_key_page(
+        owner_user_id=current_user_id,
+        project_ids=None if project is None else [project.id],
+        active_only=active_only,
+        limit=limit,
+        offset=offset,
+    )
 
     if project_hash and keys:
         request.state.audit_affected_project_id = project.id

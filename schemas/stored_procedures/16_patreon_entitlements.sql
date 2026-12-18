@@ -1553,7 +1553,7 @@ BEGIN
     FROM patreon_entitlement_history peh
     JOIN v_users u ON u.id = peh.user_id
     WHERE u.user_hash = p_user_hash
-    ORDER BY peh.observed_at DESC, peh.created_at DESC
+    ORDER BY peh.observed_at DESC, peh.created_at DESC, peh.id DESC
     LIMIT p_limit;
 END$$
 
@@ -1580,7 +1580,7 @@ BEGIN
     FROM patreon_tier_map tm
     JOIN patreon_campaigns pc ON pc.id = tm.campaign_id
     WHERE (p_active IS NULL OR tm.active = p_active)
-    ORDER BY tm.priority ASC, tm.effective_from DESC
+    ORDER BY tm.priority ASC, tm.effective_from DESC, tm.id
     LIMIT p_limit OFFSET p_offset;
 
     SELECT FOUND_ROWS() AS total_count;
@@ -1610,7 +1610,7 @@ BEGIN
            (last_error_redacted IS NOT NULL) AS has_error
     FROM patreon_sync_jobs
     WHERE (p_status IS NULL OR p_status = '' OR status = p_status)
-    ORDER BY created_at DESC
+    ORDER BY created_at DESC, id DESC
     LIMIT p_limit OFFSET p_offset;
 
     SELECT FOUND_ROWS() AS total_count;
@@ -1634,7 +1634,7 @@ BEGIN
            processed_at
     FROM patreon_webhook_deliveries
     WHERE (p_status IS NULL OR p_status = '' OR status = p_status)
-    ORDER BY received_at DESC
+    ORDER BY received_at DESC, id DESC
     LIMIT p_limit OFFSET p_offset;
 
     SELECT FOUND_ROWS() AS total_count;

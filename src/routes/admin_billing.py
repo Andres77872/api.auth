@@ -220,6 +220,7 @@ def _group_in_scope(group: Mapping[str, Any], scope: AdminScope) -> bool:
     to it is one of its assigned projects; a group with no projects only when the admin
     created it. A group shared with a project the admin does not administer is out of
     scope, so one project's admin cannot change the plans or Stripe account of another's.
+    The list and the metrics apply the same rule in SQL (``db_billing._owned_groups_predicate``).
     """
 
     if scope.is_root:
@@ -240,63 +241,6 @@ def _require_scoped_group(group_hash: str, scope: AdminScope) -> dict[str, Any]:
             error_code=ErrorCode.ACCESS_DENIED,
         )
     return group
-
-
-def _scoped_groups(scope: AdminScope, *, search: str | None) -> list[dict[str, Any]]:
-    """Every billing group matching ``search`` that ``scope`` fully owns, newest first."""
-
-    page_size = 500
-    rows: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        page, total = handle_db_operation(
-            lambda: db_billing.list_billing_groups(search=search, limit=page_size, offset=offset),
-            error_context="list billing groups",
-            default_return=([], 0),
-        )
-        rows.extend(page)
-        offset += page_size
-        if len(page) < page_size or offset >= total:
-            break
-    return [row for row in rows if _group_in_scope(row, scope)]
-
-
-def _scoped_metrics(groups: list[Mapping[str, Any]]) -> BillingAdminMetrics:
-    """``sp_billing_admin_metrics`` restricted to ``groups`` (same counting rules)."""
-
-    counts: dict[str, int] = {}
-
-    def bump(name: str, amount: int = 1) -> None:
-        counts[name] = counts.get(name, 0) + amount
-
-    for group in groups:
-        bump("groups_total")
-        status = str(group.get("status") or "")
-        credential_status = str(group.get("credential_status") or "")
-        if status in {"active", "suspended", "archived"}:
-            bump(f"groups_{status}")
-        if credential_status in {"active", "absent", "rotating", "revoked"}:
-            bump(f"credentials_{credential_status}")
-        has_webhook_secret = bool(group.get("has_webhook_secret"))
-        if credential_status == "active" and has_webhook_secret:
-            bump("groups_with_webhook_secret")
-        if status == "active" and credential_status == "active" and bool(group.get("webhooks_enabled")) and not has_webhook_secret:
-            bump("webhook_secret_missing_active_groups")
-        bump("projects_mapped", len(_group_projects(group)))
-        catalog = handle_db_operation(
-            lambda: db_billing.list_catalog_for_group(billing_group_id=group["id"], include_archived=True),
-            error_context="list billing group catalog",
-        ) or []
-        for item in catalog:
-            provisioning_status = str(item.get("provisioning_status") or "")
-            if provisioning_status in {"active", "pending", "failed", "archived"}:
-                bump(f"catalog_{provisioning_status}")
-            if provisioning_status != "archived":
-                if item.get("item_type") == "subscription_plan":
-                    bump("subscription_plans")
-                elif item.get("item_type") == "credit_package":
-                    bump("credit_packages")
-    return BillingAdminMetrics(**counts)
 
 
 def _require_catalog_item(catalog_item_hash: str, *, group: Mapping[str, Any]) -> dict[str, Any]:
@@ -490,7 +434,11 @@ def _readiness_for_group(group: Mapping[str, Any]) -> BillingGroupReadiness:
 async def list_groups(
     limit: int = Query(50, ge=1, le=1000, description="Page size (1-1000)."),
     offset: int = Query(0, ge=0, description="Number of groups to skip."),
-    search: str = Query(None, description="Substring to match against the group name or `group_hash`."),
+    search: str = Query(
+        None,
+        max_length=255,  # the procedure's parameter; a longer search was a database error
+        description="Substring to match against the group name or `group_hash` (up to 255 characters).",
+    ),
     scope: AdminScope = Depends(require_billing_scope),
 ) -> ListBillingGroupsResponse:
     """List billing groups, newest first, with optional search and offset pagination.
@@ -500,22 +448,28 @@ async def list_groups(
     consumers get `403` whatever their global role grants. Root sees every group. Admin
     users see only the groups they fully own: every active project attached to the group
     is one of their assigned projects, or the group has no projects and they created it.
+    That rule is applied in SQL before paging, so `pagination.total` counts exactly those
+    groups. Ties on `created_at` are broken by group, so pages never overlap.
 
     **Responses:**
     - `200`: `billing_groups` plus `pagination`. Each row carries the same group fields as
       `GET /admin/billing/{group_hash}`, including the five capability flags,
       `has_webhook_secret`, `catalog_sync_status`, and `last_catalog_synced_at`.
-    - A database failure returns an empty list instead of an error.
+    - `500` with a database error code (`DB_60xx`) when the database fails; a failure is never
+      presented as an empty list.
     """
     if scope.is_root:
         rows, total = handle_db_operation(
             lambda: db_billing.list_billing_groups(search=search, limit=limit, offset=offset),
             error_context="list billing groups",
-            default_return=([], 0),
         )
     else:
-        owned = _scoped_groups(scope, search=search)
-        rows, total = owned[offset:offset + limit], len(owned)
+        rows, total = handle_db_operation(
+            lambda: db_billing.list_owned_billing_groups(
+                owner_id=scope.user_id, project_ids=scope.project_ids, search=search, limit=limit, offset=offset,
+            ),
+            error_context="list billing groups",
+        )
     return ListBillingGroupsResponse(
         success=True,
         billing_groups=[_group_info(r) for r in rows],
@@ -575,26 +529,27 @@ async def get_metrics(scope: AdminScope = Depends(require_billing_scope)) -> Bil
     """Return aggregate billing counts for the admin dashboard.
 
     Counts cover groups by status, credential states, catalog items by type and provisioning
-    state, mapped projects, and webhook-secret coverage. No secrets or per-user data.
+    state, mapped projects, webhook-secret coverage, and `catalog_sync_issue_groups`: groups
+    not archived whose catalog drifted from Stripe or failed its last sync
+    (`catalog_sync_status` `drift` or `error`). No secrets or per-user data.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or `access_token` cookie)
     of a root or admin user whose session has the `admin` or `manage_billing` permission;
     consumers get `403`. Root gets platform-wide counts; admin users get counts over the
     groups they fully own (the groups `GET /admin/billing` lists for them).
 
-    **Responses:** `200` with `metrics`. A database failure returns all-zero counts instead of
-    an error.
+    **Responses:** `200` with `metrics`; `500` with a database error code (`DB_60xx`) when the
+    database fails, never all-zero counts.
     \f
     Registered before ``/{group_hash}`` so the literal ``metrics`` path is not captured as a
-    group hash. Counts only — agnostic of product meaning, no secrets.
+    group hash. Counts only — agnostic of product meaning, no secrets. One query for root
+    and admins alike.
     """
 
-    if not scope.is_root:
-        return BillingAdminMetricsResponse(success=True, metrics=_scoped_metrics(_scoped_groups(scope, search=None)))
+    owner_id = None if scope.is_root else scope.user_id
     row = handle_db_operation(
-        lambda: db_billing.get_billing_admin_metrics(),
+        lambda: db_billing.billing_metrics(owner_id=owner_id, project_ids=scope.project_ids),
         error_context="get billing admin metrics",
-        default_return={},
     )
     return BillingAdminMetricsResponse(success=True, metrics=BillingAdminMetrics(**(row or {})))
 
@@ -626,12 +581,10 @@ async def get_group(group_hash: _GroupHash, scope: AdminScope = Depends(require_
     projects = handle_db_operation(
         lambda: db_billing.list_billing_group_projects(billing_group_id=group["id"]),
         error_context="list billing group projects",
-        default_return=[],
     )
     catalog = handle_db_operation(
         lambda: db_billing.list_catalog_for_group(billing_group_id=group["id"], include_archived=True),
         error_context="list billing group catalog",
-        default_return=[],
     )
     return BillingGroupDetailsResponse(
         success=True,
@@ -825,14 +778,13 @@ async def list_group_projects(group_hash: _GroupHash, scope: AdminScope = Depend
     attached is one of their assigned projects, or an empty group they created); other
     groups return `403`.
 
-    **Responses:** `200` with `projects`; detached projects are omitted. A database failure
-    returns an empty list.
+    **Responses:** `200` with `projects`; detached projects are omitted. `500` with a database
+    error code (`DB_60xx`) when the database fails.
     """
     group = _require_scoped_group(group_hash, scope)
     projects = handle_db_operation(
         lambda: db_billing.list_billing_group_projects(billing_group_id=group["id"]),
         error_context="list billing group projects",
-        default_return=[],
     )
     return BillingGroupProjectsResponse(success=True, projects=[_project_info(p) for p in projects])
 
@@ -1195,8 +1147,8 @@ async def list_catalog(
     groups return `403`.
 
     **Responses:** `200` with `catalog`. Items carry a Stripe price fingerprint, never raw
-    Stripe ids; `features` and `metadata` are returned as stored. A database failure returns an
-    empty list.
+    Stripe ids; `features` and `metadata` are returned as stored. `500` with a database error
+    code (`DB_60xx`) when the database fails.
     """
     group = _require_scoped_group(group_hash, scope)
     rows = handle_db_operation(
@@ -1204,7 +1156,6 @@ async def list_catalog(
             billing_group_id=group["id"], item_type=item_type, include_archived=include_archived
         ),
         error_context="list catalog",
-        default_return=[],
     )
     return CatalogListResponse(success=True, catalog=[_catalog_info(r) for r in rows])
 

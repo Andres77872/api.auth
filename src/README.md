@@ -114,7 +114,7 @@ The [error reference](/documentation/USAGE/errors.md) lists every code.
 
 ## Route Modules
 
-API version `3.0.0` registers 242 method/path operations across 27 modules in
+API version `3.0.0` registers 246 method/path operations across 27 modules in
 `src/routes`, each under one tag:
 
 | Module | Tag | Operations | Surface |
@@ -128,8 +128,8 @@ API version `3.0.0` registers 242 method/path operations across 27 modules in
 | `user_types_auth.py` | User Type Management | 10 | Root/admin user-type workflows |
 | `projects.py` | Project Management | 11 | Project CRUD and read views |
 | `admin_user_groups.py` | Admin - User Groups | 13 | User groups, membership, and project-group access links |
-| `admin_project_groups.py` | Admin - Project Groups | 7 | Project groups and project membership |
-| `global_roles.py` | Global Role System | 28 | Roles, permission groups, permissions, catalogs |
+| `admin_project_groups.py` | Admin - Project Groups | 8 | Project groups, project membership and granted user groups |
+| `global_roles.py` | Global Role System | 31 | Roles, permission groups, permissions, catalogs |
 | `permission_assignments.py` | Permission Assignments | 17 | Direct and user-group assignments and lookups |
 | `admin_billing.py` | Admin - Billing | 22 | Billing groups, credentials, catalog, metrics |
 | `internal_billing.py` | Billing Internal | 6 | Billing S2S facts, catalog, Checkout, Portal, resync |

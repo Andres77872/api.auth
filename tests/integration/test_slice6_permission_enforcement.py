@@ -112,10 +112,6 @@ async def test_root_can_list_users(client, fake_redis, patched_db_connection,
         patch("src.routes.users.is_root_user", return_value=True),
         patch("src.Util.db.get_user_type", return_value="root"),
         patch("src.routes.users.directory_page", return_value=([], 0)),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[]),
-        patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
-        patch("src.routes.users.get_user_permissions", return_value=[]),
-        patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
     ):
         response = await client.get(
             "/users/list?page=1&per_page=10",

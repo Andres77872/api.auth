@@ -66,12 +66,8 @@ curl "http://localhost:8000/users/api-keys?limit=50&offset=0" \
 ```
 
 Returns `data.keys`, `data.total`, `data.limit`, `data.offset`. Revoked and expired keys are
-included.
-
-> [!WARNING]
-> `project_hash` and `active_only` are applied to the page after `limit`/`offset`, and `total`
-> then counts only that filtered page. To see every key of one project, page through the
-> unfiltered list and filter on the client.
+included unless `active_only=true`. `project_hash` and `active_only` filter before the page is cut,
+and `total` counts every matching key.
 
 ### Get one key
 

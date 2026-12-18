@@ -783,6 +783,10 @@ def _catalog_control(code):
         row = db_email_templates.get_active_template(code)
     except Exception:
         raise EmailTemplateLookupError("Email template state unavailable") from None
+    return _checked_control(code, row)
+
+
+def _checked_control(code, row):
     if not row:
         raise EmailTemplateError("Missing email template control")
     if (row.get("template_code") != code or row.get("is_enabled") not in (True, False, 0, 1)
@@ -795,11 +799,37 @@ def _catalog_control(code):
     return row
 
 
-def resolve_template(template_code: str, *, allow_disabled: bool = False) -> TransactionalEmailTemplate:
+def load_template_controls() -> dict[str, Mapping[str, Any]]:
+    """Every catalog row with its active version, by code, in one read.
+
+    Pass a code's row (or ``None`` when it has none) to ``resolve_template`` as ``control``
+    to resolve many codes without reading the catalog once per code.
+    """
+
+    from src.Util.db import db_email_templates
+
+    try:
+        rows = db_email_templates.list_active_templates_with_bodies()
+    except Exception:
+        raise EmailTemplateLookupError("Email template state unavailable") from None
+    return {str(row.get("template_code") or "").strip().lower(): row for row in rows or []}
+
+
+_READ_CONTROL: Any = object()
+
+
+def resolve_template(
+    template_code: str, *, allow_disabled: bool = False, control: Mapping[str, Any] | None = _READ_CONTROL,
+) -> TransactionalEmailTemplate:
+    """The code's active template, checked as for delivery.
+
+    ``control`` is the code's row from ``load_template_controls``; when omitted it is read.
+    """
+
     from src.Util.email.action_contract import validate_layout
 
     code = str(template_code or "").strip().lower()
-    row = _catalog_control(code)
+    row = _catalog_control(code) if control is _READ_CONTROL else _checked_control(code, control)
     if not row["is_enabled"] and not allow_disabled:
         raise EmailTemplateDisabled("Email template disabled")
     template = _template_from_row(code, row)

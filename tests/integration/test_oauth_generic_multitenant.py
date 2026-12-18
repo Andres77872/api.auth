@@ -204,6 +204,28 @@ async def test_full_login_through_a_non_google_provider_with_auto_provisioning(c
 
 
 @pytest.mark.asyncio
+async def test_oauth_sign_in_row_belongs_to_the_project_it_entered(client, db_patcher, integration_env):
+    """A project's activity feed filters on affected_project_id; the sign-in row must carry it."""
+    with db_patcher(extra_patches=["assign_user_to_group"]) as db:
+        db["get_user_by_external_account"].return_value = None
+        db["create_consumer_user_from_external_account"].return_value = _user("usr-new")
+        db["get_user_accessible_projects"].return_value = [_project(PROJECT_A)]
+        db["get_project_by_hash"].return_value = _project(PROJECT_A)
+        db["get_user_groups_for_user"].return_value = []
+
+        init = await _init(client, "sk_a.secret", "https://a.example")
+        start = await _start(client, init.json()["init_token"], "https://a.example/cb")
+        callback = await client.get("/auth/oauth/callback", params={"code": "alice", "state": _state(start)})
+
+    assert callback.status_code == 200, callback.text
+    rows = [c.kwargs for c in integration_env["activity"].log_activity.call_args_list
+            if c.kwargs.get("activity_type") == "oauth_login_succeeded"]
+    assert len(rows) == 1
+    assert rows[0]["user_id"] == "usr-new"
+    assert rows[0]["project_id"] == rows[0]["affected_project_id"] == f"id-{PROJECT_A}"
+
+
+@pytest.mark.asyncio
 async def test_providers_listing_is_scoped_to_the_credentials_project(client):
     listing = await client.get("/auth/oauth/providers", headers={"X-API-Key": "sk_b.secret"})
     assert listing.status_code == 200

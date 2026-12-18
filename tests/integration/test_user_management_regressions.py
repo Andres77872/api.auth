@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.Util.bulk_operations import BulkOperations
+from src.Util.db.db_user_access import UserAccess
 from tests.integration.admin_scope_support import (
     ACCESSIBLE, ADMIN, AUTH, CONSUMER_ADMIN, MEMBER_A, MEMBER_B, PROJECT_A, PROJECT_B, ROOT, USERS,
     directory, router_client, session_for,
@@ -38,10 +39,8 @@ def _accessible(user_id, *_args, **_kwargs):
 
 
 def _root_reaches_every_project():
-    return [
-        (f"{module}.get_user_accessible_projects", MagicMock(side_effect=_accessible))
-        for module in ("src.Util.db", USERS_ROUTES)
-    ]
+    # user_in_scope reads it through the package; the users routes read projects in batch.
+    return [("src.Util.db.get_user_accessible_projects", MagicMock(side_effect=_accessible))]
 
 
 @contextmanager
@@ -148,7 +147,7 @@ async def test_admin_cannot_read_rename_or_deactivate_a_root_user():
 async def test_admin_user_list_and_search_leave_out_root_users():
     rows = [vars(u) for u in (ADMIN, MEMBER_A)]
     query = MagicMock(return_value=(rows, len(rows)))
-    extra = [(f"{USERS_ROUTES}.directory_page", query), (f"{USERS_ROUTES}.get_user_type_info", MagicMock(return_value={}))]
+    extra = [(f"{USERS_ROUTES}.directory_page", query)]
     with directory(session_for(ADMIN), extra=extra):
         async with router_client(USERS_ROUTES) as client:
             listed = await client.get("/users/list", headers=AUTH)
@@ -247,11 +246,13 @@ async def test_root_bulk_delete_preserves_protections_and_reports_revocation_fai
 
 @pytest.mark.asyncio
 async def test_profile_projects_carry_the_callers_permissions():
-    extra = [
-        (f"{USERS_ROUTES}.get_user_type_info", MagicMock(return_value={"user_type": "consumer"})),
-        (f"{USERS_ROUTES}.get_user_groups_for_user", MagicMock(return_value=[])),
-        (f"{USERS_ROUTES}.get_user_permissions", MagicMock(return_value=["read", "write"])),
-    ]
+    access = UserAccess(
+        type_info={"user_type": "consumer"}, groups=[],
+        projects=[{"id": PROJECT_A.id, "project_hash": PROJECT_A.project_hash, "project_name": PROJECT_A.project_name,
+                   "project_description": PROJECT_A.project_description}],
+        permissions=["read", "write"],
+    )
+    extra = [(f"{USERS_ROUTES}.read_user_access", MagicMock(return_value=access))]
     with directory(session_for(MEMBER_A), extra=extra):
         async with router_client(USERS_ROUTES) as client:
             response = await client.get("/users/profile", headers=AUTH)

@@ -512,6 +512,22 @@ async def test_import_validates_identity_and_public_flow_before_writing(pilot):
     pilot.catalog.save_published_client.assert_not_called()
 
 
+@pytest.mark.parametrize("size", [100, 101, 117, 255, 256])
+async def test_published_client_url_is_never_truncated(pilot, size):
+    pilot.app.dependency_overrides[admin.require_oauth_root] = lambda: pilot.user
+    identifier = "https://client.example/".ljust(size, "x")
+    data = document_request(["external"], client_id=identifier)
+    pilot.catalog.save_published_client.return_value = {"id": identifier}
+    response = await pilot.http.post("/admin/mcp/clients", json=data)
+    if size > 255:
+        assert response.status_code == 422
+        pilot.catalog.save_published_client.assert_not_called()
+    else:
+        assert response.status_code == 201
+        saved = pilot.catalog.save_published_client.call_args.args[0]
+        assert saved.document.client_id == saved.client_metadata_url == identifier
+
+
 @pytest.mark.real_db
 async def test_one_published_client_across_public_and_private_resources(pilot, real_db_conn, monkeypatch):
     from urllib.parse import quote
@@ -1032,6 +1048,51 @@ async def test_refresh_concurrency_closes_the_shared_grant_on_reuse(pilot):
     assert sorted(r.status_code for r in replies) == [200, 400]
     renewed = next(r for r in replies if r.status_code == 200)
     assert (await call_tool(pilot.http, renewed.json()["access_token"])).status_code == 401
+
+
+async def test_hosted_exchanges_share_only_the_verified_user_and_client_budget(pilot):
+    http = pilot.http
+    limit = pilot.issuer.limiter.policy.start_limit
+    token = await issue(pilot, scope=f"{PROJECT_SCOPE} {OFFLINE_SCOPE}")
+    data = {"client_id": "codex-cli", "grant_type": "refresh_token", "resource": RESOURCE}
+    for _ in range(limit - 1):
+        response = await http.post("/oauth/token", data=data | {"refresh_token": token["refresh_token"]})
+        assert response.status_code == 200
+        token = response.json()
+    over = await http.post("/oauth/token", data=data | {"refresh_token": token["refresh_token"]})
+    assert over.status_code == 429 and int(over.headers["retry-after"]) > 0
+    assert over.json()["error"] == "temporarily_unavailable"
+    # A fresh code for another resource cannot reset this client's counter.
+    code = await approved(http, resource=pilot.resources["external"].audience, scope=ACCESS_SCOPE)
+    assert (await http.post("/oauth/token", data=code)).status_code == 429
+    assert pilot.issuer.read("code", code["code"]) is not None
+    # Same proxy, different application. Revocation also has its own budget.
+    assert (await issue(pilot, client_id="other"))["access_token"]
+    revoked = await http.post("/oauth/revoke", data={"client_id": "codex-cli", "token": token["access_token"]})
+    assert revoked.status_code == 200
+    pilot.user.user_hash = "user-b"
+    pilot.user.id = "3"
+    project = SimpleNamespace(id="2", project_hash="project-a", project_name="Project A")
+    session = auth_lifecycle.issue_project_token_pair(user=pilot.user, project=project)
+    http.cookies.set("access_token", session.access_token)
+    assert (await issue(pilot))["access_token"]
+
+
+@pytest.mark.parametrize("action", ["token", "revoke"])
+async def test_failed_oauth_credentials_block_before_lookup_and_are_isolated_by_peer(pilot, action):
+    path = "/oauth/" + action
+    data = {"client_id": "codex-cli", "token": "invalid", "grant_type": "refresh_token",
+            "refresh_token": "invalid", "resource": RESOURCE}
+    expected = 400 if action == "token" else 200
+    for _ in range(pilot.issuer.limiter.policy.start_limit):
+        assert (await pilot.http.post(path, data=data)).status_code == expected
+    pilot.catalog.client.reset_mock()
+    blocked = await pilot.http.post(path, data=data, headers={"X-Forwarded-For": "203.0.113.5"})
+    assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) > 0
+    pilot.catalog.client.assert_not_called()
+    transport = httpx.ASGITransport(app=pilot.app, client=("203.0.113.5", 51001))
+    async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as other:
+        assert (await other.post(path, data=data)).status_code == expected
 
 
 async def test_default_scope_and_multiple_project_login_boundaries(pilot):

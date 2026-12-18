@@ -11,6 +11,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from src.Util.db.db_user_access import UserAccess
 from tests.integration.conftest import make_session_payload, create_test_session
 
 
@@ -30,6 +31,26 @@ def _make_session(user_type="consumer", user_id="1", user_hash="usr-test-001",
     s.session_length = 259200
     s.username = "testuser"
     return s
+
+
+GROUP = {"id": "1", "group_hash": "grp-001", "group_name": "Test Group", "group_description": "A group",
+         "assigned_at": None, "assigned_by": None}
+PROJECT = {"id": "1", "project_hash": "prj-001", "project_name": "Test Project",
+           "project_description": "A test project"}
+
+
+def _access(**overrides):
+    """What read_user_access returns for a consumer in one group that reaches one project."""
+    values = {
+        "type_info": {"user_type": "consumer", "capabilities": []},
+        "groups": [GROUP],
+        "projects": [PROJECT],
+        "permissions": [],
+        "group_projects": {"1": ["1"]},
+        "project_groups": {"1": [GROUP]},
+    }
+    values.update(overrides)
+    return UserAccess(**values)
 
 
 def _make_user(user_type="consumer", user_id="1", user_hash="usr-test-001",
@@ -55,40 +76,13 @@ async def test_get_user_profile_returns_200(client, fake_redis, patched_db_conne
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
     user = _make_user()
-    group = MagicMock()
-    group.id = "1"
-    group.group_hash = "grp-001"
-    group.group_name = "Test Group"
-    group.group_description = "A group"
-
-    project = MagicMock()
-    project.id = "1"
-    project.project_hash = "prj-001"
-    project.project_name = "Test Project"
-    project.project_description = "A test project"
-
-    membership = MagicMock()
-    membership.joined_at = None
-    membership.is_active = True
-    membership.assigned_at = None
-    membership.assigned_by = None
-
-    type_info = {
-        "role_name": None,
-        "role_hash": None,
-        "role_description": None,
-        "permissions": [],
-    }
+    access = MagicMock(return_value=_access())
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
         patch("src.Util.decorators.get_user_by_hash", return_value=user),
         patch("src.routes.users.get_user_by_hash", return_value=user),
-        patch("src.routes.users.get_user_type_info", return_value=type_info),
-        patch("src.routes.users.get_user_groups_for_user", return_value=[group]),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[project]),
-        patch("src.routes.users.get_user_group_membership", return_value=membership),
-        patch("src.routes.users.get_user_permissions", return_value=[]),
+        patch("src.routes.users.read_user_access", access),
     ):
         response = await client.get(
             "/users/profile",
@@ -104,6 +98,7 @@ async def test_get_user_profile_returns_200(client, fake_redis, patched_db_conne
     assert [g["group_hash"] for g in data["groups"]] == ["grp-001"]
     assert [p["project_hash"] for p in data["projects"]] == ["prj-001"]
     assert "password" not in response.text.lower()
+    access.assert_called_once_with(user)
 
 
 @pytest.mark.asyncio
@@ -117,42 +112,13 @@ async def test_get_access_summary_returns_200(client, fake_redis, patched_db_con
     create_test_session(fake_redis, token, make_session_payload(access_token=token))
 
     user = _make_user()
-    group = MagicMock()
-    group.id = "1"
-    group.group_hash = "grp-001"
-    group.group_name = "Test Group"
-    group.group_description = "A group"
-
-    project = MagicMock()
-    project.id = "1"
-    project.project_hash = "prj-001"
-    project.project_name = "Test Project"
-    project.project_description = "A test project"
-
-    membership = MagicMock()
-    membership.joined_at = None
-    membership.is_active = True
-    membership.assigned_at = None
-    membership.assigned_by = None
-
-    type_info = {
-        "role_name": None,
-        "role_hash": None,
-        "role_description": None,
-        "permissions": [],
-    }
+    access = MagicMock(return_value=_access())
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
         patch("src.Util.decorators.get_user_by_hash", return_value=user),
         patch("src.routes.users.get_user_by_hash", return_value=user),
-        patch("src.routes.users.get_user_type_info", return_value=type_info),
-        patch("src.routes.users.get_user_groups_for_user", return_value=[group]),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[project]),
-        patch("src.routes.users.get_user_group_membership", return_value=membership),
-        patch("src.routes.users.get_user_permissions", return_value=[]),
-        patch("src.routes.users.get_projects_for_user_group", return_value=[project]),
-        patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
+        patch("src.routes.users.read_user_access", access),
     ):
         response = await client.get(
             "/users/access-summary",
@@ -168,3 +134,7 @@ async def test_get_access_summary_returns_200(client, fake_redis, patched_db_con
     assert [p["project_hash"] for p in summary["accessible_projects"]] == ["prj-001"]
     assert summary["current_session"]["project_hash"] == "prj-test-001"
     assert summary["summary"] == {"total_groups": 1, "total_projects": 1, "is_admin": False}
+    assert summary["accessible_projects"][0]["access_groups"] == [
+        {"group_hash": "grp-001", "group_name": "Test Group", "permissions": []},
+    ]
+    access.assert_called_once_with(user, group_projects=True, project_groups=True)

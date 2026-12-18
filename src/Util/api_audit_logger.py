@@ -703,13 +703,16 @@ class APIAuditLogger:
         request_metadata: Optional[Dict] = None,
         affected_project_id: Optional[str] = None,
         api_key_actor: Optional[Dict] = None,
+        duration_ms: Optional[int] = None,
     ) -> bool:
         """
         Update audit log with response details (called in background).
-        
+
         Args:
             All response details
-            
+            duration_ms: Time the middleware measured for the request. The stored
+                timestamps are whole seconds, so the database cannot derive it.
+
         Returns:
             True if logged successfully, False otherwise
         """
@@ -758,8 +761,15 @@ class APIAuditLogger:
                     json.dumps(tags) if tags else None,
                     security_event
                 ))
+                if duration_ms is not None:
+                    # After the call: a database that still has the previous procedure
+                    # writes a whole-second duration there, and this replaces it.
+                    cursor.execute(
+                        "UPDATE api_audit_log SET duration_ms = %s WHERE id = %s",
+                        (max(0, int(duration_ms)), audit_id),
+                    )
                 conn.commit()
-            
+
             logger.debug(f"Successfully logged API response: {audit_id}")
             return True
             

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 from cryptography.fernet import Fernet
 
+from src.Util.admin_scope import AdminScope
 from src.Util.oauth.admin_models import OAUTH_DTO_FORBIDDEN_FIELD_NAMES
 from src.Util.oauth import admin_models
 
@@ -31,6 +32,8 @@ class FakeOAuthDB:
         self.bindings: dict[tuple[str, str], dict] = {}
         self.urls: dict[str, list[dict]] = {}
         self.credential_calls: list[dict] = []
+        self.connection_list_calls: list[dict] = []
+        self.url_reads: list[list[str]] = []
         self.catalog = {
             "google": {"provider_type": "google", "display_name": "Google", "protocol": "oidc", "status": "enabled",
                        "login_enabled": True, "link_enabled": True, "tenant_endpoints_allowed": False,
@@ -92,9 +95,14 @@ class FakeOAuthDB:
         row = self._row(id)
         return {"id": id, "credential_status": row["credential_status"], **row.get("_operational", {})}
 
-    def list_connections(self, **kwargs):
+    def list_connections(self, *, provider_type=None, status=None, search=None, limit=50, offset=0,
+                         owner_project_ids=None):
+        """A page and the total; with ``owner_project_ids``, shared connections and those owned by one of them."""
+        self.connection_list_calls.append({"limit": limit, "offset": offset, "owner_project_ids": owner_project_ids})
         rows = list(self.connections.values())
-        return rows, len(rows)
+        if owner_project_ids is not None:
+            rows = [row for row in rows if not row.get("owner_project_id") or row["owner_project_id"] in owner_project_ids]
+        return rows[offset:offset + limit], len(rows)
 
     def delete_connection(self, *, id, deleted_by):
         return {"outcome": "deleted"}
@@ -153,6 +161,11 @@ class FakeOAuthDB:
     def list_binding_urls(self, *, binding_id):
         return list(self.urls.get(binding_id, []))
 
+    def list_binding_urls_for_bindings(self, *, binding_ids):
+        ids = sorted({str(binding_id) for binding_id in binding_ids})
+        self.url_reads.append(ids)
+        return {binding_id: list(self.urls.get(binding_id, [])) for binding_id in ids}
+
 @pytest.fixture
 def oauth_db():
     return FakeOAuthDB()
@@ -176,6 +189,9 @@ def _as(oauth_db, *, root: bool, permissions=("admin",), project_access=True):
         # A non-root caller here is an admin user; consumers are covered in test_admin_scope_oauth.py.
         stack.enter_context(patch(f"{target}.is_admin_user", return_value=not root))
         stack.enter_context(patch(f"{target}.check_admin_multi_project_access", return_value=project_access))
+        stack.enter_context(patch(f"{target}.resolve_admin_scope", return_value=AdminScope(
+            "usr-admin", "root" if root else "admin", frozenset({PROJECT.id} if project_access and not root else ()),
+        )))
         stack.enter_context(patch(f"{target}.get_project_by_hash", lambda project_hash: PROJECT if project_hash == "ph-1" else None))
         stack.enter_context(patch(f"{target}.get_user_group_by_hash", lambda group_hash: GROUP if group_hash == "ugh-1" else None))
         stack.enter_context(patch(f"{target}.db_oauth_connections", oauth_db))
@@ -437,6 +453,36 @@ async def test_binding_becomes_ready_once_urls_are_added_and_it_is_enabled(clien
         readiness = await client.get("/admin/oauth/projects/ph-1/readiness", headers=AUTH)
     provider = readiness.json()["providers"][0]
     assert provider["ready"] is True and all(check["ok"] for check in provider["checks"])
+
+
+@pytest.mark.asyncio
+async def test_binding_lists_read_urls_and_settings_once_per_request(client, oauth_db):
+    from src.routes import admin_oauth
+
+    with _as(oauth_db, root=True):
+        connection_hash = await _active_connection(client)
+        base = "/admin/oauth/projects/ph-1/bindings"
+        for key in ("google", "google-2", "google-3"):
+            await client.put(f"{base}/{key}", headers=AUTH, json={"connection_hash": connection_hash, "enabled": True})
+        await client.post(f"{base}/google/urls", headers=AUTH, json={"kind": "redirect_uri", "url": "https://bff.example/cb"})
+        oauth_db.url_reads.clear()
+        with patch.object(admin_oauth, "load_oauth_settings", wraps=admin_oauth.load_oauth_settings) as settings:
+            by_project = await client.get(base, headers=AUTH)
+            loads_by_project = settings.call_count
+            by_connection = await client.get(f"/admin/oauth/connections/{connection_hash}/bindings", headers=AUTH)
+            loads_by_connection = settings.call_count - loads_by_project
+            readiness = await client.get("/admin/oauth/projects/ph-1/readiness", headers=AUTH)
+            loads_by_readiness = settings.call_count - loads_by_project - loads_by_connection
+
+    assert by_project.status_code == by_connection.status_code == readiness.status_code == 200
+    ids = sorted(row["binding_id"] for row in oauth_db.bindings.values())
+    assert len(ids) == 3
+    assert oauth_db.url_reads == [ids, ids], "one URL query per list, not one per binding"
+    assert (loads_by_project, loads_by_connection, loads_by_readiness) == (1, 1, 1)
+    urls = {binding["connection_key"]: binding["urls"] for binding in by_project.json()["bindings"]}
+    assert [url["url"] for url in urls["google"]] == ["https://bff.example/cb"] and urls["google-3"] == []
+    assert by_connection.json()["bindings"] == by_project.json()["bindings"]
+    assert len(readiness.json()["providers"]) == 3 and readiness.json()["oauth_enabled"] is True
 
 
 @pytest.mark.asyncio

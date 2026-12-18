@@ -1,10 +1,16 @@
 """User directory reads with one authorization predicate for rows and totals."""
 
+import logging
+
 from pymysql.cursors import DictCursor
 
 from src.Util.admin_group_scope import PROJECT_FOOTPRINT, USER_FOOTPRINT
 from src.Util.admin_scope import AdminScope, require_admin_scope
+from src.Util.db.db_group_projects import NO_USER_GROUP_PROJECT, read_user_group_projects, scope_visibility
 from src.Util.db_config import get_connection
+from src.Util.text_search import words_predicate
+
+logger = logging.getLogger(__name__)
 
 
 _MEMBERSHIP = """
@@ -18,6 +24,17 @@ _PROJECT_LINKS = _MEMBERSHIP + """
     JOIN projects p ON p.id = pm.project_id AND p.is_active = 1 AND COALESCE(p.archived, 0) = 0
 """
 _USER_FIELDS = "u.id, u.user_hash, u.username, u.email, u.user_type, u.created_at, u.last_login, u.is_active"
+# A user search needs every word in one of these (`email` is the activated primary address).
+USER_SEARCH_COLUMNS = ("u.username", "u.email", "u.user_hash")
+
+
+def _group_projects(cursor, scope, group_ids):
+    """`scope_project` and `default_role` per group; display only, so a failure leaves them out."""
+    try:
+        return read_user_group_projects(cursor, group_ids, scope_visibility(scope))
+    except Exception:
+        logger.warning("Group project lookup failed; listing users without scope_project", exc_info=True)
+        return {}
 
 
 def _group_visibility(scope):
@@ -51,9 +68,10 @@ def user_directory_filter(scope, *, search=None, user_type=None, group_filter=No
     if user_type:
         conditions.append("u.user_type = %s")
         params.append(user_type)
-    if search:
-        conditions.append("(u.username LIKE %s OR u.email LIKE %s)")
-        params.extend([f"%{search}%", f"%{search}%"])
+    search_sql, search_params = words_predicate(USER_SEARCH_COLUMNS, search)
+    if search_sql:
+        conditions.append(search_sql)
+        params.extend(search_params)
     if project_filter:
         conditions.append(f"EXISTS (SELECT 1 {reachable} AND (p.project_hash = %s OR p.project_name = %s))")
         params.extend([*project_args, project_filter, project_filter])
@@ -96,10 +114,13 @@ def directory_page(scope: AdminScope, *, limit, offset=0, sort_by="username", so
             return rows, total
         if groups:
             visible, group_args = _group_visibility(scope)
-            cursor.execute(f"SELECT m.user_id, g.group_hash, g.group_name, g.group_description, m.assigned_at"
-                           f" {_MEMBERSHIP} WHERE m.is_active = 1 AND m.user_id IN %s AND {visible}"
+            cursor.execute(f"SELECT m.user_id, g.id AS group_id, g.group_hash, g.group_name, g.group_description,"
+                           f" m.assigned_at {_MEMBERSHIP} WHERE m.is_active = 1 AND m.user_id IN %s AND {visible}"
                            " ORDER BY g.group_name, g.id", [tuple(by_id), *group_args])
-            for group in cursor.fetchall():
+            memberships = list(cursor.fetchall())
+            group_projects = _group_projects(cursor, scope, [group["group_id"] for group in memberships])
+            for group in memberships:
+                group.update(group_projects.get(str(group.pop("group_id")), NO_USER_GROUP_PROJECT))
                 by_id[group.pop("user_id")].setdefault("groups", []).append(group)
         if projects:
             project_name = "pg.group_name"

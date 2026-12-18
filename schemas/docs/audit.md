@@ -152,11 +152,11 @@ CREATE TABLE api_audit_log (
     response_size_bytes INT,                    -- Response size
     request_timestamp DATETIME NOT NULL,        -- Request start time
     response_timestamp DATETIME,                -- Response end time
-    duration_ms INT,                            -- Request duration
+    duration_ms INT,                            -- Measured by the API, written after sp_update_api_response
     client_ip VARCHAR(45),                      -- Client IP
     user_agent TEXT,                            -- User agent
     referer VARCHAR(512),                       -- Referer header
-    is_success BOOLEAN,                         -- 2xx = success
+    is_success BOOLEAN,                         -- 2xx and 3xx = success; 4xx and 5xx = failure
     error_code VARCHAR(50),                     -- Error code if failed
     error_message TEXT,                         -- Error message if failed
     project_id VARCHAR(64),                     -- Project context
@@ -175,7 +175,7 @@ CREATE TABLE api_audit_log (
 | Procedure | Description |
 |-----------|-------------|
 | `sp_log_api_request` | Log request start |
-| `sp_update_api_response` | Log response completion |
+| `sp_update_api_response` | Log response completion; sets `is_success` (2xx and 3xx), not `duration_ms` |
 | `sp_get_audit_logs` | Query audit logs |
 | `sp_count_audit_logs` | Count audit logs |
 | `sp_get_audit_statistics` | Get statistics |
@@ -220,6 +220,10 @@ CALL sp_update_api_response(
     '["user-creation"]',               -- tags (JSON)
     FALSE                               -- security_event
 );
+
+-- The timestamps are whole seconds, so the procedure leaves duration_ms alone.
+-- APIAuditLogger.log_response writes the measured duration in the same transaction:
+UPDATE api_audit_log SET duration_ms = 42 WHERE id = 'audit-uuid';
 ```
 
 **Query Audit Logs Example:**

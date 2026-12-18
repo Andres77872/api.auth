@@ -85,9 +85,9 @@ async def test_admin_list_project_groups_returns_200(client, fake_redis, patched
 
     with patch("src.Util.db.db_enhanced.get_project_by_hash", return_value=project), \
          patch("src.routes.admin_project_groups.validate_session", return_value=session), \
-         patch("src.routes.admin_project_groups.list_all_project_groups", return_value=[group]), \
-         patch("src.routes.admin_project_groups.get_projects_in_group", return_value=[project]), \
-         patch("src.routes.admin_project_groups.count_project_groups", return_value=1):
+         patch("src.routes.admin_project_groups.scoped_group_page", return_value=([group], 1)), \
+         patch("src.routes.admin_project_groups.project_group_project_counts",
+               return_value={group.id: 1}) as counts:
         response = await client.get(
             "/admin/project-groups",
             headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
@@ -100,6 +100,8 @@ async def test_admin_list_project_groups_returns_200(client, fake_redis, patched
     assert len(data["project_groups"]) == 1
     assert data["project_groups"][0]["group_hash"] == "grp-test-001"
     assert data["project_groups"][0]["project_count"] == 1
+    # One count query for the whole page, not one per group
+    counts.assert_called_once_with([group.id])
     assert "pagination" in data
     assert data["pagination"]["total"] == 1
     assert data["pagination"]["has_more"] is False
@@ -125,9 +127,8 @@ async def test_admin_list_project_groups_pagination_has_more(client, fake_redis,
 
     with patch("src.Util.db.db_enhanced.get_project_by_hash", return_value=project), \
          patch("src.routes.admin_project_groups.validate_session", return_value=session), \
-         patch("src.routes.admin_project_groups.list_all_project_groups", return_value=groups[:5]), \
-         patch("src.routes.admin_project_groups.get_projects_in_group", return_value=[]), \
-         patch("src.routes.admin_project_groups.count_project_groups", return_value=10):
+         patch("src.routes.admin_project_groups.scoped_group_page", return_value=(groups[:5], 10)), \
+         patch("src.routes.admin_project_groups.project_group_project_counts", return_value={}):
         response = await client.get(
             "/admin/project-groups?limit=5&offset=0",
             headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
@@ -389,7 +390,7 @@ async def test_admin_list_project_groups_search_passed_to_count(client, fake_red
                                                                   patched_db_error_logger, patched_audit_logger,
                                                                   patched_audit_ids, patched_cache_manager,
                                                                   patched_activity_logger):
-    """When search is supplied, count_project_groups receives the search term."""
+    """The search and the default-group filter reach the page query, which also counts the matches."""
     from tests.integration.conftest import make_session_payload, create_test_session
 
     token = "test-admin-pg-search-count-token"
@@ -401,16 +402,17 @@ async def test_admin_list_project_groups_search_passed_to_count(client, fake_red
 
     with patch("src.Util.db.db_enhanced.get_project_by_hash", return_value=project), \
          patch("src.routes.admin_project_groups.validate_session", return_value=session), \
-         patch("src.routes.admin_project_groups.list_all_project_groups", return_value=matching) as mock_list, \
-         patch("src.routes.admin_project_groups.get_projects_in_group", return_value=[]), \
-         patch("src.routes.admin_project_groups.count_project_groups", return_value=1) as mock_count:
+         patch("src.routes.admin_project_groups.scoped_group_page", return_value=(matching, 1)) as mock_page, \
+         patch("src.routes.admin_project_groups.project_group_project_counts", return_value={}):
         response = await client.get(
-            "/admin/project-groups?search=Match",
+            "/admin/project-groups?search=Match&default_groups=exclude",
             headers={"Authorization": f"Bearer {token}", "User-Agent": "test"},
         )
 
     assert response.status_code == 200
-    mock_list.assert_called_once()
-    list_kwargs = mock_list.call_args
-    assert list_kwargs[0][4] == "Match" or (len(list_kwargs[0]) > 4 and list_kwargs[0][4] == "Match")
-    mock_count.assert_called_once_with("Match")
+    mock_page.assert_called_once()
+    args, kwargs = mock_page.call_args
+    assert args[0] == "project"
+    assert args[6] == "Match"
+    assert kwargs == {"default_groups": "exclude"}
+    assert response.json()["pagination"]["total"] == 1

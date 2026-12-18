@@ -43,7 +43,7 @@ from src.Util.Models import (
     ChangeUserTypeResponse, UserInfo, ProfileProjectInfo, PaginationInfo, UpdateUserResponse
 )
 from src.Util.security import HTTPBearerOrCookie
-from src.Util.decorators import log_and_handle_errors, log_operation_details
+from src.Util.decorators import log_and_handle_errors, log_operation_details, mark_activity_not_performed
 from src.Util.log_context_models import LogContext, OperationMetadata
 from src.Util.activity_logger import ActivityType
 from src.Util.error_handler import (
@@ -51,16 +51,15 @@ from src.Util.error_handler import (
     ErrorCode, mask_uuid, create_profile_password_rejection_error
 )
 from src.Util.db_error_wrapper import handle_db_operation
-from src.Util.admin_group_scope import group_in_scope
+from src.Util.admin_group_scope import groups_in_scope
+from src.Util.db.db_user_access import read_user_access, user_page_access
 from src.Util.db.db_user_directory import directory_page
+from src.Util.text_search import MAX_SEARCH_LENGTH, MAX_SEARCH_WORDS
 from src.Util.admin_scope import AdminScope, require_root_authority, require_user_in_scope, resolve_admin_scope
 from src.Util.db import (
     db_email,
     get_user_by_hash, update_user, set_user_active_status,
-    get_user_accessible_projects, get_user_groups_for_user,
-    is_root_user, get_user_groups_in_project_by_hash, get_user_permissions,
-    get_user_group_membership, get_user_type_info,
-    get_projects_for_user_group, update_user_type
+    is_root_user, update_user_type
 )
 from src.Util.auth_constants import EMAIL_RESEND_COOLDOWN_SECONDS
 from src.Util.auth_cleanup import cleanup_committed_auth
@@ -90,6 +89,11 @@ logger = logging.getLogger(__name__)
 
 # Initialize router and security
 router = APIRouter(prefix="/users", tags=["User Management"])
+
+USER_SEARCH_DOC = (
+    f"Words to find (up to {MAX_SEARCH_WORDS}, case-insensitive). Each must appear in the username, the "
+    "activated primary email or the user hash; `%` and `_` match themselves."
+)
 security = HTTPBearerOrCookie()
 
 # OpenAPI fragments for routes that read headers/bodies themselves.
@@ -230,8 +234,12 @@ def _require_admin_or_root(current_user) -> AdminScope:
     return scope
 
 
-def _visible_type_info(user_id, scope, groups):
-    info = get_user_type_info(user_id) or {}
+def _visible_type_info(info, scope, groups):
+    """``info`` (as get_user_type_info shapes it) as the caller may see it.
+
+    Root and the user themself see all of it. An admin sees only the projects it administers,
+    and `user_groups` becomes the names of ``groups``, the groups already filtered to its scope.
+    """
     if scope is None or scope.is_root:
         return info
     result = {key: info[key] for key in ("user_id", "user_hash", "username", "user_type", "capabilities") if key in info}
@@ -244,6 +252,22 @@ def _visible_type_info(user_id, scope, groups):
         ]
     result["user_groups"] = [group["group_name"] for group in groups]
     return result
+
+
+def _membership_row(group: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "group_hash": group["group_hash"],
+        "group_name": group["group_name"],
+        "group_description": group["group_description"],
+        "assigned_at": group["assigned_at"],
+        "assigned_by": group["assigned_by"],
+    }
+
+
+def _access_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Access groups carry no permissions of their own; permissions come from the user's role.
+    return [{"group_hash": group["group_hash"], "group_name": group["group_name"], "permissions": []}
+            for group in groups]
 
 
 def _owner_email_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -304,41 +328,19 @@ async def get_user_profile(
         not_found_message=f"User not found: {mask_uuid(log_context.user_hash)}"
     )
         
-    # Get user type information (includes role assignments)
-    user_type_info = get_user_type_info(user_data.id)
-
-    # Get user's groups
-    user_groups = get_user_groups_for_user(user_data.id)
-    
-    # Get user's accessible projects through group memberships
-    user_projects = get_user_accessible_projects(user_data.id)
-    
-    # Format groups for response
-    groups = []
-    for group in user_groups:
-        # Get membership details for this user in this group
-        membership = get_user_group_membership(user_data.id, group.id)
-        groups.append({
-            "group_hash": group.group_hash,
-            "group_name": group.group_name,
-            "group_description": group.group_description,
-            "assigned_at": membership.assigned_at if membership else None,
-            "assigned_by": membership.assigned_by if membership else None
-        })
-    
-    # Format projects for response
-    projects = []
-    for project in user_projects:
-        # Get effective permissions for this user in this project
-        effective_permissions = get_user_permissions(user_data.id)
-        permission_names = effective_permissions if effective_permissions else []
-        
-        projects.append(ProfileProjectInfo(
-            project_hash=project.project_hash,
-            project_name=project.project_name,
-            project_description=project.project_description,
-            permissions=permission_names
-        ))
+    # Groups, projects, type info and the global permission list, in a fixed number of queries.
+    access = read_user_access(user_data)
+    groups = [_membership_row(group) for group in access.groups]
+    # Permissions are global, so every project carries the same list.
+    projects = [
+        ProfileProjectInfo(
+            project_hash=project["project_hash"],
+            project_name=project["project_name"],
+            project_description=project["project_description"],
+            permissions=list(access.permissions),
+        )
+        for project in access.projects
+    ]
 
     # Build the response with enhanced information
     return UserProfileResponse(
@@ -346,7 +348,7 @@ async def get_user_profile(
         username=user_data.username,
         email=user_data.email,
         user_type=user_data.user_type,
-        user_type_info=user_type_info,  # Include detailed user type information
+        user_type_info=access.type_info,  # Include detailed user type information
         created_at=user_data.created_at,
         updated_at=user_data.updated_at,
         last_login=user_data.last_login,
@@ -468,58 +470,23 @@ async def get_user_access_summary(
             error_code=ErrorCode.USER_NOT_FOUND
         )
         
-    # Get user type information with role assignments
-    user_type_info = get_user_type_info(user_data.id)
-
-    # Get user's group memberships with hierarchical information
-    user_groups = get_user_groups_for_user(user_data.id)
-
-    # Get comprehensive access information through group-based access control
-    accessible_projects = get_user_accessible_projects(user_data.id)
-
-    # Build user groups list with membership details
-    group_list = []
-    for group in user_groups:
-        # Get membership details for this user in this group
-        membership = get_user_group_membership(user_data.id, group.id)
-        
-        # Get projects accessible through this group
-        group_projects = get_projects_for_user_group(group.id)
-        
-        group_list.append({
-            "group_hash": group.group_hash,
-            "group_name": group.group_name,
-            "group_description": group.group_description,
-            "assigned_at": membership.assigned_at if membership else None,
-            "assigned_by": membership.assigned_by if membership else None,
-            "projects_count": len(group_projects) if group_projects else 0
-        })
-
-    # Build accessible projects list with effective permissions
-    project_list = []
-    for proj in accessible_projects:
-        # Get user's effective permissions for this project
-        effective_permissions = get_user_permissions(user_data.id)
-        permission_names = effective_permissions if effective_permissions else []
-        
-        # Get user's group memberships for this project
-        user_project_groups = get_user_groups_in_project_by_hash(user_data.id, proj.project_hash)
-        
-        project_groups = []
-        for pg in user_project_groups:
-            project_groups.append({
-                "group_hash": pg.group_hash if hasattr(pg, 'group_hash') else '',
-                "group_name": pg.group_name,
-                "permissions": pg.permissions if hasattr(pg, 'permissions') else []
-            })
-        
-        project_list.append({
-            "project_hash": proj.project_hash,
-            "project_name": proj.project_name,
-            "project_description": proj.project_description,
-            "access_groups": project_groups,
-            "effective_permissions": permission_names
-        })
+    # Groups (with their project counts), projects (with the user's groups that reach each one),
+    # type info and the global permission list, in a fixed number of queries.
+    access = read_user_access(user_data, group_projects=True, project_groups=True)
+    group_list = [
+        {**_membership_row(group), "projects_count": len(access.group_projects.get(str(group["id"]), []))}
+        for group in access.groups
+    ]
+    project_list = [
+        {
+            "project_hash": project["project_hash"],
+            "project_name": project["project_name"],
+            "project_description": project["project_description"],
+            "access_groups": _access_groups(access.project_groups.get(str(project["id"]), [])),
+            "effective_permissions": list(access.permissions),
+        }
+        for project in access.projects
+    ]
 
     # Build comprehensive access summary
     access_summary = {
@@ -527,7 +494,7 @@ async def get_user_access_summary(
             "user_hash": user_data.user_hash,
             "username": user_data.username,
             "user_type": user_data.user_type,
-            "user_type_details": user_type_info,
+            "user_type_details": access.type_info,
             "email": user_data.email
         },
         "user_groups": group_list,
@@ -539,8 +506,8 @@ async def get_user_access_summary(
             "expires_at": None
         },
         "summary": {
-            "total_groups": len(user_groups),
-            "total_projects": len(accessible_projects) if accessible_projects else 0,
+            "total_groups": len(access.groups),
+            "total_projects": len(access.projects),
             "is_admin": False
         }
     }
@@ -558,13 +525,13 @@ async def get_user_access_summary(
     log_success=False
 )
 async def list_all_users(
-        limit: Annotated[int, Query(ge=1, description="Maximum number of users to fetch for this page.")] = 100,
+        limit: Annotated[int, Query(ge=1, le=1000, description="Maximum number of users to return (1-1000).")] = 100,
         offset: Annotated[int, Query(ge=0, description="Number of users to skip.")] = 0,
         sort_by: Annotated[str, Query(
             description="`username` (default), `created_at`, `email`, `user_type`, or `last_login`; other values sort by username.",
         )] = 'username',
         sort_order: Annotated[str, Query(description="`asc` (default) or `desc`; other values sort ascending.")] = 'asc',
-        search: Annotated[Optional[str], Query(description="Substring match on username or email.")] = None,
+        search: Annotated[Optional[str], Query(max_length=MAX_SEARCH_LENGTH, description=USER_SEARCH_DOC)] = None,
         user_type_filter: Annotated[Optional[str], Query(description="Only this user type: `root`, `admin`, or `consumer`.")] = None,
         group_filter: Annotated[Optional[str], Query(description="Only members of this user group (group name or hash).")] = None,
         project_filter: Annotated[Optional[str], Query(description="Only users with access to this project (project name or hash).")] = None,
@@ -579,8 +546,11 @@ async def list_all_users(
     List users with filtering, sorting, and pagination.
 
     Root may list all users. Admins may list themselves and non-root users who reach an assigned project.
-    Rows and totals use the same search, group, project, and activity filters before pagination.
-    Group and project details follow the caller's administrative scope.
+    Rows and totals use the same search, group, project, and activity filters before pagination, and
+    every sort ends with the user, so pages never overlap. Group and project details follow the
+    caller's administrative scope.
+
+    **Responses:** 400 `VAL_3001` for a `limit` over 1000 or a `search` over 200 characters.
     """
     # Check if user has permission to list users (root or admin)
     current_user = handle_db_operation(
@@ -595,15 +565,22 @@ async def list_all_users(
         search=search, user_type=user_type_filter, group_filter=group_filter, project_filter=project_filter,
         include_inactive=include_inactive, groups=include_group_info, projects=include_project_access,
     )
+    # The global permission list belongs to the account. It is available to root and the owner.
+    permission_ids = [user["id"] for user in all_users
+                      if user.get("projects") and (scope.is_root or scope.user_id == str(user["id"]))]
+    # Type info and permissions for the whole page at once. An admin's `user_groups` comes from
+    # the row's groups, so only root needs the group names read.
+    type_infos, permissions_by_user = user_page_access(
+        all_users, group_names=scope.is_root, permission_user_ids=permission_ids,
+    )
     users_list = []
     for user in all_users:
         parsed_groups = user.get("groups", [])
         parsed_projects = user.get("projects", [])
-        user_type_info = _visible_type_info(user["id"], scope, parsed_groups)
-        # The global permission list belongs to the account. It is available to root and the owner.
-        permissions = get_user_permissions(user["id"]) if parsed_projects and (scope.is_root or scope.user_id == user["id"]) else []
+        user_type_info = _visible_type_info(type_infos[str(user["id"])], scope, parsed_groups)
+        permissions = permissions_by_user.get(str(user["id"]), [])
         for project in parsed_projects:
-            project["permissions"] = permissions or []
+            project["permissions"] = list(permissions)
         users_list.append({
             "user_hash": user["user_hash"],
             "username": user["username"],
@@ -756,6 +733,8 @@ async def add_current_user_email(
         config=config,
     )
     if plan.replay_response is not None:
+        # The first request already wrote its row.
+        mark_activity_not_performed(request)
         return plan.replay_response
 
     generated, render_payload = make_link_token_and_payload(
@@ -792,6 +771,10 @@ async def add_current_user_email(
     except Exception:
         logger.warning("Add user email enqueue failed")
 
+    if not (row and row.get("email_message_id")):
+        # The 202 stays neutral, but no link was queued: the enqueue failed, or the address
+        # is already activated, suppressed, in its resend cooldown or a duplicate request.
+        mark_activity_not_performed(request)
     return generic_accepted_response()
 
 
@@ -851,6 +834,8 @@ async def resend_current_user_email_activation(
         config=config,
     )
     if plan.replay_response is not None:
+        # The first request already wrote its row.
+        mark_activity_not_performed(request)
         return plan.replay_response
 
     cooldown = _check_resend_cooldown(
@@ -891,6 +876,9 @@ async def resend_current_user_email_activation(
 
     if row and row.get("email_message_id"):
         _mark_resend_sent(recipient_hash_hex_value=recipient_hash_hex_value, purpose="email_activation")
+    else:
+        # Neutral 202 with nothing queued: unknown or non-pending address, or a failed enqueue.
+        mark_activity_not_performed(request)
     return generic_accepted_response()
 
 
@@ -1126,6 +1114,9 @@ async def admin_resend_user_email_activation(
     if row and row.get("email_message_id"):
         _mark_resend_sent(recipient_hash_hex_value=recipient_hash_hex_value, purpose="email_activation")
         logger.info("Administrative activation resend actor=%s message=%s", current_user.id, row["email_message_id"])
+    else:
+        # Neutral 202 with nothing queued: unknown or non-pending address, or a failed enqueue.
+        mark_activity_not_performed(request)
     return generic_accepted_response()
 
 
@@ -1171,69 +1162,44 @@ async def get_user_details(
     if scope is not None:
         require_user_in_scope(scope, target_user)
     restricted = scope is not None and not scope.is_root
-    user_groups = get_user_groups_for_user(target_user.id)
-    accessible_projects = get_user_accessible_projects(target_user.id)
+    # Groups, projects and their details in a fixed number of queries. An admin gets no global
+    # permission list, so it is not read.
+    access = read_user_access(
+        target_user, permissions=include_permission_details and not restricted,
+        group_projects=include_group_hierarchy, project_groups=include_permission_details,
+    )
+    user_groups = access.groups
+    accessible_projects = access.projects
     if restricted:
-        user_groups = [g for g in user_groups if group_in_scope(scope, "user", g.id)]
-        accessible_projects = [p for p in accessible_projects if scope.allows_project(p.id)]
+        # The user's groups that reach a project are among their memberships, so one scope check
+        # covers both lists.
+        visible_group_ids = groups_in_scope(scope, "user", [group["id"] for group in user_groups])
+        user_groups = [group for group in user_groups if str(group["id"]) in visible_group_ids]
+        accessible_projects = [project for project in accessible_projects if scope.allows_project(project["id"])]
 
-    # Build user groups list with membership details
     group_list = []
     for group in user_groups:
-        # Get membership details for this user in this group
-        membership = get_user_group_membership(target_user.id, group.id)
-        
-        group_data = {
-            "group_hash": group.group_hash,
-            "group_name": group.group_name,
-            "group_description": group.group_description,
-            "assigned_at": membership.assigned_at if membership else None,
-            "assigned_by": membership.assigned_by if membership else None
-        }
-        
-        # Add hierarchical information if requested
+        group_data = _membership_row(group)
         if include_group_hierarchy:
-            # Get projects accessible through this group
-            group_projects = get_projects_for_user_group(group.id)
-            group_data["projects_count"] = sum(1 for project in group_projects or [] if not restricted or scope.allows_project(project[0]))
-            
-            # If relevant, we could add parent/child group relationships here
-            # This would require adding hierarchical group queries to the database module
-            
+            group_data["projects_count"] = sum(
+                1 for project_id in access.group_projects.get(str(group["id"]), [])
+                if not restricted or scope.allows_project(project_id)
+            )
         group_list.append(group_data)
 
-    # Build accessible projects list with detailed permissions
     project_list = []
-    for proj in accessible_projects:
+    for project in accessible_projects:
         project_data = {
-            "project_hash": proj.project_hash,
-            "project_name": proj.project_name,
-            "project_description": proj.project_description
+            "project_hash": project["project_hash"],
+            "project_name": project["project_name"],
+            "project_description": project["project_description"]
         }
-        
-        # Get effective permissions for this project
         if include_permission_details:
-            # Get user's effective permissions for this project
-            effective_permissions = [] if restricted else get_user_permissions(target_user.id)
-            permission_names = effective_permissions if effective_permissions else []
-            project_data["effective_permissions"] = permission_names
-            
-            # Get user's group memberships for this project
-            user_project_groups = get_user_groups_in_project_by_hash(target_user.id, proj.project_hash)
-            
-            # Format project groups
-            project_groups = []
-            for pg in user_project_groups:
-                if restricted and not group_in_scope(scope, "user", pg.id):
-                    continue
-                project_groups.append({
-                    "group_hash": pg.group_hash if hasattr(pg, 'group_hash') else '',
-                    "group_name": pg.group_name,
-                    "permissions": pg.permissions if hasattr(pg, 'permissions') else []
-                })
-                
-            project_data["access_groups"] = project_groups
-            
+            project_data["effective_permissions"] = [] if restricted else list(access.permissions)
+            reaching = access.project_groups.get(str(project["id"]), [])
+            if restricted:
+                reaching = [group for group in reaching if str(group["id"]) in visible_group_ids]
+            project_data["access_groups"] = _access_groups(reaching)
         project_list.append(project_data)
 
     # Format the response with comprehensive user details
@@ -1242,7 +1208,7 @@ async def get_user_details(
         "username": target_user.username,
         "email": target_user.email,
         "user_type": target_user.user_type,
-        "user_type_info": _visible_type_info(target_user.id, scope, group_list),
+        "user_type_info": _visible_type_info(access.type_info, scope, group_list),
         "created_at": target_user.created_at,
         "updated_at": target_user.updated_at,
         "last_login": target_user.last_login,
@@ -1748,7 +1714,7 @@ async def hard_delete_user_endpoint(
     log_success=False
 )
 async def search_users_endpoint(
-        q: Annotated[str, Query(description="Search term matched against username and email.")],
+        q: Annotated[str, Query(max_length=MAX_SEARCH_LENGTH, description=USER_SEARCH_DOC)],
         user_type_filter: Annotated[Optional[str], Query(
             description="Only this user type: `root`, `admin`, or `consumer`.",
         )] = None,
@@ -1767,8 +1733,9 @@ async def search_users_endpoint(
     their assigned projects. All filters apply before the limit.
 
     **Responses:** `200` with `users`, `search_term`, `total_results` (the
-    number of users returned), and `filters`; `400` for an invalid
-    `user_type_filter`.
+    number of users returned), `total_matches` (every user matching, before
+    the limit), and `filters`; `400` for an invalid `user_type_filter` or a
+    `q` over 200 characters.
     """
     # Get current user
     current_user = handle_db_operation(
@@ -1798,7 +1765,7 @@ async def search_users_endpoint(
             error_code=ErrorCode.INVALID_INPUT
         )
 
-    users, _ = directory_page(scope, search=q, user_type=user_type_filter, limit=limit)
+    users, total_matches = directory_page(scope, search=q, user_type=user_type_filter, limit=limit)
     users_list = []
     for user in users:
         user_info = {
@@ -1817,6 +1784,7 @@ async def search_users_endpoint(
         "users": users_list,
         "search_term": q,
         "total_results": len(users_list),
+        "total_matches": total_matches,
         "filters": {
             "user_type_filter": user_type_filter,
             "limit": limit

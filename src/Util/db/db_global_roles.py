@@ -98,6 +98,28 @@ def list_roles(limit: int = 50, offset: int = 0):
     )
 
 
+def _count_active(table: str, category_column: Optional[str] = None, category: Optional[str] = None) -> int:
+    """Active rows of a catalog table, filtered like its ``sp_global_list_*`` procedure."""
+    sql = f"SELECT COUNT(*) AS total FROM {table} WHERE is_active = TRUE"
+    params = []
+    if category_column and category is not None:
+        sql += f" AND {category_column} = %s"
+        params.append(category)
+
+    def _count():
+        with get_connection() as con:
+            cur = con.cursor(pymysql.cursors.DictCursor)
+            cur.execute(sql, params)
+            return int(cur.fetchone()["total"])
+
+    return handle_db_operation(_count, error_context=f"count_active({table}, category={category!r})")
+
+
+def count_roles() -> int:
+    """Number of active roles, the total behind ``list_roles``."""
+    return _count_active("roles")
+
+
 def update_role(role_id: str, **kwargs):
     """Update role details using stored procedure"""
     def _update():
@@ -190,6 +212,11 @@ def list_permission_groups(category: Optional[str] = None, limit: int = 50, offs
         _list,
         error_context=f"list_permission_groups(category='{category}')"
     )
+
+
+def count_permission_groups(category: Optional[str] = None) -> int:
+    """Number of active permission groups (in ``category``), the total behind ``list_permission_groups``."""
+    return _count_active("global_permission_groups", "group_category", category)
 
 
 def update_permission_group(group_id: str, group_display_name: Optional[str] = None,
@@ -288,6 +315,11 @@ def list_permissions(category: Optional[str] = None, limit: int = 50, offset: in
         _list,
         error_context=f"list_permissions(category='{category}')"
     )
+
+
+def count_permissions(category: Optional[str] = None) -> int:
+    """Number of active permissions (in ``category``), the total behind ``list_permissions``."""
+    return _count_active("global_permissions", "permission_category", category)
 
 
 def update_permission(permission_id: str, permission_display_name: Optional[str] = None,
@@ -400,6 +432,83 @@ def get_permission_group_permissions(permission_group_id: str):
     return handle_db_operation(
         _get,
         error_context=f"get_permission_group_permissions(group_id='{permission_group_id}')"
+    )
+
+
+# Reverse lookups. Each answers in one query what a client used to work out with one request
+# per role or per group. The filters match the forward lists: active links, groups,
+# permissions and roles only. Rows have the same columns and order as the catalog lists.
+
+def get_role_permissions(role_id: str):
+    """Active permissions a role grants through its active permission groups, each once, by name."""
+    def _get():
+        with get_connection() as con:
+            cur = con.cursor(pymysql.cursors.DictCursor)
+            cur.execute(
+                "SELECT gp.* FROM global_permissions gp"
+                " WHERE gp.is_active = TRUE AND gp.id IN ("
+                " SELECT pgp.permission_id FROM global_permission_group_permissions pgp"
+                " JOIN global_permission_groups gpg ON gpg.id = pgp.permission_group_id AND gpg.is_active = TRUE"
+                " JOIN role_permission_groups rpg ON rpg.permission_group_id = gpg.id AND rpg.is_active = TRUE"
+                " WHERE rpg.role_id = %s AND pgp.is_active = TRUE)"
+                " ORDER BY gp.permission_name ASC, gp.id ASC",
+                (role_id,),
+            )
+            return list(cur.fetchall())
+
+    return handle_db_operation(
+        _get,
+        error_context=f"get_role_permissions(role_id='{role_id}')"
+    )
+
+
+def get_permission_group_roles(permission_group_id: str):
+    """Active roles that hold a permission group, ordered as the role list (priority, then name).
+
+    An inactive group is held by no role, as in the roles' own group lists.
+    """
+    def _get():
+        with get_connection() as con:
+            cur = con.cursor(pymysql.cursors.DictCursor)
+            cur.execute(
+                "SELECT r.* FROM roles r"
+                " WHERE r.is_active = TRUE AND r.id IN ("
+                " SELECT rpg.role_id FROM role_permission_groups rpg"
+                " JOIN global_permission_groups gpg ON gpg.id = rpg.permission_group_id AND gpg.is_active = TRUE"
+                " WHERE rpg.permission_group_id = %s AND rpg.is_active = TRUE)"
+                " ORDER BY r.role_priority DESC, r.role_name ASC, r.id ASC",
+                (permission_group_id,),
+            )
+            return list(cur.fetchall())
+
+    return handle_db_operation(
+        _get,
+        error_context=f"get_permission_group_roles(group_id='{permission_group_id}')"
+    )
+
+
+def get_permission_permission_groups(permission_id: str):
+    """Active permission groups that contain a permission, ordered as the group list (by name).
+
+    An inactive permission is in no group, as in the groups' own permission lists.
+    """
+    def _get():
+        with get_connection() as con:
+            cur = con.cursor(pymysql.cursors.DictCursor)
+            cur.execute(
+                "SELECT gpg.* FROM global_permission_groups gpg"
+                " WHERE gpg.is_active = TRUE AND gpg.id IN ("
+                " SELECT pgp.permission_group_id FROM global_permission_group_permissions pgp"
+                " JOIN global_permissions gp ON gp.id = pgp.permission_id AND gp.is_active = TRUE"
+                " WHERE pgp.permission_id = %s AND pgp.is_active = TRUE)"
+                " ORDER BY gpg.group_name ASC, gpg.id ASC",
+                (permission_id,),
+            )
+            return list(cur.fetchall())
+
+    return handle_db_operation(
+        _get,
+        error_context=f"get_permission_permission_groups(permission_id='{permission_id}')"
     )
 
 
@@ -550,8 +659,17 @@ def add_role_to_project_catalog(role_id: str, project_id: str, catalog_purpose: 
     )
 
 
+# What a project's role catalog shows. Any authenticated user may read any project's catalog,
+# so it carries no internal ids and not who added an entry.
+CATALOGED_ROLE_FIELDS = (
+    "role_hash", "role_name", "role_display_name", "role_description", "role_priority",
+    "is_system_role", "catalog_purpose", "notes", "added_at",
+)
+
+
 def get_project_cataloged_roles(project_id: str):
-    """Get roles cataloged for a project using stored procedure (METADATA - for UI suggestions only)"""
+    """Roles cataloged for a project (metadata for UI suggestions only), with only
+    ``CATALOGED_ROLE_FIELDS``."""
     def _get():
         with get_connection() as con:
             cur = con.cursor(pymysql.cursors.DictCursor)
@@ -562,7 +680,7 @@ def get_project_cataloged_roles(project_id: str):
         _get,
         error_context=f"get_project_cataloged_roles(project_id='{project_id}')"
     )
-    return result if result else []
+    return [{field: row.get(field) for field in CATALOGED_ROLE_FIELDS} for row in result or []]
 
 
 def remove_role_from_project_catalog(role_id: str, project_id: str, removed_by: Optional[str] = None) -> bool:

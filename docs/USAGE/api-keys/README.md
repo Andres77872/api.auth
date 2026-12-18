@@ -18,8 +18,9 @@ project, groups and permissions.
   person recognise a key in a UI or log.
 - **State**: a key is usable while `is_active` is true, it is not past `expires_at`, the owner is
   active and the owner still reaches the project. Revocation is permanent.
-- **Audit trail**: database triggers write `api_key_created`, `api_key_updated`,
-  `api_key_revoked` and `api_key_reactivated` rows to `activity_logs`.
+- **Audit trail**: database triggers write `api_key_created`, `api_key_updated` (a change of
+  name, description or expiry), `api_key_revoked` and `api_key_reactivated` rows to
+  `activity_logs`.
 
 Storage is the `user_project_api_keys` table and the procedures in
 `schemas/stored_procedures/13_api_keys.sql`. Token generation and verification live in

@@ -4,8 +4,10 @@ Trace: `.dev/sdd/changes/provider-agnostic-billing-stripe/tasks.md` tasks
 `3.5` and `3.6`.
 
 Security posture:
-- This module only calls procedures from
-  `schemas/stored_procedures/17_billing_provider_facts.sql`.
+- This module calls procedures from
+  `schemas/stored_procedures/17_billing_provider_facts.sql` and
+  `18_billing_groups.sql`. `billing_provider_exists`, `list_owned_billing_groups` and
+  `billing_metrics` are plain parameterized SELECTs.
 - Wrapper argument order mirrors SQL exactly. Callers should use keyword
   arguments; do not reorder parameters for convenience.
 - Raw provider operational identifiers, signatures, payloads, idempotency keys,
@@ -21,7 +23,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from src.Util.db_config import get_connection
 from src.Util.db_error_wrapper import handle_db_operation
@@ -128,8 +130,15 @@ def _callproc_one(proc_name: str, args: list[Any], *, context: str, commit: bool
     return handle_db_operation(_operation, error_context=context)
 
 
-def _callproc_all(proc_name: str, args: list[Any], *, context: str, commit: bool = False) -> list[dict[str, Any]]:
-    """Call one stored procedure and return all rows from its first result set."""
+def _callproc_all(
+    proc_name: str, args: list[Any], *, context: str, commit: bool = False, strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Call one stored procedure and return all rows from its first result set.
+
+    A database error gives ``[]`` unless ``strict`` is set, which raises it instead. Use
+    ``strict`` wherever an empty answer would grant access or tell the caller that nothing
+    exists.
+    """
 
     def _operation():
         with get_connection() as con:
@@ -140,6 +149,8 @@ def _callproc_all(proc_name: str, args: list[Any], *, context: str, commit: bool
                 con.commit()
             return result
 
+    if strict:
+        return handle_db_operation(_operation, error_context=context)
     return handle_db_operation(_operation, error_context=context, default_return=[])
 
 
@@ -772,11 +783,14 @@ def billing_provider_exists(*, provider: str) -> bool:
 # =============================================================================
 
 
-def _callproc_rows_and_total(proc_name: str, args: list[Any], *, context: str) -> tuple[list[dict[str, Any]], int]:
+def _callproc_rows_and_total(
+    proc_name: str, args: list[Any], *, context: str, strict: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
     """Call a paginated proc returning a rows result set then a total_count scalar.
 
     Reads the page rows WITHOUT draining (``_fetch_all_dicts`` drains every remaining result
     set, which would discard the trailing ``total_count`` set), then advances once to it.
+    A database error gives ``([], 0)`` unless ``strict`` is set, which raises it instead.
     """
 
     def _operation() -> tuple[list[dict[str, Any]], int]:
@@ -795,6 +809,8 @@ def _callproc_rows_and_total(proc_name: str, args: list[Any], *, context: str) -
             _drain_remaining_result_sets(cur)
             return rows, total
 
+    if strict:
+        return handle_db_operation(_operation, error_context=context)
     result = handle_db_operation(_operation, error_context=context, default_return=([], 0))
     return result if isinstance(result, tuple) else ([], 0)
 
@@ -899,10 +915,13 @@ def get_billing_group_by_hash(*, billing_group_hash: str) -> dict[str, Any] | No
 
 
 def list_billing_groups(*, search: str | None, limit: int, offset: int) -> tuple[list[dict[str, Any]], int]:
+    """One page of billing groups and the total. A database error raises, so the admin list
+    and metrics never present a failure as "no billing groups"."""
     return _callproc_rows_and_total(
         "sp_billing_group_list",
         [search, limit, offset],
         context="list_billing_groups()",
+        strict=True,
     )
 
 
@@ -914,6 +933,155 @@ def get_billing_admin_metrics() -> dict[str, Any] | None:
         [],
         context="get_billing_admin_metrics()",
     )
+
+
+# An admin user manages only the billing groups it fully owns (`_group_in_scope` in
+# src/routes/admin_billing.py). The reads below apply that rule in SQL, so a page, its total
+# and the metrics cost a fixed number of queries however many groups exist.
+_ACTIVE_ATTACHMENTS = (
+    "SELECT 1 FROM billing_group_projects bgp JOIN projects p ON p.id = bgp.project_id"
+    " WHERE bgp.billing_group_id = bg.id AND bgp.status = 'active'"
+)
+# The columns of `sp_billing_group_list`.
+_GROUP_LIST_COLUMNS = """
+    bg.id, bg.billing_group_hash, bg.name, bg.description, bg.owner_id, bg.provider, bg.status,
+    bg.checkout_enabled, bg.portal_enabled, bg.provisioning_enabled, bg.webhooks_enabled, bg.sync_enabled,
+    bg.credential_status,
+    (bg.stripe_secret_key_ciphertext IS NOT NULL) AS has_secret_key,
+    (bg.stripe_webhook_secret_ciphertext IS NOT NULL) AS has_webhook_secret,
+    bg.catalog_sync_status, bg.last_catalog_synced_at, bg.created_at, bg.updated_at,
+    (SELECT COUNT(*) FROM billing_group_projects bgp
+      WHERE bgp.billing_group_id = bg.id AND bgp.status = 'active') AS project_count,
+    (SELECT COUNT(*) FROM billing_catalog_items ci
+      WHERE ci.billing_group_id = bg.id AND ci.provisioning_status <> 'archived') AS catalog_item_count
+"""
+# Groups whose catalog drifted from Stripe or failed its last sync; archived groups are retired.
+CATALOG_SYNC_ISSUE_SQL = "status <> 'archived' AND catalog_sync_status IN ('drift', 'error')"
+
+
+def _owned_groups_predicate(owner_id: str, project_ids: Iterable[Any]) -> tuple[str, list[Any]]:
+    """SQL over ``bg`` for the billing groups an admin user fully owns.
+
+    Every active project attached to the group is one of ``project_ids``. A group with no
+    attached project belongs only to the user who created it (``owner_id``).
+    """
+
+    ids = sorted({str(project_id) for project_id in project_ids})
+    foreign = _ACTIVE_ATTACHMENTS + (" AND bgp.project_id NOT IN %s" if ids else "")
+    sql = (
+        f"((EXISTS ({_ACTIVE_ATTACHMENTS}) AND NOT EXISTS ({foreign}))"
+        f" OR (NOT EXISTS ({_ACTIVE_ATTACHMENTS}) AND bg.owner_id = %s))"
+    )
+    return sql, [*([tuple(ids)] if ids else []), owner_id]
+
+
+def _group_search_predicate(search: str | None) -> tuple[str, list[Any]]:
+    """The search of `sp_billing_group_list`: a substring of the name or the group hash.
+
+    `%` and `_` act as wildcards there too. MySQL ignores trailing spaces when it compares
+    the search with `''`, so a search of spaces only lists every group.
+    """
+
+    if search is None or not search.strip(" "):
+        return "TRUE", []
+    pattern = f"%{search}%"
+    return "(bg.name LIKE %s OR bg.billing_group_hash LIKE %s)", [pattern, pattern]
+
+
+def list_owned_billing_groups(
+    *, owner_id: str, project_ids: Iterable[Any], search: str | None, limit: int, offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """One page of the billing groups an admin user fully owns, and how many there are.
+
+    Same columns, search and order as `sp_billing_group_list`: newest first, ties broken by
+    id. Two queries whatever the number of groups. A database error raises.
+    """
+
+    scope_sql, scope_params = _owned_groups_predicate(owner_id, project_ids)
+    search_sql, search_params = _group_search_predicate(search)
+    where = f"{search_sql} AND {scope_sql}"
+    params = [*search_params, *scope_params]
+
+    def _operation() -> tuple[list[dict[str, Any]], int]:
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(f"SELECT COUNT(*) FROM billing_groups bg WHERE {where}", params)
+            total = int(cur.fetchone()[0])
+            if offset >= total:
+                return [], total
+            cur.execute(
+                f"SELECT {_GROUP_LIST_COLUMNS} FROM billing_groups bg WHERE {where}"
+                " ORDER BY bg.created_at DESC, bg.id DESC LIMIT %s OFFSET %s",
+                [*params, int(limit), int(offset)],
+            )
+            description = cur.description
+            rows = [row for row in (_row_to_dict(item, description) for item in cur.fetchall()) if row is not None]
+            return rows, total
+
+    return handle_db_operation(_operation, error_context="list_owned_billing_groups()")
+
+
+def billing_metrics(*, owner_id: str | None = None, project_ids: Iterable[Any] = ()) -> dict[str, int]:
+    """The counts of `sp_billing_admin_metrics`, plus `catalog_sync_issue_groups`.
+
+    Without ``owner_id`` they cover every billing group. With it they cover the groups that
+    admin user fully owns, the ones `list_owned_billing_groups` lists. One query; a database
+    error raises.
+    """
+
+    if owner_id is None:
+        scope_sql, params = "TRUE", []
+    else:
+        scope_sql, params = _owned_groups_predicate(owner_id, project_ids)
+    sql = f"""
+        WITH scoped AS (
+            SELECT bg.id, bg.status, bg.credential_status, bg.webhooks_enabled, bg.catalog_sync_status,
+                   (bg.stripe_webhook_secret_ciphertext IS NOT NULL) AS has_webhook_secret
+            FROM billing_groups bg
+            WHERE {scope_sql}
+        )
+        SELECT g.*, c.*, m.projects_mapped
+        FROM (
+            SELECT COUNT(*) AS groups_total,
+                   SUM(status = 'active') AS groups_active,
+                   SUM(status = 'suspended') AS groups_suspended,
+                   SUM(status = 'archived') AS groups_archived,
+                   SUM(credential_status = 'active') AS credentials_active,
+                   SUM(credential_status = 'absent') AS credentials_absent,
+                   SUM(credential_status = 'rotating') AS credentials_rotating,
+                   SUM(credential_status = 'revoked') AS credentials_revoked,
+                   SUM(credential_status = 'active' AND has_webhook_secret) AS groups_with_webhook_secret,
+                   SUM(status = 'active' AND credential_status = 'active' AND webhooks_enabled = 1
+                       AND NOT has_webhook_secret) AS webhook_secret_missing_active_groups,
+                   SUM({CATALOG_SYNC_ISSUE_SQL}) AS catalog_sync_issue_groups
+            FROM scoped
+        ) g
+        CROSS JOIN (
+            SELECT SUM(ci.item_type = 'subscription_plan' AND ci.provisioning_status <> 'archived') AS subscription_plans,
+                   SUM(ci.item_type = 'credit_package' AND ci.provisioning_status <> 'archived') AS credit_packages,
+                   SUM(ci.provisioning_status = 'active') AS catalog_active,
+                   SUM(ci.provisioning_status = 'pending') AS catalog_pending,
+                   SUM(ci.provisioning_status = 'failed') AS catalog_failed,
+                   SUM(ci.provisioning_status = 'archived') AS catalog_archived
+            FROM billing_catalog_items ci
+            JOIN scoped s ON s.id = ci.billing_group_id
+        ) c
+        CROSS JOIN (
+            SELECT COUNT(*) AS projects_mapped
+            FROM billing_group_projects bgp
+            JOIN scoped s ON s.id = bgp.billing_group_id
+            WHERE bgp.status = 'active'
+        ) m
+    """
+
+    def _operation() -> dict[str, int]:
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(sql, params)
+            row = _row_to_dict(cur.fetchone(), cur.description) or {}
+            return {key: int(value or 0) for key, value in row.items()}
+
+    return handle_db_operation(_operation, error_context="billing_metrics()")
 
 
 def delete_billing_group(*, id: str) -> dict[str, Any] | None:
@@ -944,10 +1112,13 @@ def detach_project_from_billing_group(*, project_id: str, removed_by: str | None
 
 
 def list_billing_group_projects(*, billing_group_id: str) -> list[dict[str, Any]]:
+    """The projects attached to a billing group. A database error raises: the admin scope
+    check reads an empty list as "no projects", which admits the group's creator."""
     return _callproc_all(
         "sp_billing_group_list_projects",
         [billing_group_id],
         context=f"list_billing_group_projects(billing_group_id={billing_group_id})",
+        strict=True,
     )
 
 
@@ -1102,10 +1273,13 @@ def get_catalog_item_by_hash(*, catalog_item_hash: str) -> dict[str, Any] | None
 
 
 def list_catalog_for_group(*, billing_group_id: str, item_type: str | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
+    """A billing group's catalog items. A database error raises instead of reading as an
+    empty catalog; callers that prefer an empty list pass ``default_return`` themselves."""
     return _callproc_all(
         "sp_billing_catalog_list_for_group",
         [billing_group_id, item_type, include_archived],
         context=f"list_catalog_for_group(billing_group_id={billing_group_id})",
+        strict=True,
     )
 
 

@@ -312,5 +312,7 @@ back to revoking every session. A `404` or `409` revokes nothing.
 
 Each route writes an activity record: `user_email_activation_requested` (add),
 `user_email_activation_resent` (both resends), `user_email_removed`, `user_email_primary_changed`,
-and `user_email_activated` (verify). A `202` does not prove delivery; check the outbox and delivery
-logs described in the [email suite](../email/README.md).
+and `user_email_activated` (verify). Add and resend write theirs only when an activation link was
+queued: a neutral `202` that queued nothing (replay, address already activated, suppressed, cooling
+down or not pending, failed enqueue) and a `429` write none. A `202` does not prove delivery; check
+the outbox and delivery logs described in the [email suite](../email/README.md).

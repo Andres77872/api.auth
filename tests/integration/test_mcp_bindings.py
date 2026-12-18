@@ -10,6 +10,7 @@ from tests.integration.mcp_catalog import temporary_bindings
 from fastapi import FastAPI
 from magic_auth_client import AccessDenied, MagicAuthClient, MCPPolicy, MCPResource, ResourceMetadata
 
+from scripts.provision_mcp_service import provision_gemini
 from src.mcp_auth import admin
 from src.mcp_auth.bindings import Binding, backfill, check_history
 from src.mcp_auth.catalog import Catalog, CatalogConflict
@@ -22,6 +23,46 @@ from tests.integration.test_mcp_oauth_pilot import (
 
 PROFILE = "reader.v1"
 SCOPE = f"{ACCESS_SCOPE} {OFFLINE_SCOPE}"
+GOOGLE_KEY = "user_bound_custom-mcp-" + "a" * 24
+GOOGLE_ID = "https://accountlinking.google.com/clientidmetadata/user_bound_provider/" + GOOGLE_KEY
+GOOGLE_CALLBACKS = [
+    f"https://oauth-redirect{suffix}.googleusercontent.com/{path}/{GOOGLE_KEY}"
+    for suffix in ("", "-test", "-sandbox") for path in ("r", "a")
+]
+GEMINI_PLAN = {"client_id": GOOGLE_ID, "issuer": ORIGIN, "audience": "https://worlds.example/mcp",
+               "profile": "assistant.v1"}
+GOOGLE_DOCUMENT = {
+    "client_id": GOOGLE_ID, "client_name": "Google", "redirect_uris": GOOGLE_CALLBACKS,
+    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+    "token_endpoint_auth_method": "none", "scope": SCOPE,
+}
+
+
+@pytest.mark.parametrize("identifier", [
+    GOOGLE_ID + "?extra", GOOGLE_ID + "/other", GOOGLE_ID.replace(".com/", ".com.invalid/"),
+    GOOGLE_ID.replace("https:", "http:"), GOOGLE_ID + "#" + GOOGLE_KEY,
+])
+def test_gemini_rejects_unknown_sources_before_fetch(monkeypatch, identifier):
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", ORIGIN)
+    fetch = Mock(side_effect=AssertionError("unexpected HTTP call"))
+    monkeypatch.setattr("src.Util.oauth.http.guarded_get_json", fetch)
+    with pytest.raises(ValueError):
+        provision_gemini({**GEMINI_PLAN, "client_id": identifier}, apply=True)
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    {"client_id": GOOGLE_ID + "b"}, {"client_secret": "fake"}, {"token_endpoint_auth_method": "client_secret_post"},
+    {"redirect_uris": GOOGLE_CALLBACKS + ["https://unrelated.example/return"]},
+    {"redirect_uris": [uri + "b" for uri in GOOGLE_CALLBACKS]},
+    {"grant_types": ["authorization_code"]},
+])
+def test_gemini_rejects_changed_document_before_sql(monkeypatch, changes):
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", ORIGIN)
+    monkeypatch.setattr("src.Util.oauth.http.guarded_get_json", lambda _: (GOOGLE_DOCUMENT | changes, {}))
+    monkeypatch.setattr("src.Util.db_config.get_connection", lambda: pytest.fail("unexpected SQL"))
+    with pytest.raises(ValueError):
+        provision_gemini(GEMINI_PLAN, apply=True)
 
 
 def test_historical_restrictions_belong_to_the_original_unmodified_link():
@@ -119,6 +160,60 @@ def catalog_db(real_db_conn, monkeypatch):
     catalog = Catalog()
     catalog.bootstrap(Settings(ORIGIN))
     return catalog
+
+
+@pytest.mark.real_db
+async def test_gemini_registration_is_scoped_repeatable_and_public(pilot, catalog_db, real_db_conn, monkeypatch):
+    from src.Util.db_transaction import current_connection
+    from src.Util import db_config
+
+    db = catalog_db
+    target = db.save_resource(admin.ResourceCreate(
+        display_name="Worlds", audience=GEMINI_PLAN["audience"], enabled=True,
+        project_hashes=["project-a"], profiles=["assistant.v1"],
+    ))
+    other = db.save_resource(admin.ResourceCreate(
+        display_name="Other", audience="https://other.example/mcp", enabled=True,
+        project_hashes=["project-a"], profiles=["assistant.v1"],
+    ))
+    borrowed = Mock(wraps=real_db_conn)
+    borrowed.close = Mock()
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", ORIGIN)
+    monkeypatch.setattr(db_config, "get_connection", lambda: borrowed)
+    monkeypatch.setattr("src.mcp_auth.catalog.get_connection", lambda: current_connection() or borrowed)
+    fetch = Mock(return_value=(GOOGLE_DOCUMENT, {}))
+    monkeypatch.setattr("src.Util.oauth.http.guarded_get_json", fetch)
+    assert provision_gemini(GEMINI_PLAN)["action"] == "create"
+    assert not db.client(GOOGLE_ID)
+    assert provision_gemini(GEMINI_PLAN, apply=True)["action"] == "created"
+    assert provision_gemini(GEMINI_PLAN, apply=True)["action"] == "unchanged"
+    fetch.assert_called_with(GOOGLE_ID)
+    client = db.client(GOOGLE_ID)
+    assert client.revision == 1 and not client.secret_digest
+    assert set(client.redirect_uris) == set(GOOGLE_CALLBACKS)
+    assert client.resource_ids == (target["id"],)
+    assert not db.resource_bindings(db.resource_by_id(other["id"]))
+    with pytest.raises(ValueError, match="differs"):
+        provision_gemini(GEMINI_PLAN | {"audience": "https://other.example/mcp"}, apply=True)
+    assert db.client(GOOGLE_ID) == client
+
+    for method in ("client", "resource_for", "resource_by_id", "resource_bindings"):
+        setattr(pilot.catalog, method, getattr(db, method))
+    fetch.reset_mock()
+    params = dict(client_id=GOOGLE_ID, resource=GEMINI_PLAN["audience"], redirect_uri=GOOGLE_CALLBACKS[0], scope=SCOPE)
+    invalid = await pilot.http.get("/oauth/authorize", params=authorization(
+        **(params | {"redirect_uri": GOOGLE_CALLBACKS[0] + "b"}))[0])
+    assert invalid.status_code == 400 and "location" not in invalid.headers
+    denied = await pilot.http.get("/oauth/authorize", params=authorization(
+        **(params | {"resource": "https://other.example/mcp"}))[0])
+    assert denied.status_code == 302 and "invalid_target" in denied.headers["location"]
+    pair = await issue(pilot, **params)
+    identity = await introspect(pilot, pair["access_token"], target["id"], target["secret"])
+    assert identity["client_id"] == GOOGLE_ID and identity["binding"]["profile"] == "assistant.v1"
+    assert not (await introspect(pilot, pair["access_token"], other["id"], other["secret"]))["active"]
+    links = await pilot.http.post("/oauth/resource-bindings", auth=(target["id"], target["secret"]))
+    assert links.json()["bindings"] == [dict(identity["binding"], client_id=GOOGLE_ID)]
+    fetch.assert_not_called()
 
 
 @pytest.mark.real_db
@@ -242,6 +337,7 @@ async def test_resource_ids_projection_never_authorizes_a_missing_pair(pilot):
 
 
 PUBLISHED_CLIENTS = [
+    (GOOGLE_ID, GOOGLE_CALLBACKS, GOOGLE_CALLBACKS[0]),
     ("https://claude.ai/oauth/mcp-oauth-client-metadata", ["https://claude.ai/api/mcp/auth_callback"],
      "https://claude.ai/api/mcp/auth_callback"),
     ("https://chatgpt.com/oauth/codex/client.json", ["http://127.0.0.1/callback", "http://localhost/callback"],

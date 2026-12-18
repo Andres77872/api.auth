@@ -401,7 +401,7 @@ for provisioning and backup requirements.
 | Procedure | Description |
 |-----------|-------------|
 | `sp_log_api_request` | Log API request start |
-| `sp_update_api_response` | Log API response completion |
+| `sp_update_api_response` | Log API response completion (`is_success` for 2xx and 3xx; the API writes `duration_ms`) |
 | `sp_get_audit_logs` | Query audit logs with filters |
 | `sp_count_audit_logs` | Count matching audit logs |
 | `sp_get_audit_statistics` | Get audit statistics |
@@ -577,7 +577,7 @@ For an existing installation, use the
 
 | Trigger | Table | Event | Activity Type |
 |---------|-------|-------|---------------|
-| `trg_after_user_insert` | `users` | INSERT | `user_registration` |
+| `trg_after_user_insert` | `users` | INSERT | `user_registration`, the only row of a registration; actor is the creator, or the account itself |
 | `tr_users_updated_at` | `users` | BEFORE UPDATE | None; sets `updated_at` unless only `last_login` changed |
 | `trg_after_user_update` | `users` | UPDATE | `user_update/type_changed/status_change`; nothing when only `last_login` changed |
 | `trg_after_user_delete` | `users` | DELETE | `user_deleted` |

@@ -36,19 +36,21 @@ so nobody except root can reach it yet. Next steps are in
 
 ## List projects
 
-`GET /projects` — query `limit` (default `10`, max `500`), `offset`, `search`:
+`GET /projects` — query `limit` (default `10`, max `500`), `offset`, `search`, `sort_by`
+(`name` or `created_at`) and `sort_order` (`asc` or `desc`):
 
 ```bash
-curl "http://localhost:8000/projects?limit=50&offset=0" \
+curl "http://localhost:8000/projects?limit=50&offset=0&search=shop&sort_by=name" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
 What comes back depends on the caller: root sees every active, non-archived project, an admin
 user sees their assigned projects, and everyone else sees the projects they reach through groups.
-`search` filters by name or description for root and admin users only.
+Every `search` word must appear in the project's name, description or hash.
 
-For root callers `pagination.total` is the page size and `has_more` is always `false`. Page until
-a page returns fewer than `limit` rows.
+`pagination.total` counts every match and `has_more` says whether another page follows, for
+every caller. Without `sort_by`, root gets the newest projects first unless it searches; everyone
+else gets them by name.
 
 ## Get a project
 

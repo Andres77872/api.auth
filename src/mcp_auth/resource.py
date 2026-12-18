@@ -209,9 +209,9 @@ class ProjectResource:
 
         def audit(record):
             logger.info(
-                "MCP tool=%s client=%s actor=%s ok=%s status=%s",
+                "MCP tool=%s client_hash=%s actor=%s ok=%s status=%s",
                 spec.id,
-                identity["client_id"],
+                fingerprint(identity["client_id"])[:12],
                 fingerprint(identity["sub"])[:12],
                 record["ok"],
                 record["status"],

@@ -29,7 +29,7 @@ def graph(real_factory, real_db_conn, monkeypatch):
         return pymysql.connect(**dict(_REAL_DB_CONFIG, cursorclass=pymysql.cursors.Cursor))
 
     for module in ("activity_logger", "api_audit_logger", "admin_group_scope", "db.db_user_directory",
-                   "db.db_audit_analytics", "db.db_users", "db.db_user_groups", "db.db_projects",
+                   "db.db_user_access", "db.db_audit_analytics", "db.db_users", "db.db_user_groups", "db.db_projects",
                    "db.db_global_roles", "db.db_permission_assignments", "db.db_api_keys", "db.db_oauth_connections",
                    "db.db_project_groups", "db.db_session_analytics",
                    "bulk_operations", "db_config"):

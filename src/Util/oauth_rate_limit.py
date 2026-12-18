@@ -19,6 +19,10 @@ from src.Util.auth_constants import OAUTH_CALLBACK_RATE_LIMIT_ENV, OAUTH_CALLBAC
 
 redis_client = None
 
+# Protect OAuth entry points and MCP token operations from repeated attempts.
+DEFAULT_START_LIMIT = 20
+DEFAULT_START_WINDOW_SECONDS = 60
+
 
 class OAuthRateLimitExceeded(RuntimeError):
     """Raised when an OAuth bucket exceeds its configured limit."""
@@ -42,8 +46,8 @@ class OAuthRateLimitDecision:
 
 @dataclass(frozen=True)
 class OAuthRateLimitPolicy:
-    start_limit: int = 20
-    start_window_seconds: int = 60
+    start_limit: int = DEFAULT_START_LIMIT
+    start_window_seconds: int = DEFAULT_START_WINDOW_SECONDS
     callback_limit: int = 30
     callback_window_seconds: int = 60
     state_consume_limit: int = 60
@@ -83,8 +87,8 @@ def load_oauth_rate_limit_policy(*, env: Mapping[str, str] | None = None) -> OAu
 
     oauth_config = load_oauth_settings(env=values)
     return OAuthRateLimitPolicy(
-        start_limit=_env_int(values, OAUTH_START_RATE_LIMIT_ENV, 20),
-        start_window_seconds=_env_int(values, OAUTH_START_RATE_WINDOW_SECONDS_ENV, 60),
+        start_limit=_env_int(values, OAUTH_START_RATE_LIMIT_ENV, DEFAULT_START_LIMIT),
+        start_window_seconds=_env_int(values, OAUTH_START_RATE_WINDOW_SECONDS_ENV, DEFAULT_START_WINDOW_SECONDS),
         callback_limit=_env_int(values, OAUTH_CALLBACK_RATE_LIMIT_ENV, 30),
         callback_window_seconds=_env_int(values, OAUTH_CALLBACK_RATE_WINDOW_SECONDS_ENV, 60),
         state_consume_limit=_env_int(values, OAUTH_STATE_CONSUME_RATE_LIMIT_ENV, 60),
@@ -162,6 +166,36 @@ class OAuthRateLimiter:
             limit=self.policy.start_limit,
             window_seconds=self.policy.start_window_seconds,
         )
+
+    def _consume_mcp_bucket(self, bucket: str, key: str) -> None:
+        # Create the window and charge it atomically on the shared Redis clock.
+        # Never leave a permanent IP ban if a worker exits between INCR and EXPIRE.
+        with self.redis.pipeline() as pipe:
+            pipe.set(key, 0, ex=self.policy.start_window_seconds, nx=True)
+            pipe.incr(key)
+            pipe.ttl(key)
+            _, count, ttl = pipe.execute()
+        if count > self.policy.start_limit:
+            raise OAuthRateLimitExceeded(bucket=bucket, limit=self.policy.start_limit, retry_after=ttl)
+
+    def check_mcp_failures(self, *, action: str, ip_address: str, record: bool = False) -> None:
+        """Gate an exhausted address before client lookup. Only charge failed requests."""
+        key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-failures", action, _digest(ip_address))
+        if record:
+            self._consume_mcp_bucket("mcp-failures", key)
+        elif int(self.redis.get(key) or 0) >= self.policy.start_limit:
+            raise OAuthRateLimitExceeded(bucket="mcp-failures", limit=self.policy.start_limit,
+                                         retry_after=self._ttl(key, self.policy.start_window_seconds))
+
+    def check_mcp_grant(self, *, action: str, user_hash: str, client_id: str) -> None:
+        """Share the configured token budget across one verified caller's grants.
+
+        Client URLs and user hashes are case-sensitive. Do not normalize them or
+        let an additional resource, token or grant create another budget.
+        """
+        key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-grant", action,
+                          hashlib.sha256(user_hash.encode()).hexdigest(), client_id)
+        self._consume_mcp_bucket("mcp-grant", key)
 
     def check_callback(self, *, ip_address: str, state_fingerprint: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(

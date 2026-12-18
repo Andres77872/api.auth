@@ -38,6 +38,15 @@ The activity feed passes `activity_type_filter` as `p_activity_code`, and user a
 
 ## API audit log
 
+### `sp_update_api_response`
+
+Completes the row `sp_log_api_request` wrote: status, response body, headers and size,
+`response_timestamp`, error fields, resource guess, tags and `security_event`. It sets
+`is_success` to true for 2xx and 3xx and false for 4xx and 5xx. It does not write `duration_ms`:
+the timestamps are whole seconds, so `APIAuditLogger.log_response` writes the duration the
+middleware measured, after the call and in the same transaction. A row completed by calling the
+procedure alone keeps `duration_ms = NULL`.
+
 ### `sp_get_audit_logs`
 
 Newest first. `p_days` defaults to `30` when `NULL`; every other `NULL` filter is ignored.
@@ -90,8 +99,10 @@ CALL sp_get_security_events(50, 0, 7);
 
 ### `sp_get_failed_requests`
 
-Rows with `is_success = FALSE`, newest first; `p_days` defaults to `7`. Returns the request
-identity, user, client IP, status, error fields, timestamp, duration and `username`.
+Rows with `is_success = FALSE` (4xx and 5xx; older rows can include redirects, see
+[troubleshooting](troubleshooting.md#redirects-counted-as-failed-requests)), newest first; `p_days`
+defaults to `7`. Returns the request identity, user, client IP, status, error fields, timestamp,
+duration and `username`.
 
 ```sql
 CALL sp_get_failed_requests(50, 0, 7);

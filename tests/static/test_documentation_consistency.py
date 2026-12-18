@@ -30,7 +30,7 @@ ROUTE_COUNTS = {
     "admin_dashboard.py": 8,
     "admin_oauth.py": 19,
     "admin_patreon.py": 8,
-    "admin_project_groups.py": 7,
+    "admin_project_groups.py": 8,
     "admin_user_groups.py": 13,
     "api_keys.py": 7,
     "assistant.py": 0,  # WebSocket endpoint, no HTTP operations.
@@ -41,7 +41,7 @@ ROUTE_COUNTS = {
     "bulk_operations.py": 4,
     "email_templates.py": 9,
     "email_webhooks.py": 1,
-    "global_roles.py": 28,
+    "global_roles.py": 31,
     "internal_billing.py": 6,
     "internal_email.py": 5,
     "internal_patreon.py": 2,
@@ -191,11 +191,11 @@ def test_route_inventory_matches_source_and_central_indexes():
     }
 
     assert actual == ROUTE_COUNTS
-    assert sum(actual.values()) == 242
+    assert sum(actual.values()) == 246
 
     for index in CENTRAL_INDEXES:
         text = index.read_text(encoding="utf-8")
-        assert re.search(r"\b242\b.*\b27\b|\b27\b.*\b242\b", text, re.DOTALL)
+        assert re.search(r"\b246\b.*\b27\b|\b27\b.*\b246\b", text, re.DOTALL)
         for module, count in ROUTE_COUNTS.items():
             assert re.search(
                 rf"`{re.escape(module)}`[^\n]*\|\s*{count}\s*\|",

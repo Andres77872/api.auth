@@ -1,6 +1,6 @@
 # Roles
 
-The roles suite covers the `/roles` API (`src/routes/global_roles.py`, 28 routes): defining global
+The roles suite covers the `/roles` API (`src/routes/global_roles.py`, 31 routes): defining global
 permissions, bundling them into permission groups, linking groups to roles, giving each user one
 global role, and keeping per-project role catalogs. Operators and delegated role managers use the
 write routes; any signed-in client can read the catalog of roles, groups, and permissions. Assigning
@@ -31,6 +31,7 @@ project ─► role catalog                                          (metadata o
 | Permission groups | `/roles/permission-groups`, `/roles/permission-groups/{group_hash}` | 5 |
 | Group to permission links | `/roles/permission-groups/{group_hash}/permissions[/{permission_hash}]` | 3 |
 | Permissions | `/roles/permissions`, `/roles/permissions/{permission_hash}` | 5 |
+| Reverse lookups | `/roles/{role_hash}/permissions`, `/roles/permission-groups/{group_hash}/roles`, `/roles/permissions/{permission_hash}/permission-groups` | 3 |
 | User role | `/roles/users/me/role`, `/roles/users/{user_hash}/role` | 4 |
 | Project role catalog | `/roles/projects/{project_hash}/catalog/roles[/{role_hash}]` | 3 |
 
@@ -52,7 +53,8 @@ many users and is documented here too. Full contract: [Roles reference](referenc
   `VAL_3001` for required fields; optional-only `PUT`s silently change nothing).
 - **Soft deletes.** Deleting a role, group, or permission marks it inactive and keeps its name taken.
   It stops granting at once, through every source; links to it are kept as history.
-- **Pagination.** `pagination.total` is the size of the returned page, not the overall count.
+- **Pagination.** The list routes return at most `100` items a page; `pagination.total` counts every
+  active item and `pagination.has_more` says whether another page follows.
 - **Timing.** Changes reach consumers' existing tokens within about 30 seconds (`VALIDATE_CACHE_TTL`)
   without a new login.
 

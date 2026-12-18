@@ -11,7 +11,7 @@ cookie). "Admin scope" means root, or an admin user assigned to administer the p
 
 | Path | Method | Who | Input | Purpose |
 | --- | --- | --- | --- | --- |
-| `/projects` | GET | Any user type | Query: `limit`, `offset`, `search` | List the projects the caller can see |
+| `/projects` | GET | Any user type | Query: `limit`, `offset`, `search`, `sort_by`, `sort_order` | List the projects the caller can see |
 | `/projects` | POST | Root | Form: `project_name`, `project_description` | Create a project and its default groups |
 | `/projects/{project_hash}` | GET | Admin scope or group reach | Path only | Project, caller's access, statistics, project groups |
 | `/projects/{project_hash}` | PUT | Admin scope | Form: `project_name`, `project_description` | Change name and/or description |
@@ -44,8 +44,10 @@ never includes archived projects.
 | Route | Parameter | Type | Default | Range | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `GET /projects` | `limit` | int | `10` | 1-500 | Page size |
-| `GET /projects` | `offset` | int | `0` | 0 or more | Ignored for root when `search` is set |
-| `GET /projects` | `search` | string | none | | Root and admin callers only: substring of name or description, sorted by name. Whitespace-only returns `400`. Ignored for consumers |
+| `GET /projects` | `offset` | int | `0` | 0 or more | Matching projects to skip |
+| `GET /projects` | `search` | string | none | Up to 200 characters | Words (up to 8). Each must appear, case-insensitively, in the project's name, description or `project_hash`; `%` and `_` are literal. A blank value lists every project |
+| `GET /projects` | `sort_by` | string | see notes | `name`, `created_at` | Omitted: `created_at` for root callers without a search, `name` otherwise |
+| `GET /projects` | `sort_order` | string | see notes | | `desc` (case-insensitive) sorts descending, anything else ascending. Omitted: `desc` for `created_at`, `asc` for `name` |
 | `GET /projects/{project_hash}/members` | `limit` | int | `50` | 1-100 | Page size |
 | `GET /projects/{project_hash}/members` | `offset` | int | `0` | 0 or more | |
 | `GET /projects/{project_hash}/members` | `user_type` | string | none | `root`, `admin`, `consumer` | Exact match |
@@ -96,11 +98,13 @@ be `null`.
 | Root or admin user | `admin_access` | `admin_access` |
 | Anyone else | `group_access` | `user_group` |
 
-Each item also has `project_hash`, `project_name` and `project_description`.
+Each item also has `project_hash`, `project_name`, `project_description` and `created_at`.
 
-Pagination: for admin users and consumers `pagination.total` is the full count and `has_more` is
-correct. For root, `total` is the number of rows on the page, so `has_more` is always `false`; keep
-paging until a page has fewer than `limit` rows.
+Pagination is the same for every caller: `search` filters before the page is cut,
+`pagination.total` counts every match and `has_more` says whether another page follows. Ties in
+the sort order fall back to the project's id, so consecutive pages never overlap or skip a project.
+`400` `VAL_3001` answers a `limit` outside 1-500, a `search` over 200 characters or an unknown
+`sort_by`.
 
 ### Project details
 
@@ -122,7 +126,7 @@ paging until a page has fewer than `limit` rows.
 | `total_users` | Distinct users with an active membership in a user group that holds an active grant to a project group containing the project. Root users count only if they are such members |
 | `total_groups` | User groups with an active grant to a project group containing the project |
 | `total_project_groups` | Project groups the project is actively assigned to |
-| `group_distribution` | Object mapping each such user group's name to its active member count, largest first; groups with no members appear with `0` |
+| `group_distribution` | Object mapping each such user group's name to its active member count, largest first; groups with no members appear with `0`. Root sees every group; an admin of the project sees only the groups fully in their scope, the ones `GET /projects/{project_hash}/groups` lists; other callers get `{}`. The totals above still count every group |
 
 ```json
 {

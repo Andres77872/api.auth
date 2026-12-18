@@ -82,12 +82,13 @@ async def test_admin_list_projects_returns_200(client, fake_redis, patched_db_co
 
     admin_user = _make_user()
     project = _make_project()
+    project.project_created = None
 
     with (
         patch("src.Util.db.validate_session", return_value=session),
         patch("src.routes.projects.validate_session", return_value=session),
         patch("src.routes.projects.get_user_by_hash", return_value=admin_user),
-        patch("src.routes.projects.list_all_projects", return_value=[project]),
+        patch("src.routes.projects.project_page", return_value=([project], 1)) as page,
         patch("src.routes.projects.get_user_groups_for_user", return_value=[]),
         patch("src.routes.projects.get_project_groups_for_project", return_value=[]),
         patch("src.routes.projects.get_project_stats", return_value={}),
@@ -99,7 +100,9 @@ async def test_admin_list_projects_returns_200(client, fake_redis, patched_db_co
 
     assert response.status_code == 200
     data = response.json()
-    assert "projects" in data or "data" in data
+    assert [p["project_hash"] for p in data["projects"]] == ["prj-test-001"]
+    # An admin user's page is limited to the projects it administers.
+    assert page.call_args.args[0] == frozenset({"1"})
 
 
 @pytest.mark.asyncio

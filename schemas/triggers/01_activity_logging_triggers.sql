@@ -14,13 +14,17 @@ DELIMITER //
 -- USERS TABLE TRIGGERS
 -- ===================================================================================
 
+-- The one user_registration row for every new account, whatever created it: POST
+-- /auth/register, the admin and root creation routes, OAuth provisioning or a script.
+-- The registration route writes no row of its own. The actor is the creator; an account
+-- with no creator (self-registration, OAuth sign-up) is its own actor.
 DROP TRIGGER IF EXISTS trg_after_user_insert//
 CREATE TRIGGER trg_after_user_insert AFTER INSERT ON users FOR EACH ROW
 BEGIN
     INSERT INTO activity_logs (id, user_id, activity_type, details, target_user_id, metadata, severity_level, created_at)
     VALUES (
         CONCAT('act-log-', UUID()),
-        NEW.created_by,
+        COALESCE(NEW.created_by, NEW.id),
         'user_registration',
         CONCAT('User created: ', NEW.username, ' (', NEW.user_type, ')'),
         NEW.id,

@@ -268,6 +268,67 @@ class TestListProjectApiKeys:
         assert total == 3
 
 
+class TestApiKeyPage:
+    """api_key_page filters, counts and pages with one SQL predicate."""
+
+    @staticmethod
+    def _run(total, rows=(), **kwargs):
+        from src.Util.db.db_api_keys import api_key_page
+        mock_conn, mock_cursor = _make_mock_cursor()
+        mock_cursor.fetchone.return_value = (total,)
+        mock_cursor.description = [("id",)]
+        mock_cursor.fetchall.return_value = list(rows)
+        with patch("src.Util.db.db_api_keys.get_connection", return_value=mock_conn):
+            result = api_key_page(**kwargs)
+        return result, [call.args for call in mock_cursor.execute.call_args_list]
+
+    def test_filters_before_paging_and_breaks_ties_by_id(self):
+        (keys, total), queries = self._run(
+            7, rows=[("k1",)], owner_user_id="u1", project_ids={"p2", "p1"}, active_only=True,
+            include_root=False, limit=5, offset=5,
+        )
+
+        assert (keys, total) == ([{"id": "k1"}], 7)
+        (count_sql, count_params), (page_sql, page_params) = queries
+        assert count_sql.startswith("SELECT COUNT(*) ")
+        predicate = count_sql.split(" WHERE ", 1)[1]
+        assert f" WHERE {predicate} ORDER BY" in page_sql, "the page and its count must share one predicate"
+        for clause in ("apk.owner_user_id = %s", "apk.project_id IN (%s,%s)", "apk.is_active = TRUE",
+                       "u.user_type <> 'root'"):
+            assert clause in predicate
+        assert count_params == ["u1", "p1", "p2"]
+        assert page_params == ["u1", "p1", "p2", 5, 5]
+        assert page_sql.endswith("ORDER BY apk.created_at DESC, apk.id DESC LIMIT %s OFFSET %s")
+        assert "secret_hash" not in page_sql
+
+    def test_without_filters_it_reads_every_key(self):
+        (_, total), queries = self._run(2, rows=[("k1",), ("k2",)], limit=10, offset=0)
+
+        assert total == 2
+        assert all(" WHERE " not in sql for sql, _ in queries)
+
+    def test_no_projects_match_nothing_without_a_query(self):
+        from src.Util.db.db_api_keys import api_key_page
+        with patch("src.Util.db.db_api_keys.get_connection") as get_connection:
+            assert api_key_page(project_ids=[], limit=10, offset=0) == ([], 0)
+        get_connection.assert_not_called()
+
+    def test_an_offset_past_the_end_skips_the_page_query(self):
+        (keys, total), queries = self._run(3, owner_user_id="u1", limit=10, offset=3)
+
+        assert (keys, total) == ([], 3)
+        assert len(queries) == 1
+
+    def test_a_database_error_raises_instead_of_answering_an_empty_page(self):
+        import pymysql
+        from src.Util.db.db_api_keys import api_key_page
+        from src.Util.error_handler import DatabaseError
+        with patch("src.Util.db.db_api_keys.get_connection",
+                   side_effect=pymysql.err.OperationalError(2003, "database down")):
+            with pytest.raises(DatabaseError):
+                api_key_page(owner_user_id="u1", limit=10, offset=0)
+
+
 class TestUpdateApiKey:
     """Test update_api_key calls sp_update_api_key and conditionally invalidates cache."""
 

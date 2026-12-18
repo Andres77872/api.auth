@@ -91,7 +91,7 @@ The checks read only active groups and permissions, through the same flags as th
 resolver (`sp_global_get_user_permissions`), so a role can never grant a reserved name the check does
 not see. A soft-deleted permission group grants nothing, even while still linked. The `/permissions`
 assignment routes apply the same root-only rule to permission groups, because a user-group or direct
-grant of `manage_roles` opens that router.
+grant of `manage_roles` opens that router's catalog writes.
 
 ## Design decisions
 

@@ -37,6 +37,7 @@ _FIXTURE = {
     "catalog_failed": 1,
     "catalog_archived": 0,
     "projects_mapped": 6,
+    "catalog_sync_issue_groups": 2,
 }
 
 
@@ -62,7 +63,13 @@ async def _client(module):
 @pytest.mark.asyncio
 async def test_admin_metrics_returns_counts(monkeypatch):
     module = _route_module()
-    monkeypatch.setattr(module.db_billing, "get_billing_admin_metrics", lambda: dict(_FIXTURE))
+    calls = []
+
+    def billing_metrics(**kwargs):
+        calls.append(kwargs)
+        return dict(_FIXTURE)
+
+    monkeypatch.setattr(module.db_billing, "billing_metrics", billing_metrics)
     async with _client(module) as client:
         resp = await client.get(METRICS_PATH)
 
@@ -76,6 +83,8 @@ async def test_admin_metrics_returns_counts(monkeypatch):
     assert metrics["credit_packages"] == 3
     assert metrics["catalog_failed"] == 1
     assert metrics["projects_mapped"] == 6
+    assert metrics["catalog_sync_issue_groups"] == 2
+    assert calls == [{"owner_id": None, "project_ids": frozenset()}], "root: one query over every group"
 
     # The schema deliberately has count names mentioning webhook-secret
     # readiness. Prove the stronger property: every emitted metric is an integer,
@@ -87,7 +96,7 @@ async def test_admin_metrics_returns_counts(monkeypatch):
 @pytest.mark.asyncio
 async def test_admin_metrics_degrades_to_zero_when_db_empty(monkeypatch):
     module = _route_module()
-    monkeypatch.setattr(module.db_billing, "get_billing_admin_metrics", lambda: None)
+    monkeypatch.setattr(module.db_billing, "billing_metrics", lambda **_: {})
     async with _client(module) as client:
         resp = await client.get(METRICS_PATH)
 
@@ -95,3 +104,4 @@ async def test_admin_metrics_degrades_to_zero_when_db_empty(monkeypatch):
     metrics = resp.json()["metrics"]
     assert metrics["groups_total"] == 0
     assert metrics["subscription_plans"] == 0
+    assert metrics["catalog_sync_issue_groups"] == 0

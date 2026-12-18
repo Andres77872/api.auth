@@ -14,7 +14,7 @@ from functools import wraps
 from datetime import datetime, timezone
 from inspect import signature
 
-from fastapi import Request, HTTPException
+from fastapi import Request, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.log_context_models import LogContext, UnauthenticatedLogContext, OperationMetadata
@@ -65,6 +65,35 @@ _FAILURE_ACTIVITY_TYPES = {
 
 def _failure_activity_type(activity_type: ActivityType) -> str:
     return _FAILURE_ACTIVITY_TYPES.get(activity_type, activity_type).value
+
+
+# request.state flag. A handler sets it, through mark_activity_not_performed, when it answers
+# normally but did not do what its activity type names: a neutral 202 for an email it did
+# not queue, or an idempotent replay of a request already logged.
+ACTIVITY_NOT_PERFORMED_STATE = "activity_not_performed"
+
+
+def mark_activity_not_performed(request: Optional[Request]) -> None:
+    """Make log_and_handle_errors skip the success row for this request."""
+    if request is not None:
+        setattr(request.state, ACTIVITY_NOT_PERFORMED_STATE, True)
+
+
+def _operation_performed(request: Optional[Request], result: Any) -> bool:
+    """Whether a handler that returned without raising did what its activity type names."""
+    # A handler that refuses by returning a response, such as a 429 with Retry-After, did
+    # nothing. Only an exception produces a failure row, so this writes no row at all.
+    if isinstance(result, Response) and result.status_code >= 400:
+        return False
+    if request is None:
+        return True
+    return getattr(request.state, ACTIVITY_NOT_PERFORMED_STATE, False) is not True
+
+
+def _verified_project_id(request: Optional[Request]) -> Optional[str]:
+    """The single project the operation checked access to, if the handler named one."""
+    candidate = getattr(request.state, "audit_affected_project_id", None) if request is not None else None
+    return candidate if isinstance(candidate, str) and candidate else None
 
 
 # Parameter the decorators inject themselves; it is never a request input.
@@ -234,7 +263,7 @@ def log_and_handle_errors(
                     duration = (datetime.now(timezone.utc) - start_time).total_seconds()
                     
                     # Phase 2.3: Log to activity logger — async via BackgroundTasks if available
-                    if activity_type:
+                    if activity_type and _operation_performed(request, result):
                         if ASYNC_ACTIVITY_LOGGING:
                             background_tasks = kwargs.get('background_tasks')
                             if background_tasks is not None:
@@ -505,6 +534,9 @@ def log_unauthenticated_operation(
                                     project_id = result.project.get('id')
                         
                         if user_id:
+                            # A sign-in names the project it checked access to (the responses
+                            # carry no project id). The row then shows in that project's feed.
+                            affected_project_id = _verified_project_id(request)
                             ActivityLogger.log_activity(
                                 user_id=str(user_id),
                                 activity_type=activity_type.value,
@@ -514,7 +546,8 @@ def log_unauthenticated_operation(
                                     "duration_seconds": duration,
                                     "request_id": request_id
                                 },
-                                project_id=project_id,
+                                project_id=project_id or affected_project_id,
+                                affected_project_id=affected_project_id,
                                 ip_address=log_context.ip_address,
                                 user_agent=log_context.user_agent
                             )

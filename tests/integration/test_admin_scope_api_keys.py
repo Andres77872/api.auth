@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pymysql
 import pytest
 
 from tests.integration.admin_scope_support import (
-    ADMIN, AUTH, CONSUMER_ADMIN, MEMBER_A, MEMBER_B, PROJECT_A, PROJECT_B, ROOT, directory, router_client, session_for,
+    ADMIN, AUTH, CONSUMER_ADMIN, MEMBER_A, MEMBER_B, PROJECT_A, PROJECT_B, PROJECTS, ROOT, directory, router_client,
+    session_for,
 )
 
 
@@ -37,16 +39,21 @@ KEYS = [
 ]
 
 
-def _page(rows, limit, offset):
+def _key_page(*, limit, offset, owner_user_id=None, project_ids=None, active_only=False, include_root=True):
+    """``api_key_page`` over ``KEYS`` (newest first): every filter applies before the page is cut."""
+    projects = None if project_ids is None else {str(project_id) for project_id in project_ids}
+    rows = [
+        key for key in KEYS
+        if (owner_user_id is None or key["owner_user_id"] == owner_user_id)
+        and (projects is None or key["project_id"] in projects)
+        and (not active_only or key["is_active"])
+        and (include_root or key["owner_user_id"] != ROOT.id)
+    ]
     return rows[offset:offset + limit], len(rows)
 
 
-def _seams():
-    by_user = MagicMock(side_effect=lambda owner_user_id, limit=50, offset=0: _page(
-        [k for k in KEYS if k["owner_user_id"] == owner_user_id], limit, offset))
-    by_project = MagicMock(side_effect=lambda project_id, limit=50, offset=0, active_only=False, include_root=True: _page(
-        [k for k in KEYS if k["project_id"] == project_id and (include_root or k["owner_user_id"] != ROOT.id)], limit, offset))
-    return [(f"{API_KEYS}.list_user_api_keys", by_user), (f"{API_KEYS}.list_project_api_keys", by_project)]
+def _seams(page=None):
+    return [(f"{API_KEYS}.api_key_page", page or MagicMock(side_effect=_key_page))]
 
 
 async def _list(caller, **params):
@@ -147,3 +154,87 @@ async def test_admin_cannot_issue_or_manage_root_owned_credentials():
         writer.assert_not_called()
     response = await _list(ADMIN, user_hash=ROOT.user_hash, project_hash=PROJECT_A.project_hash)
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_without_filters_pages_across_all_its_projects():
+    # Each project used to be read with the same offset, so later pages lost keys.
+    page = MagicMock(side_effect=_key_page)
+    extra = [
+        *_seams(page),
+        ("src.Util.db.get_admin_assigned_projects", MagicMock(return_value=[PROJECT_A.id, PROJECT_B.id])),
+    ]
+    with directory(session_for(ADMIN), extra=extra):
+        async with router_client(API_KEYS) as client:
+            pages = [
+                await client.get("/api-keys", params={"limit": 3, "offset": offset}, headers=AUTH)
+                for offset in (0, 3)
+            ]
+
+    assert [response.status_code for response in pages] == [200, 200], [response.text for response in pages]
+    listed = [key["id"] for response in pages for key in response.json()["data"]["keys"]]
+    assert sorted(listed) == ["k1", "k2", "k3", "k4"], "keys repeated or lost between pages (root's k5 stays out)"
+    assert [response.json()["data"]["total"] for response in pages] == [4, 4]
+    assert page.call_count == 2
+    for call in page.call_args_list:
+        assert set(call.kwargs["project_ids"]) == {PROJECT_A.id, PROJECT_B.id}
+        assert call.kwargs["include_root"] is False
+
+
+OWN_KEYS = "src.routes.user_api_keys"
+
+
+async def _own_keys(page, **params):
+    extra = [
+        (f"{OWN_KEYS}.api_key_page", page),
+        (f"{OWN_KEYS}.get_project_by_hash", MagicMock(side_effect=lambda project_hash, *a, **k: PROJECTS.get(project_hash))),
+    ]
+    with directory(session_for(MEMBER_A), extra=extra):
+        async with router_client(OWN_KEYS) as client:
+            return await client.get("/users/api-keys", params=params, headers=AUTH)
+
+
+@pytest.mark.asyncio
+async def test_own_key_filters_apply_before_the_page_is_cut():
+    # The newest key (k1) is in project A; filtering the cut page used to leave it empty with total 0.
+    page = MagicMock(side_effect=_key_page)
+    response = await _own_keys(page, project_hash=PROJECT_B.project_hash, active_only="true", limit=1)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [key["id"] for key in data["keys"]] == ["k2"]
+    assert data["total"] == 1
+    page.assert_called_once_with(
+        owner_user_id=MEMBER_A.id, project_ids=[PROJECT_B.id], active_only=True, limit=1, offset=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_own_key_listing_rejects_an_unknown_project():
+    page = MagicMock(side_effect=_key_page)
+    response = await _own_keys(page, project_hash="ph-unknown")
+
+    assert response.status_code == 404, response.text
+    page.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("module_name", "caller", "path"),
+    [
+        (OWN_KEYS, MEMBER_A, "/users/api-keys"),
+        (API_KEYS, ADMIN, "/api-keys"),
+        (API_KEYS, ADMIN, f"/api-keys/projects/{PROJECT_A.project_hash}"),
+        (API_KEYS, ADMIN, f"/api-keys/users/{MEMBER_A.user_hash}"),
+    ],
+    ids=["own", "admin-all", "project", "user"],
+)
+async def test_a_failed_key_read_is_an_error_not_an_empty_list(module_name, caller, path):
+    down = MagicMock(side_effect=pymysql.err.OperationalError(2003, "database down"))
+    with directory(session_for(caller), extra=[("src.Util.db.db_api_keys.get_connection", down)]):
+        async with router_client(module_name) as client:
+            response = await client.get(path, headers=AUTH)
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"].startswith("DB_60")
+    down.assert_called()

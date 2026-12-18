@@ -77,11 +77,11 @@ users for reactivation and permanent deletion.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `limit` | int | `100` | Page size before admin filtering; not capped |
+| `limit` | int | `100` | Page size, 1-1000 |
 | `offset` | int | `0` | Rows to skip |
 | `sort_by` | string | `username` | `username`, `created_at`, `email`, `user_type`, `last_login`; other values sort by username |
 | `sort_order` | string | `asc` | `desc`; other values sort ascending |
-| `search` | string | - | Substring of `username` or the activated primary email |
+| `search` | string | - | Words (up to 8; at most 200 characters) that must each appear in `username`, the activated primary email or `user_hash`; case-insensitive; `%` and `_` match themselves |
 | `user_type_filter` | string | - | `root`, `admin`, `consumer`; not validated (an unknown value matches nothing) |
 | `group_filter` | string | - | User group name or hash; active memberships only |
 | `project_filter` | string | - | Project name or hash; users reaching it through user groups |
@@ -90,16 +90,20 @@ users for reactivation and permanent deletion.
 | `include_project_access` | bool | `true` | Fill each user's `projects` with `permissions` |
 
 The total counts distinct users matching all filters and the caller’s current scope, before pagination.
+Every sort ends with the user's ID, so consecutive pages neither repeat nor skip a user. A `limit`
+over 1000 or a longer `search` returns `400` `VAL_3001`.
 
 ### `GET /users/search/query`
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `q` | string | required | Substring of `username` or the activated primary email |
+| `q` | string | required | Words, as `search` on `GET /users/list` |
 | `user_type_filter` | string | - | `root`, `admin`, `consumer`; anything else returns `400` |
 | `limit` | int | `50` | Values above `100` become `100`; values below `1` become `50` |
 
 Only active users are searched, ordered by username. The search applies all filters and the caller’s current scope before the limit.
+`total_results` is the number of users returned; `total_matches` counts every match, so a client
+can say how many the limit left out.
 
 ### `GET /users/{user_hash}`
 
@@ -197,13 +201,18 @@ refresh and project switching leave it unchanged. A sign-in does not change `upd
 | `PUT /users/profile` | `user` (`user_hash`, `username`, `email`, `user_type`, `created_at`, `updated_at`) |
 | `GET /users/access-summary` | `access_summary.user` (`user_hash`, `username`, `user_type`, `user_type_details`, `email`), `user_groups[]` (as profile plus `projects_count`), `accessible_projects[]` (`project_hash`, `project_name`, `project_description`, `access_groups[]`, `effective_permissions[]`), `current_session` (only `project_hash` is filled), `summary` (`total_groups`, `total_projects`, `is_admin`, always `false`) |
 | `GET /users/list` | `users[]` (`user_hash`, `username`, `email`, `user_type`, `user_type_info`, `created_at`, `last_login`, `is_active`, `groups[]`, `projects[]` with `project_group` and `permissions`), `pagination` (`total`, `limit`, `offset`, `has_more`), `filters` |
-| `GET /users/search/query` | `users[]` (`user_hash`, `username`, `email`, `user_type`, `created_at`, `last_login`, `is_active`), `search_term`, `total_results`, `filters` (`user_type_filter`, `limit`) |
+| `GET /users/search/query` | `users[]` (`user_hash`, `username`, `email`, `user_type`, `created_at`, `last_login`, `is_active`), `search_term`, `total_results`, `total_matches`, `filters` (`user_type_filter`, `limit`) |
 | `GET /users/{user_hash}` | `user` (profile fields plus `groups[].projects_count` and `projects[].effective_permissions` / `access_groups` when requested). The top-level `permissions`, `groups`, `accessible_projects` and `statistics` are always empty or `null` |
 | `PUT /users/{user_hash}` | `user` (as `PUT /users/profile`), `updated_at` |
 
 `user_type_info` holds `user_id`, `user_hash`, `username`, `user_type`, `capabilities` and, per type,
 `accessible_projects` (project IDs; empty for root), `user_groups` (names), `assigned_project_ids`
 (admin) or `accessible_projects_details` (consumer).
+
+On `GET /users/list`, deactivated users listed with `include_inactive` also get a full
+`user_type_info`: the type comes from the row. A deactivated admin has no `assigned_project_ids`,
+because only active admins administer projects. The list reads the type info and permissions of a
+whole page in a few queries, so a page of 1000 costs the same as a page of 10.
 
 ### Lifecycle
 

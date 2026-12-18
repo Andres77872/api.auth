@@ -78,14 +78,6 @@ already inactive (revoked, or deactivated by the expiry sweep).
 
 ## Listing
 
-### A filtered page has fewer keys than `limit`, and `total` is small
-
-**Cause:** on `GET /users/api-keys`, `project_hash` and `active_only` filter the page after
-`limit`/`offset` are applied, and `total` counts only that filtered page.
-
-**Fix:** page through the unfiltered list and filter on the client. Admins can use
-`GET /api-keys/projects/{project_hash}`, which filters in the database.
-
 ### `active_only=true` still returns revoked or expired keys
 
 **Cause:** `active_only` is ignored by `GET /api-keys/users/{user_hash}` and by `GET /api-keys`
@@ -94,13 +86,6 @@ with `user_hash`. On other routes, a key that expired less than 5 minutes ago ke
 process is not running the sweep (look for `API key expiry sweep failed` in its logs).
 
 **Fix:** check `revoked_at` and compare `expires_at` with the current time on the client.
-
-### An admin list without filters looks incomplete
-
-**Cause:** with no filter, each administered project is read with the same `limit` and `offset`,
-then the results are joined and cut to `limit`. `offset` therefore applies per project.
-
-**Fix:** list per project with `GET /api-keys/projects/{project_hash}`.
 
 ## Validation
 

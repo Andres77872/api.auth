@@ -1,14 +1,15 @@
 # Permissions usage
 
 One task per section for the `/permissions` API. Examples assume the API at
-`http://localhost:8000` and an access token in `$TOKEN`; "admin" routes need a `root` or `admin`
-user, or a consumer holding `manage_roles` from any source. Field rules and response shapes are in
+`http://localhost:8000` and an access token in `$TOKEN`. User-group routes need root, or an `admin`
+user assigned to every project of the group; catalog writes ("admin") also accept a consumer holding
+`manage_roles` from any source. Field rules and response shapes are in
 [Permissions reference](reference.md). To create permission groups or change a user's role, use
 [Roles usage](../roles/usage.md).
 
 > [!IMPORTANT]
 > Assignments made here appear in the inspection endpoints but do not change what route guards
-> allow a consumer, except the `manage_roles` fallback of these `/permissions` admin routes. To change
+> allow a consumer, except the `manage_roles` fallback of the project catalog writes. To change
 > a consumer's auth-time permissions, change the permission groups of their role. See
 > [Permission resolution](resolution.md).
 
@@ -20,7 +21,8 @@ Only root may assign or remove a permission group that contains a
 
 ### Assign one group
 
-`POST /permissions/admin/user-groups/{group_hash}/permission-groups` — admin, form field
+`POST /permissions/admin/user-groups/{group_hash}/permission-groups` — root, or an admin assigned to
+every project of the group (only root may change an `admin_*` group), form field
 `permission_group_hash`:
 
 ```bash
@@ -56,7 +58,8 @@ curl "http://localhost:8000/permissions/admin/user-groups/$USER_GROUP_HASH/permi
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Returns `permission_groups` (active links to active groups, with `assigned_at`) and `count`.
+Returns `permission_groups` (active links to active groups, with `assigned_at`) and `count`. An admin
+gets `403` `AUTHZ_2003` for a group that reaches a project it is not assigned to.
 
 ### Remove a group from a user group
 
@@ -127,7 +130,8 @@ curl "http://localhost:8000/permissions/users/me/permissions/check/manage_roles"
 ```
 
 Returns `permission` and `has_permission`, from the same three sources. `true` for `manage_roles`
-means the caller can use the `/permissions` admin routes; it says nothing about `/roles`.
+means the caller can use the project catalog writes; it opens neither the user-group routes, which
+need a root or admin user, nor `/roles`.
 
 ### See where your permission groups come from
 
@@ -157,7 +161,9 @@ curl "http://localhost:8000/permissions/permissions/groups/$PG_HASH/user-groups"
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Admin. Returns active user groups with an active assignment of the group.
+Root sees every active user group with an active assignment of the group; an admin only the groups
+whose every project it is assigned to. Each entry names the group's project (`scope_project`) and
+`default_role`, as on `/admin/user-groups`; internal ids are not returned.
 
 ### Users with a direct assignment
 
@@ -204,6 +210,9 @@ Any access token; there is no project-membership check.
 curl "http://localhost:8000/permissions/permissions/groups/$PG_HASH/project-catalog" \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+Root or admin. Root sees every project that catalogs the group; an admin only its assigned projects.
+Entries carry hashes and names, not internal ids.
 
 ### Remove a group from a project catalog
 

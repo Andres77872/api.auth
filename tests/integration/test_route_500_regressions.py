@@ -358,20 +358,48 @@ async def test_my_permission_check_reports_granted_permission(db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_permission, status", [(1, 200), (0, 403)])
-async def test_permission_admin_guard_admits_consumers_holding_manage_roles(db, has_permission, status):
-    """With the check working, require_admin's documented consumer fallback applies."""
+async def test_catalog_write_guard_admits_consumers_holding_manage_roles(db, has_permission, status):
+    """With the check working, require_admin's documented consumer fallback applies.
+
+    Since AA-21 only the project catalog writes keep that fallback.
+    """
     cursor = db.cursor.return_value
     cursor.callproc.side_effect = _callproc_like_mysql
     cursor.fetchone.return_value = {"has_permission": has_permission}
     consumer = _user(id="usr-1", user_hash="usr-alice", username="alice", user_type="consumer")
     with patch.object(permission_routes, "validate_session", return_value=_session(user_hash="usr-alice")), \
          patch.object(permission_routes, "get_user_by_hash", return_value=consumer), \
-         patch.object(permission_routes, "get_user_group_by_hash", return_value=SimpleNamespace(id="g", group_hash="group", group_name="team")), \
+         patch.object(permission_routes, "get_project_by_hash", return_value=PROJECT), \
+         patch.object(db_global_roles, "get_permission_group_by_hash", return_value=PERMISSION_GROUP), \
+         patch.object(permission_routes, "add_permission_group_to_project_catalog", return_value=True):
+        async with _client(permission_routes.router) as client:
+            response = await client.post(
+                "/permissions/projects/prj-hash-1/permission-group-catalog/pgh-1", headers=BEARER,
+            )
+
+    assert response.status_code == status, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_permission", [1, 0])
+async def test_user_group_permission_routes_ignore_manage_roles(db, has_permission):
+    """User-group routes take the scope of /admin/user-groups: no permission name grants it (AA-21)."""
+    cursor = db.cursor.return_value
+    cursor.callproc.side_effect = _callproc_like_mysql
+    cursor.fetchone.return_value = {"has_permission": has_permission}
+    consumer = _user(id="usr-1", user_hash="usr-alice", username="alice", user_type="consumer")
+    with patch("src.Util.db.get_user_type", return_value="consumer"), \
+         patch.object(permission_routes, "validate_session", return_value=_session(user_id="usr-1", user_hash="usr-alice")), \
+         patch.object(permission_routes, "get_user_by_hash", return_value=consumer), \
+         patch.object(permission_routes, "get_user_group_by_hash",
+                      return_value=SimpleNamespace(id="g", group_hash="group", group_name="team")) as lookup, \
          patch.object(permission_routes, "get_user_group_permission_groups", return_value=[]):
         async with _client(permission_routes.router) as client:
             response = await client.get("/permissions/admin/user-groups/group/permission-groups", headers=BEARER)
 
-    assert response.status_code == status, response.text
+    assert response.status_code == 403, response.text
+    assert _error(response)["code"] == "AUTHZ_2002"
+    lookup.assert_not_called()
 
 
 # ─── 5. An invalid bearer is a 401, and a DB outage is reported, not raised ──

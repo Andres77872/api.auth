@@ -12,6 +12,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from src.Util.db.db_user_access import UserAccess
 from tests.integration.conftest import make_session_payload, create_test_session
 
 
@@ -62,6 +63,12 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
     shared_project.id = "1"
     shared_project.project_hash = "prj-test-001"
     shared_project.project_name = "Shared Project"
+    access = MagicMock(return_value=UserAccess(
+        type_info={"user_type": "admin", "capabilities": []},
+        groups=[],
+        projects=[{"id": "1", "project_hash": "prj-test-001", "project_name": "Shared Project",
+                   "project_description": None}],
+    ))
 
     with (
         patch("src.Util.decorators.validate_session", return_value=session),
@@ -71,13 +78,7 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
         patch("src.Util.db.get_user_type", return_value="admin"),
         patch("src.Util.db.get_admin_assigned_projects", return_value=["1"]),
         patch("src.Util.db.get_user_accessible_projects", return_value=[shared_project]),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
-        patch("src.routes.users.get_user_type_info", return_value=MagicMock()),
-        patch("src.routes.users.get_user_groups_for_user", return_value=[]),
-        patch("src.routes.users.get_user_group_membership", return_value=MagicMock()),
-        patch("src.routes.users.get_projects_for_user_group", return_value=[]),
-        patch("src.routes.users.get_user_permissions", return_value=[]),
-        patch("src.routes.users.get_user_groups_in_project_by_hash", return_value=[]),
+        patch("src.routes.users.read_user_access", access),
     ):
         response = await client.get(
             "/users/usr-target-001",
@@ -85,6 +86,11 @@ async def test_admin_get_user_details_returns_200(client, fake_redis, patched_db
         )
 
     assert response.status_code == 200
+    projects = response.json()["user"]["projects"]
+    assert [p["project_hash"] for p in projects] == ["prj-test-001"]
+    # An admin never receives the account's global permission list, so it is not even read.
+    assert projects[0]["effective_permissions"] == []
+    access.assert_called_once_with(target_user, permissions=False, group_projects=True, project_groups=True)
 
 
 @pytest.mark.asyncio
@@ -156,7 +162,6 @@ async def test_root_delete_user_succeeds_and_revokes_auth_state(client, fake_red
         patch("src.routes.users.get_user_by_hash", side_effect=lambda h, **kw: admin_user if h == "usr-admin-001" else target_user),
         patch("src.routes.users.is_root_user", return_value=False),
         patch("src.Util.db.get_user_type", return_value="root"),
-        patch("src.routes.users.get_user_accessible_projects", return_value=[shared_project]),
         patch("src.Util.db.delete_user", return_value={"success": True}),
         patch("src.routes.users.revoke_user_auth_state", create=True) as revoke_auth_state,
     ):

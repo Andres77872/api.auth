@@ -9,8 +9,8 @@ Trace:
 Security posture:
 - These rows hold template *structure* only (subject/html/text with ``$name``
   placeholders), never recipient data, tokens, or rendered links.
-- Read failures here are non-fatal: ``src.Util.email.templates.resolve_template``
-  falls back to the in-code defaults so delivery never depends on this table.
+- Read failures raise. ``src.Util.email.templates`` turns them into
+  ``EmailTemplateLookupError``, so callers report the failure instead of guessing a template.
 """
 
 from __future__ import annotations
@@ -82,8 +82,10 @@ def _callproc_one(
 
 
 def _callproc_all(
-    proc_name: str, args: list[Any], *, context: str
+    proc_name: str, args: list[Any], *, context: str, strict: bool = False
 ) -> list[dict[str, Any]]:
+    """All rows of the first result set. A database error gives ``[]`` unless ``strict``."""
+
     def _operation():
         with get_connection() as con:
             cur = con.cursor()
@@ -95,6 +97,8 @@ def _callproc_all(
             _drain_remaining_result_sets(cur)
             return [row for row in rows if row is not None]
 
+    if strict:
+        return handle_db_operation(_operation, error_context=context)
     return handle_db_operation(_operation, error_context=context, default_return=[])
 
 
@@ -109,13 +113,69 @@ def get_active_template(template_code: str) -> dict[str, Any] | None:
 
 
 def list_active_templates() -> list[dict[str, Any]]:
-    """Return catalog metadata plus active-version summaries for every code."""
+    """Return catalog metadata plus active-version summaries for every code.
+
+    A database error raises; it is never read as "no templates".
+    """
 
     return _callproc_all(
         "sp_email_template_list",
         [],
         context="list_active_templates",
+        strict=True,
     )
+
+
+# What `sp_email_template_get_active` returns for one code, for every code in one query.
+# tests/integration/test_email_template_list_real_db.py compares the two on a real database.
+_ACTIVE_TEMPLATE_SELECT = """
+    SELECT c.template_code,
+           c.purpose,
+           c.allowed_variables,
+           c.required_variables,
+           c.is_builtin,
+           c.is_enabled,
+           c.revision,
+           c.builtin_digest,
+           EXISTS (SELECT 1 FROM email_templates h WHERE h.template_code=c.template_code) AS has_versions,
+           c.created_at AS catalog_created_at,
+           c.updated_at,
+           c.disabled_at,
+           c.disabled_by,
+           et.version,
+           et.subject_template,
+           et.html_template,
+           et.text_template,
+           et.is_active,
+           et.created_at
+    FROM email_template_catalog c
+    LEFT JOIN email_templates et
+      ON et.template_code = c.template_code
+     AND et.is_active = TRUE
+     AND et.version = (
+         SELECT MAX(active_et.version)
+         FROM email_templates active_et
+         WHERE active_et.template_code = c.template_code
+           AND active_et.is_active = TRUE
+     )
+    ORDER BY c.template_code ASC
+"""
+
+
+def list_active_templates_with_bodies() -> list[dict[str, Any]]:
+    """`get_active_template` for every catalog code in one query, bodies included.
+
+    A database error raises.
+    """
+
+    def _operation():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(_ACTIVE_TEMPLATE_SELECT)
+            description = cur.description
+            return [row for row in (_row_to_dict(item, description) for item in cur.fetchall()) if row is not None]
+
+    return handle_db_operation(_operation, error_context="list_active_templates_with_bodies")
 
 
 def list_template_versions(template_code: str) -> list[dict[str, Any]]:
@@ -215,6 +275,7 @@ __all__ = [
     "get_active_template",
     "get_template_version",
     "list_active_templates",
+    "list_active_templates_with_bodies",
     "list_template_versions",
     "rollback_template",
     "save_and_activate_template",

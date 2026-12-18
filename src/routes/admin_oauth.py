@@ -28,6 +28,7 @@ from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.security import HTTPBearerOrCookie
+from src.Util.admin_scope import resolve_admin_scope
 from src.Util.activity_logger import ActivityType
 from src.Util.db import (
     check_admin_multi_project_access,
@@ -300,12 +301,18 @@ def _validated(fields: Mapping[str, Any]) -> tuple[ConnectionConfig, str]:
     return _connection_config(fields, namespace=namespace), namespace
 
 
-def _readiness(row: Mapping[str, Any]) -> tuple[bool, list[ReadinessCheck]]:
-    failures = set(evaluate_binding_row(row))
+def _oauth_enabled() -> bool:
+    """Whether the deployment turns OAuth on; unreadable settings count as off."""
+
     try:
-        if not load_oauth_settings().enabled:
-            failures.add("oauth_globally_disabled")
+        return bool(load_oauth_settings().enabled)
     except Exception:
+        return False
+
+
+def _readiness(row: Mapping[str, Any], *, oauth_enabled: Optional[bool] = None) -> tuple[bool, list[ReadinessCheck]]:
+    failures = set(evaluate_binding_row(row))
+    if not (_oauth_enabled() if oauth_enabled is None else oauth_enabled):
         failures.add("oauth_globally_disabled")
     checks = [
         ReadinessCheck(check=name, ok=name not in failures, message="" if name not in failures else _READINESS_MESSAGES[name])
@@ -314,9 +321,29 @@ def _readiness(row: Mapping[str, Any]) -> tuple[bool, list[ReadinessCheck]]:
     return not failures, checks
 
 
-def _binding_info(row: Mapping[str, Any]) -> BindingInfo:
-    ready, checks = _readiness(row)
-    urls = [AllowedUrl(**item) for item in db_oauth_connections.list_binding_urls(binding_id=str(row["binding_id"]))]
+def _binding_infos(rows: list[Mapping[str, Any]]) -> list[BindingInfo]:
+    """``BindingInfo`` for many bindings: one query for all their URLs, the settings read once."""
+
+    if not rows:
+        return []
+    urls = db_oauth_connections.list_binding_urls_for_bindings(binding_ids=[str(row["binding_id"]) for row in rows])
+    oauth_enabled = _oauth_enabled()
+    return [
+        _binding_info(row, urls=urls.get(str(row["binding_id"]), []), oauth_enabled=oauth_enabled) for row in rows
+    ]
+
+
+def _binding_info(
+    row: Mapping[str, Any],
+    *,
+    urls: Optional[list[Mapping[str, Any]]] = None,
+    oauth_enabled: Optional[bool] = None,
+) -> BindingInfo:
+    if urls is None:
+        binding_id = str(row["binding_id"])
+        urls = db_oauth_connections.list_binding_urls_for_bindings(binding_ids=[binding_id]).get(binding_id, [])
+    ready, checks = _readiness(row, oauth_enabled=oauth_enabled)
+    urls = [AllowedUrl(**item) for item in urls]
     return BindingInfo(
         connection_key=str(row.get("connection_key") or ""),
         connection_hash=str(row.get("connection_hash") or ""),
@@ -453,24 +480,13 @@ async def list_connections(
     `pagination`. Secrets are never returned.
     """
 
-    if is_root_user(session_data.user_id):
-        rows, total = db_oauth_connections.list_connections(
-            provider_type=provider_type, status=status, search=search, limit=limit, offset=offset
-        )
-    else:
-        # Visibility depends on each row's owner project, so filter the whole (small) catalog
-        # and page afterwards; the SQL total would count connections the caller cannot see.
-        visible: list[Mapping[str, Any]] = []
-        page_offset, page_size = 0, 200
-        while True:
-            page, page_total = db_oauth_connections.list_connections(
-                provider_type=provider_type, status=status, search=search, limit=page_size, offset=page_offset
-            )
-            visible.extend(row for row in page if _connection_visible(session_data, row, root=False))
-            page_offset += page_size
-            if len(page) < page_size or page_offset >= page_total:
-                break
-        rows, total = visible[offset:offset + limit], len(visible)
+    # An admin user's visibility (shared connections and those its projects own) is applied in
+    # SQL before paging, so the page and its total cover exactly what it may read.
+    owner_project_ids = None if is_root_user(session_data.user_id) else resolve_admin_scope(session_data.user_id).project_ids
+    rows, total = db_oauth_connections.list_connections(
+        provider_type=provider_type, status=status, search=search, limit=limit, offset=offset,
+        owner_project_ids=owner_project_ids,
+    )
     return {
         "success": True,
         "connections": [
@@ -955,8 +971,9 @@ async def list_connection_bindings(
     current = _require_visible_connection(connection_hash, session_data)
     rows = db_oauth_connections.list_bindings_for_connection(connection_id=str(current["id"]))
     if not is_root_user(session_data.user_id):
-        rows = [row for row in rows if check_admin_multi_project_access(session_data.user_id, row.get("project_id"))]
-    return {"success": True, "bindings": [_binding_info(row) for row in rows]}
+        scope = resolve_admin_scope(session_data.user_id)
+        rows = [row for row in rows if scope.allows_project(row.get("project_id"))]
+    return {"success": True, "bindings": _binding_infos(rows)}
 
 
 @router.get(
@@ -981,7 +998,7 @@ async def list_project_bindings(project_hash: ProjectHashPath, request: Request,
     _assert_project_access(session_data, project)
     request.state.audit_affected_project_id = project.id
     rows = db_oauth_connections.list_bindings_for_project(project_hash=project_hash)
-    return {"success": True, "bindings": [_binding_info(row) for row in rows]}
+    return {"success": True, "bindings": _binding_infos(rows)}
 
 
 @router.get(
@@ -1012,11 +1029,13 @@ async def project_readiness(project_hash: ProjectHashPath, request: Request, ses
     _assert_project_access(session_data, project)
     request.state.audit_affected_project_id = project.id
     rows = db_oauth_connections.list_bindings_for_project(project_hash=project_hash)
+    # Read once for every row. Unreadable settings fail the request, as they always have.
+    oauth_enabled = load_oauth_settings().enabled
     providers = []
     for row in rows:
-        ready, checks = _readiness(row)
+        ready, checks = _readiness(row, oauth_enabled=bool(oauth_enabled))
         providers.append({"connection_key": row.get("connection_key"), "provider_type": row.get("provider_type"), "ready": ready, "checks": checks})
-    return {"success": True, "oauth_enabled": load_oauth_settings().enabled, "providers": providers}
+    return {"success": True, "oauth_enabled": oauth_enabled, "providers": providers}
 
 
 @router.put(

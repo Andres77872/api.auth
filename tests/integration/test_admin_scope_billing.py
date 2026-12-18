@@ -4,6 +4,10 @@ A billing group spans projects and carries a Stripe account. An admin user may v
 manage a group only when every active project attached to it is one of its assigned
 projects (an empty group only when it created the group). Consumers get no billing admin
 scope, whatever permission names (`admin`, `manage_billing`) their global role carries.
+
+The list and the metrics apply that rule in SQL (`db_billing.list_owned_billing_groups`
+and `db_billing.billing_metrics`); these tests check that the routes hand the caller's
+scope to those reads and make no per-group query. The real-database tests prove the SQL.
 """
 
 from __future__ import annotations
@@ -32,6 +36,14 @@ def _group(group_hash: str, *, owner_id: str, projects: list, status: str = "act
     }
 
 
+# What the database reports for root and for ADMIN (`db_billing.billing_metrics`).
+ROOT_COUNTS = {"groups_total": 99, "catalog_failed": 4, "catalog_sync_issue_groups": 7}
+ADMIN_COUNTS = {
+    "groups_total": 2, "groups_active": 1, "groups_suspended": 1, "credentials_active": 1, "credentials_absent": 1,
+    "subscription_plans": 1, "catalog_active": 1, "projects_mapped": 1, "catalog_sync_issue_groups": 1,
+}
+
+
 class FakeBillingDB:
     def __init__(self):
         self.groups = {
@@ -50,7 +62,14 @@ class FakeBillingDB:
         self.attach_project_to_billing_group = MagicMock(return_value={"project_hash": "ph", "status": "active"})
         self.detach_project_from_billing_group = MagicMock(return_value={"removed": 1})
         self.update_billing_group = MagicMock(return_value={})
-        self.get_billing_admin_metrics = MagicMock(return_value={"groups_total": 99})
+        self.get_billing_admin_metrics = MagicMock(return_value=dict(ROOT_COUNTS))
+        self.list_billing_groups = MagicMock(side_effect=self._all_groups)
+        self.list_owned_billing_groups = MagicMock(side_effect=self._owned_groups)
+        self.billing_metrics = MagicMock(
+            side_effect=lambda *, owner_id=None, project_ids=(): dict(ROOT_COUNTS if owner_id is None else ADMIN_COUNTS)
+        )
+        self.list_billing_group_projects = MagicMock(side_effect=self._group_projects)
+        self.list_catalog_for_group = MagicMock(side_effect=self._group_catalog)
 
     def _by_id(self, group_id):
         return next(g for g in self.groups.values() if g["id"] == group_id)
@@ -58,17 +77,27 @@ class FakeBillingDB:
     def get_billing_group_by_hash(self, *, billing_group_hash):
         return self.groups.get(billing_group_hash)
 
-    def list_billing_groups(self, *, search, limit, offset):
+    def _all_groups(self, *, search, limit, offset):
         rows = list(self.groups.values())
         return rows[offset:offset + limit], len(rows)
 
-    def list_billing_group_projects(self, *, billing_group_id):
+    def _owned_groups(self, *, owner_id, project_ids, search, limit, offset):
+        """The ownership rule, as the SQL applies it, over the fake rows."""
+
+        def owned(group):
+            attached = [project.id for project in group["_projects"]]
+            return all(project_id in project_ids for project_id in attached) if attached else group["owner_id"] == owner_id
+
+        rows = [group for group in self.groups.values() if owned(group)]
+        return rows[offset:offset + limit], len(rows)
+
+    def _group_projects(self, *, billing_group_id):
         return [
             {"project_id": p.id, "project_hash": p.project_hash, "project_name": p.project_name, "status": "active"}
             for p in self._by_id(billing_group_id)["_projects"]
         ]
 
-    def list_catalog_for_group(self, *, billing_group_id, include_archived=False):
+    def _group_catalog(self, *, billing_group_id, include_archived=False):
         return list(self.catalog.get(billing_group_id, []))
 
 
@@ -81,7 +110,7 @@ def billing_db(monkeypatch):
     for name in (
         "get_billing_group_by_hash", "list_billing_groups", "list_billing_group_projects", "list_catalog_for_group",
         "attach_project_to_billing_group", "detach_project_from_billing_group", "update_billing_group",
-        "get_billing_admin_metrics",
+        "get_billing_admin_metrics", "list_owned_billing_groups", "billing_metrics",
     ):
         monkeypatch.setattr(module.db_billing, name, getattr(fake, name))
     return fake
@@ -140,12 +169,40 @@ async def test_admin_group_list_and_metrics_cover_only_its_groups(billing_db):
     assert metrics.status_code == 200, metrics.text
     counts = metrics.json()["metrics"]
     billing_db.get_billing_admin_metrics.assert_not_called()
-    assert counts["groups_total"] == 2
-    assert counts["groups_active"] == 1 and counts["groups_suspended"] == 1
-    assert counts["credentials_active"] == 1 and counts["credentials_absent"] == 1
-    assert counts["subscription_plans"] == 1 and counts["catalog_active"] == 1
-    assert counts["credit_packages"] == 0 and counts["catalog_failed"] == 0
-    assert counts["projects_mapped"] == 1
+    billing_db.billing_metrics.assert_called_once_with(owner_id=ADMIN.id, project_ids=frozenset({PROJECT_A.id}))
+    assert counts == {**{name: 0 for name in counts}, **ADMIN_COUNTS}
+
+
+@pytest.mark.asyncio
+async def test_admin_list_is_paged_in_sql_with_one_read_per_request(billing_db):
+    with directory(session_for(ADMIN)):
+        async with router_client(BILLING) as client:
+            listed = await client.get("/admin/billing", headers=AUTH, params={"search": "BG", "limit": 1, "offset": 1})
+            await client.get("/admin/billing/metrics", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    billing_db.list_owned_billing_groups.assert_called_once_with(
+        owner_id=ADMIN.id, project_ids=frozenset({PROJECT_A.id}), search="BG", limit=1, offset=1,
+    )
+    assert [g["group_hash"] for g in listed.json()["billing_groups"]] == ["BG-EMPTY-MINE"]
+    pagination = listed.json()["pagination"]
+    assert (pagination["total"], pagination["has_more"]) == (2, False)
+    # No walk over every group and no query per group.
+    billing_db.list_billing_groups.assert_not_called()
+    billing_db.list_billing_group_projects.assert_not_called()
+    billing_db.list_catalog_for_group.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_search_longer_than_the_database_accepts_is_refused_for_everyone(billing_db):
+    for caller in (ROOT, ADMIN):
+        with directory(session_for(caller)):
+            async with router_client(BILLING) as client:
+                listed = await client.get("/admin/billing", headers=AUTH, params={"search": "x" * 256})
+        assert listed.status_code == 400, listed.text  # the app reports request validation as 400
+        assert listed.json()["error"]["details"]["validation_errors"][0]["field"] == "query.search"
+    billing_db.list_billing_groups.assert_not_called()
+    billing_db.list_owned_billing_groups.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -158,7 +215,10 @@ async def test_root_keeps_global_billing_access(billing_db):
 
     assert len(listed.json()["billing_groups"]) == 5
     assert metrics.json()["metrics"]["groups_total"] == 99
+    assert metrics.json()["metrics"]["catalog_sync_issue_groups"] == 7
     assert foreign.status_code == 200, foreign.text
+    billing_db.billing_metrics.assert_called_once_with(owner_id=None, project_ids=frozenset())
+    billing_db.list_owned_billing_groups.assert_not_called()
 
 
 @pytest.mark.asyncio

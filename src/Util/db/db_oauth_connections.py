@@ -1,7 +1,9 @@
 """Database wrappers for provider-agnostic OAuth stored procedures.
 
 Security posture (mirrors ``db_billing``):
-- Only procedures from ``schemas/stored_procedures/19_oauth_connections.sql`` are called.
+- Writes and single-row reads call procedures from
+  ``schemas/stored_procedures/19_oauth_connections.sql``. The list reads below are plain
+  parameterized SELECTs that return the same rows, so a list costs one query, not one per row.
 - Wrapper argument order mirrors SQL exactly; callers use keyword arguments.
 - ``get_connection_operational_credentials`` returns
   ciphertext and key metadata for authorised server-side code only; nothing they
@@ -12,7 +14,7 @@ Security posture (mirrors ``db_billing``):
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from src.Util.db_config import get_connection
 from src.Util.db_error_wrapper import handle_db_operation
@@ -243,9 +245,82 @@ def get_connection_operational_credentials(*, id: str) -> dict[str, Any] | None:
     )
 
 
-def list_connections(
-    *, provider_type: str | None = None, status: str | None = None, search: str | None = None, limit: int = 50, offset: int = 0
+# The rows of `sp_oauth_connection_list`, for the admin-scoped list below.
+_CONNECTION_LIST_SELECT = """
+    SELECT oc.id, oc.connection_hash, oc.provider_type, oc.owner_project_id,
+           op.project_hash AS owner_project_hash, op.project_name AS owner_project_name,
+           oc.display_name, oc.status, oc.credential_status, oc.credentials_set_at,
+           oc.client_secret_fingerprint, oc.identity_namespace, oc.scopes,
+           oc.created_at, oc.updated_at,
+           c.status AS catalog_status,
+           (SELECT COUNT(*) FROM project_oauth_bindings b WHERE b.connection_id = oc.id) AS binding_count
+    FROM oauth_connections oc
+    JOIN oauth_provider_catalog c ON c.provider_type = oc.provider_type
+    LEFT JOIN projects op ON op.id = oc.owner_project_id
+"""
+
+
+def _filled(value: str | None) -> bool:
+    # The procedures test `p = ''`, which MySQL answers with trailing spaces ignored.
+    return value is not None and bool(value.strip(" "))
+
+
+def _list_visible_connections(
+    *, owner_project_ids: Iterable[str], provider_type: str | None, status: str | None, search: str | None,
+    limit: int, offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
+    """`sp_oauth_connection_list` restricted to shared connections and those owned by
+    ``owner_project_ids``, filtered before paging. Two queries."""
+
+    ids = sorted({str(project_id) for project_id in owner_project_ids})
+    conditions = ["(oc.owner_project_id IS NULL OR oc.owner_project_id IN %s)" if ids else "oc.owner_project_id IS NULL"]
+    params: list[Any] = [tuple(ids)] if ids else []
+    if _filled(provider_type):
+        conditions.append("oc.provider_type = %s")
+        params.append(provider_type)
+    if _filled(status):
+        conditions.append("oc.status = %s")
+        params.append(status)
+    if _filled(search):
+        conditions.append("oc.display_name LIKE %s")
+        params.append(f"%{search}%")
+    where = " AND ".join(conditions)
+
+    def _operation() -> tuple[list[dict[str, Any]], int]:
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(f"SELECT COUNT(*) FROM oauth_connections oc WHERE {where}", params)
+            total = int(cur.fetchone()[0])
+            if offset >= total:
+                return [], total
+            cur.execute(
+                f"{_CONNECTION_LIST_SELECT} WHERE {where} ORDER BY oc.display_name, oc.created_at, oc.id"
+                " LIMIT %s OFFSET %s",
+                [*params, int(limit), int(offset)],
+            )
+            description = cur.description
+            rows = [item for item in (_row_to_dict(row, description) for row in cur.fetchall() or []) if item]
+            return rows, total
+
+    return handle_db_operation(_operation, error_context="list_oauth_connections")
+
+
+def list_connections(
+    *, provider_type: str | None = None, status: str | None = None, search: str | None = None, limit: int = 50, offset: int = 0,
+    owner_project_ids: Iterable[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """One page of connections, by display name, and the total.
+
+    With ``owner_project_ids`` (an admin user's projects) only shared connections and those
+    owned by one of those projects are listed and counted.
+    """
+
+    if owner_project_ids is not None:
+        return _list_visible_connections(
+            owner_project_ids=owner_project_ids, provider_type=provider_type, status=status, search=search,
+            limit=limit, offset=offset,
+        )
+
     def _operation() -> tuple[list[dict[str, Any]], int]:
         with get_connection() as con:
             cur = con.cursor()
@@ -313,22 +388,73 @@ def get_binding_by_id(*, binding_id: str) -> dict[str, Any] | None:
     return _callproc_one("sp_oauth_binding_select", [binding_id], context="get_oauth_binding_by_id")
 
 
-def _resolved_bindings(proc_name: str, args: list[Any], *, context: str) -> list[dict[str, Any]]:
-    resolved: list[dict[str, Any]] = []
-    for row in _callproc_all(proc_name, args, context=context):
-        binding = get_binding_by_id(binding_id=str(row["binding_id"]))
-        if binding:
-            resolved.append(binding)
-    return resolved
+# The rows of `sp_oauth_binding_select`, for many bindings in one query. Keep the two in step:
+# tests/integration/test_oauth_binding_reads_real_db.py compares them on a real database.
+_RESOLVED_BINDING_SELECT = """
+    SELECT b.id AS binding_id, b.connection_key, b.enabled, b.login_enabled, b.link_enabled,
+           b.provisioning_mode, b.existing_user_policy, b.delivery_mode,
+           b.state_ttl_seconds, b.rate_limit_overrides,
+           b.created_at AS binding_created_at, b.updated_at AS binding_updated_at,
+           p.id AS project_id, p.project_hash, p.project_name,
+           p.is_active AS project_is_active, p.archived AS project_archived,
+           b.default_user_group_id, ug.group_hash AS default_user_group_hash,
+           ug.group_name AS default_user_group_name, ug.is_active AS default_user_group_is_active,
+           EXISTS (
+               SELECT 1
+               FROM user_group_project_groups ugpg
+               JOIN project_groups pg ON pg.id = ugpg.project_group_id AND pg.is_active = 1
+               JOIN project_group_members pgm ON pgm.project_group_id = pg.id AND pgm.is_active = 1
+               WHERE ugpg.user_group_id = b.default_user_group_id
+                 AND ugpg.is_active = 1
+                 AND pgm.project_id = b.project_id
+           ) AS default_user_group_reaches_project,
+           oc.id AS connection_id, oc.connection_hash, oc.provider_type, oc.display_name,
+           oc.status AS connection_status, oc.credential_status, oc.client_id,
+           oc.issuer, oc.discovery_url, oc.authorize_endpoint, oc.token_endpoint, oc.jwks_uri,
+           oc.userinfo_endpoint, oc.scopes, oc.restrictions, oc.provider_params,
+           oc.identity_namespace, oc.owner_project_id,
+           c.status AS catalog_status, c.login_enabled AS catalog_login_enabled,
+           c.link_enabled AS catalog_link_enabled, c.tenant_endpoints_allowed,
+           (SELECT JSON_ARRAYAGG(u.url) FROM project_oauth_allowed_urls u
+             WHERE u.binding_id = b.id AND u.kind = 'redirect_uri') AS redirect_uris,
+           (SELECT JSON_ARRAYAGG(u.url) FROM project_oauth_allowed_urls u
+             WHERE u.binding_id = b.id AND u.kind = 'return_origin') AS return_origins
+    FROM project_oauth_bindings b
+    JOIN projects p ON p.id = b.project_id
+    JOIN oauth_connections oc ON oc.id = b.connection_id
+    JOIN oauth_provider_catalog c ON c.provider_type = oc.provider_type
+    LEFT JOIN user_groups ug ON ug.id = b.default_user_group_id
+"""
+
+
+def _select_all(sql: str, params: list[Any], *, context: str) -> list[dict[str, Any]]:
+    def _operation():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(sql, params)
+            description = cur.description
+            return [item for item in (_row_to_dict(row, description) for row in cur.fetchall() or []) if item]
+
+    return handle_db_operation(_operation, error_context=context)
 
 
 def list_bindings_for_project(*, project_hash: str) -> list[dict[str, Any]]:
-    return _resolved_bindings("sp_oauth_binding_list_for_project", [project_hash], context="list_oauth_bindings_for_project")
+    """A project's bindings, fully resolved like `get_binding_by_id`, by connection key. One query."""
+
+    return _select_all(
+        _RESOLVED_BINDING_SELECT + " WHERE p.project_hash = %s ORDER BY b.connection_key",
+        [project_hash],
+        context="list_oauth_bindings_for_project",
+    )
 
 
 def list_bindings_for_connection(*, connection_id: str) -> list[dict[str, Any]]:
-    return _resolved_bindings(
-        "sp_oauth_binding_list_for_connection", [connection_id], context="list_oauth_bindings_for_connection"
+    """The bindings that use a connection, fully resolved, by project name (ties by binding). One query."""
+
+    return _select_all(
+        _RESOLVED_BINDING_SELECT + " WHERE b.connection_id = %s ORDER BY p.project_name, b.id",
+        [connection_id],
+        context="list_oauth_bindings_for_connection",
     )
 
 
@@ -350,6 +476,28 @@ def list_binding_urls(*, binding_id: str) -> list[dict[str, Any]]:
     return _callproc_all("sp_oauth_binding_urls", [binding_id], context="list_oauth_binding_urls")
 
 
+def list_binding_urls_for_bindings(*, binding_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    """The allow-list rows of many bindings in one query, keyed by binding id.
+
+    Each list has the rows and order of `sp_oauth_binding_urls`: by kind, then creation, with
+    ties broken by row id. A binding without URLs maps to an empty list.
+    """
+
+    ids = sorted({str(binding_id) for binding_id in binding_ids})
+    if not ids:
+        return {}
+    rows = _select_all(
+        "SELECT id, binding_id, kind, url, created_at FROM project_oauth_allowed_urls"
+        " WHERE binding_id IN %s ORDER BY binding_id, kind, created_at, id",
+        [tuple(ids)],
+        context="list_oauth_binding_urls_for_bindings",
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {binding_id: [] for binding_id in ids}
+    for row in rows:
+        grouped.setdefault(str(row["binding_id"]), []).append(row)
+    return grouped
+
+
 __all__ = [
     "add_binding_url",
     "create_connection",
@@ -363,6 +511,7 @@ __all__ = [
     "get_connection_operational_credentials",
     "get_provider_catalog_entry",
     "list_binding_urls",
+    "list_binding_urls_for_bindings",
     "list_bindings_for_connection",
     "list_bindings_for_project",
     "list_connections",

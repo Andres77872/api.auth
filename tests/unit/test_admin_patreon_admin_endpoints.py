@@ -287,6 +287,34 @@ async def test_detail_maps_safe_entitlement(monkeypatch):
     assert resp["entitlement"]["link_status"] == "linked"
 
 
+def _history_rows(count: int) -> list[dict]:
+    return [
+        {"history_id": f"h{index}", "new_status": "active", "new_plan_code": "tier1",
+         "reason": "sync", "sync_source": "webhook", "observed_at": None}
+        for index in range(count)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "expected_items", "has_more"), [(3, 2, True), (2, 2, False), (1, 1, False)])
+async def test_history_says_whether_older_transitions_exist(monkeypatch, stored, expected_items, has_more):
+    _root(monkeypatch)
+    requested = []
+
+    def _history(*, user_hash, limit):
+        requested.append(limit)
+        return _history_rows(stored)[:limit]
+
+    monkeypatch.setattr(route.db_patreon, "list_patreon_entitlement_history_admin", _history)
+    resp = await route.get_admin_patreon_entitlement_history.__wrapped__(
+        user_hash="usr-aaa", limit=2, credentials=None, log_context=_Ctx()
+    )
+
+    assert requested == [3], "one extra row tells whether more exist"
+    assert [item["history_id"] for item in resp["items"]] == [f"h{index}" for index in range(expected_items)]
+    assert resp["has_more"] is has_more
+
+
 # ---------------------------------------------------------------------------
 # Resync dispatch
 # ---------------------------------------------------------------------------

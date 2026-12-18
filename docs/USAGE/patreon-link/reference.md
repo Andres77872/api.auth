@@ -391,10 +391,10 @@ return `items` and `pagination` (`limit`, `offset`, `total`, `has_more`).
 | `GET /admin/patreon/status` | — | Overall `status`, `generated_at`, and groups `readiness`, `creator_token`, `webhooks`, `snapshots`, `tier_map`, `database_clock`, `proof_delivery`, `s2s`, `worker`, `reconciliation`, `sync_queue`, `metrics`. |
 | `GET /admin/patreon/entitlements` | `limit` (1–500, default `50`), `status`, `plan_code`, `link_status`, `search` (exact `user_hash`, or username/e-mail prefix) | `user_hash`, `display_name`, `status`, `link_status`, `plan_code`, `tier_code`, `tier_name`, `next_renewal_at`, `last_synced_at`, `stale_after`, `updated_at`. |
 | `GET /admin/patreon/entitlements/{user_hash}` | — | The S2S shape; active users without data get the free projection; `404` `NF_4004` for an unknown or inactive user. |
-| `GET /admin/patreon/entitlements/{user_hash}/history` | `limit` (1–200, default `50`) | Newest first: `history_id`, previous and new status, plan and tier codes, `link_status`, `reason`, `sync_source`, `observed_at`. |
+| `GET /admin/patreon/entitlements/{user_hash}/history` | `limit` (1–200, default `50`) | Newest first, ties broken by `history_id`: `history_id`, previous and new status, plan and tier codes, `link_status`, `reason`, `sync_source`, `observed_at`. `has_more` is true when older transitions exist beyond `limit`. |
 | `GET /admin/patreon/tier-map` | `refresh_catalog` (default `true`), `limit` (1–500, default `100`), `active` | Campaign and tier fingerprints, `campaign_name`, `plan_code`, `tier_code`, `tier_name`, `priority`, `active`, effective window. |
-| `GET /admin/patreon/sync-jobs` | `limit` (1–500, default `50`), `status` | `job_id`, `job_type`, `status`, `priority`, `attempts`, `max_attempts`, `not_before`, `source`, timestamps, `has_error`. |
-| `GET /admin/patreon/webhooks` | `limit` (1–500, default `50`), `status` | `delivery_id`, `event_type`, `status`, `signature_valid`, `received_at`, `processed_at`. Only verified deliveries are recorded. |
+| `GET /admin/patreon/sync-jobs` | `limit` (1–500, default `50`), `status` | Newest first, ties broken by `job_id`: `job_id`, `job_type`, `status`, `priority`, `attempts`, `max_attempts`, `not_before`, `source`, timestamps, `has_error`. |
+| `GET /admin/patreon/webhooks` | `limit` (1–500, default `50`), `status` | Newest first, ties broken by `delivery_id`: `delivery_id`, `event_type`, `status`, `signature_valid`, `received_at`, `processed_at`. Only verified deliveries are recorded. |
 | `POST /admin/patreon/resync` | — | See below. |
 
 Filters match exact strings. `POST /admin/patreon/resync` takes a JSON object with

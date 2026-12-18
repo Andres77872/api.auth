@@ -120,6 +120,8 @@ def permission_group(real_db_conn):
     yield group_id
     with real_db_conn.cursor() as cursor:
         cursor.execute("DELETE FROM user_permission_groups WHERE permission_group_id=%s", (group_id,))
+        cursor.execute("DELETE FROM user_group_permission_groups WHERE permission_group_id=%s", (group_id,))
+        cursor.execute("DELETE FROM permission_group_project_catalog WHERE permission_group_id=%s", (group_id,))
         cursor.execute("DELETE FROM global_permission_groups WHERE id=%s", (group_id,))
     real_db_conn.commit()
 
@@ -147,6 +149,76 @@ async def test_direct_permission_reads_writes_and_reverse_lookup_use_account_sco
         assert {u["id"] for u in result.json()["users_with_direct_assignment"]} == expected
     assert (await http.delete(paths[0] + "/" + permission_group, headers=root)).status_code == 200
     assert (await http.get(reverse, headers=admin)).json()["count"] == 0
+
+
+def _internal_keys(value):
+    if isinstance(value, dict):
+        return ({"id", "assigned_by", "added_by"} & value.keys()).union(*map(_internal_keys, value.values()))
+    if isinstance(value, list):
+        return set().union(*map(_internal_keys, value))
+    return set()
+
+
+async def test_user_group_permission_routes_use_group_scope(graph, http, permission_group, real_db_conn):
+    """AA-21: the admin of A reads and changes only A's user groups; root sees every tenant's."""
+    a, b = graph.a, graph.b
+    admin = session(graph.admin, a["project"])
+    root = session(graph.root, a["project"])
+    with real_db_conn.cursor() as cursor:
+        cursor.execute("SELECT group_hash FROM user_groups WHERE group_name=%s", ("admin_" + a["project"]["id"],))
+        admins_of_a = cursor.fetchone()["group_hash"]
+    own, foreign = a["user_group"]["group_hash"], b["user_group"]["group_hash"]
+    form = {"permission_group_hash": permission_group}
+
+    def assignments(group_hash):
+        return "/permissions/admin/user-groups/" + group_hash + "/permission-groups"
+
+    for group_hash in (own, foreign):
+        assert (await http.post(assignments(group_hash), data=form, headers=root)).status_code == 200
+
+    usage = "/permissions/permissions/groups/" + permission_group + "/user-groups"
+    listed = await http.get(usage, headers=admin)
+    assert listed.status_code == 200, listed.text
+    assert [group["group_hash"] for group in listed.json()["user_groups"]] == [own]
+    assert listed.json()["count"] == 1
+    root_listing = await http.get(usage, headers=root)
+    assert {group["group_hash"] for group in root_listing.json()["user_groups"]} == {own, foreign}
+    for response in (listed, root_listing):
+        assert not _internal_keys(response.json())
+        for internal in (a["user_group"]["id"], b["user_group"]["id"], graph.root["id"]):
+            assert internal not in response.text
+    assert foreign not in listed.text and b["project"]["id"] not in listed.text
+
+    read = await http.get(assignments(own), headers=admin)
+    assert read.status_code == 200, read.text
+    assert [group["group_hash"] for group in read.json()["permission_groups"]] == [permission_group]
+    assert not _internal_keys(read.json()) and graph.root["id"] not in read.text
+    refused = await http.get(assignments(foreign), headers=admin)
+    assert refused.status_code == 403 and refused.json()["error"]["code"] == "AUTHZ_2003"
+    for method, path, kwargs in (
+        ("POST", assignments(foreign), {"data": form}),
+        ("DELETE", assignments(foreign) + "/" + permission_group, {}),
+        ("POST", assignments(foreign) + "/bulk", {"data": {"permission_group_hashes": [permission_group]}}),
+    ):
+        assert (await http.request(method, path, headers=admin, **kwargs)).status_code == 403
+    admin_group = await http.post(assignments(admins_of_a), data=form, headers=admin)
+    assert admin_group.status_code == 403 and admin_group.json()["error"]["code"] == "AUTHZ_2002"
+    assert (await http.get(usage, headers=root)).json()["count"] == 2  # nothing was written
+    assert (await http.delete(assignments(own) + "/" + permission_group, headers=admin)).status_code == 200
+    assert (await http.get(usage, headers=admin)).json()["count"] == 0
+
+    catalog = "/permissions/permissions/groups/" + permission_group + "/project-catalog"
+    for project in (a["project"], b["project"]):
+        added = await http.post("/permissions/projects/" + project["project_hash"] + "/permission-group-catalog/"
+                                + permission_group, headers=root)
+        assert added.status_code == 200, added.text
+    for caller, expected in ((admin, [a["project"]]), (root, [a["project"], b["project"]])):
+        cataloged = await http.get(catalog, headers=caller)
+        assert cataloged.status_code == 200, cataloged.text
+        assert ({project["project_hash"] for project in cataloged.json()["cataloged_in_projects"]}
+                == {project["project_hash"] for project in expected})
+        assert not _internal_keys(cataloged.json())
+        assert a["project"]["id"] not in cataloged.text and b["project"]["id"] not in cataloged.text
 
 
 async def test_project_roster_filters_root_accounts_before_pagination(graph, http):

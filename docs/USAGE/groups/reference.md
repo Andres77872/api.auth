@@ -47,6 +47,7 @@ name (or, for create and rename, the new name) starts with `admin_`.
 | `/admin/project-groups` | GET | Query: [list parameters](#list-parameters) | List active project groups with project counts |
 | `/admin/project-groups` | POST | Form: `group_name`, `description`, `project_hash` | Create an empty project group |
 | `/admin/project-groups/{group_hash}` | GET | Path only | Group and its assigned projects |
+| `/admin/project-groups/{group_hash}/user-groups` | GET | Query: [list parameters](#list-parameters) | User groups granted this project group, with member counts and `granted_at` |
 | `/admin/project-groups/{group_hash}` | PUT | Form: `group_name`, `description`, `project_hash` | Rename and/or change the description |
 | `/admin/project-groups/{group_hash}` | DELETE | No body | Soft-delete the group, its project assignments and every grant to it; revokes sessions |
 | `/admin/project-groups/{group_hash}/projects` | POST | Form: `project_hash` | Add or reactivate a project in the group |
@@ -54,6 +55,11 @@ name (or, for create and rename, the new name) starts with `admin_`.
 
 There is no route that lists a project group's projects on its own. Read `assigned_projects` from
 `GET /admin/project-groups/{group_hash}`.
+
+`GET /admin/project-groups/{group_hash}/user-groups` answers "who can reach this project group" in
+one request. It lists only active grants, and only user groups the caller would see in
+`GET /admin/user-groups`: an admin does not see a grant to a group that also reaches projects
+outside their scope.
 
 ## Request fields
 
@@ -83,22 +89,54 @@ Both `PUT` routes need at least one of `group_name` and `description`. With neit
 
 ## List parameters
 
-`GET /admin/user-groups` and `GET /admin/project-groups` take the same query parameters.
+`GET /admin/user-groups`, `GET /admin/project-groups` and
+`GET /admin/project-groups/{group_hash}/user-groups` take the same query parameters.
 
 | Parameter | Type | Default | Range | Notes |
 | --- | --- | --- | --- | --- |
 | `limit` | int | `50` | 1-1000 | Page size |
 | `offset` | int | `0` | 0 or more | Rows to skip |
-| `sort_by` | string | `group_name` | `group_name`, `created_at`, `updated_at` | Any other value sorts by `group_name` |
+| `sort_by` | string | `group_name` | `group_name`, `name`, `created_at`, `updated_at` (any case) | Any other value sorts by `group_name`; see [sorting](#sorting) |
 | `sort_order` | string | `asc` / `ASC` | `desc` (any case) for descending | Anything else sorts ascending |
-| `search` | string | none | | Case-insensitive substring of the group name |
+| `search` | string | none | Up to 200 characters | Words that must all match; see [searching](#searching) |
+| `default_groups` | string | `include` | `include`, `exclude`, `only` | Filter the groups created with each project; see [default groups](#default-groups-filter) |
 
-Pagination differs between the two lists:
+A value out of range, an unknown `default_groups` or a longer `search` returns `400` `VAL_3001`.
 
-- `GET /admin/user-groups`: `pagination.total` respects search and administrative scope.
-  `has_more` is set after scope filtering.
-- `GET /admin/project-groups`: `pagination.total` respects `search` and `has_more` is set. The list
-  includes each project's `default_<project_id>` group.
+### Searching
+
+`search` is split into words on spaces and on `·`, the separator dashboards use in labels such as
+`Shop · Administrators`. Every word (at most 8; later words are ignored) must appear,
+case-insensitively, in one of:
+
+- the group's name;
+- its description;
+- the name of the project it belongs to, the one `scope_project` reports. An admin matches only
+  projects they administer, the same ones the response would name.
+
+So `shop` finds every group of a project named "Shop", including `admin_<project_id>`, and
+`shop admin` finds its administrators group through the description "Project administrators".
+`%` and `_` match themselves, not any text.
+
+### Sorting
+
+`group_name`, `created_at` and `updated_at` sort by that column. `name` sorts in display order: a
+project's default groups under the project's name (for user groups: admin, user, read-only), other
+groups under their own name. Every sort ends with the group's ID, so equal values (default groups
+share `created_at`) keep one order and consecutive pages neither repeat nor skip a group.
+
+### Default groups filter
+
+`default_groups` keeps (`include`), leaves out (`exclude`) or keeps only (`only`) the groups created
+with each project: `admin_<project_id>`, `user_<project_id>` and `readonly_<project_id>` user groups
+(`default_role` is set) and each project's `default_<project_id>` project group
+(`is_project_default` is `true`). A group whose project no longer exists counts as a normal group.
+
+### Pagination
+
+On all three routes scope, `search` and `default_groups` filter before `limit`/`offset`.
+`pagination.total` counts the matches and `has_more` is `true` while `offset` plus the items returned
+is below `total`.
 
 ## Response shapes
 
@@ -111,7 +149,7 @@ always present and may be `null` (for example `member_count` outside the list ro
 | --- | --- |
 | `GET /admin/user-groups` | `user_groups[]` (`group_hash`, `group_name`, `description`, `member_count`, `created_at`), `pagination` |
 | `POST /admin/user-groups`, `PUT /admin/user-groups/{group_hash}` | `user_group` |
-| `GET /admin/user-groups/{group_hash}` | `user_group`, `members[]` (`user_hash`, `username`, `email`), `accessible_projects[]` (`project_hash`, `project_name`), `accessible_project_groups[]`, `derived_projects` (always `[]`), `statistics` |
+| `GET /admin/user-groups/{group_hash}` | `user_group`, `members[]` (`user_hash`, `username`, `email`), `accessible_projects[]` (`project_hash`, `project_name`, `project_description`), `accessible_project_groups[]`, `derived_projects` (always `[]`), `statistics` |
 | `DELETE /admin/user-groups/{group_hash}` | `message`, `warning` |
 | `GET /admin/user-groups/{group_hash}/members` | `user_group`, `members[]`, `pagination` (with `has_more`), `statistics` (`total_members`, `members_shown`), `generated_at` |
 | `POST /admin/user-groups/{group_hash}/members` | `assignment` (`user`, `group`, `assigned_by` username) |
@@ -128,10 +166,15 @@ Details of the nested items:
   the group's grants. `statistics` holds `total_members`, `total_projects`,
   `total_project_groups` and `total_derived_projects` (always `0`).
 - `accessible_project_groups[]` and `project_groups[]` items have `group_id` (internal ID),
-  `group_hash`, `group_name`, `group_description`, `created_at`, `is_active`, `granted_at` and
-  `granted_by` (internal user ID), sorted by name.
+  `group_hash`, `group_name`, `group_description`, `created_at`, `is_active`, `granted_at`,
+  `granted_by` (internal user ID), `scope_project` and `is_project_default`, sorted by name.
+- `groups[]` on the reverse lookup have `group_hash`, `group_name`, `description`, `joined_at`,
+  `scope_project` and `default_role`.
 - `members[]` on the members route have `user_hash`, `username`, `email`, `user_type`,
   `is_active` and `joined_at`, sorted by username. Inactive users are excluded.
+- For an admin, `member_count`, `members[]` and the member totals cover only the members the admin
+  may administer: the admin and non-root users who reach one of the admin's projects. Root sees
+  every active member.
 - `joined_at` (members route and reverse lookup) is when the membership was last activated.
   Re-adding a current member resets it.
 - `access_details` holds `access_id`, `user_group_id`, `project_group_id`, `granted_by` and
@@ -163,6 +206,7 @@ Details of the nested items:
 | `GET /admin/project-groups` | `project_groups[]` (`group_hash`, `group_name`, `description`, `project_count`, `created_at`), `pagination` |
 | `POST /admin/project-groups` | `project_group` (`project_count: 0`) |
 | `GET /admin/project-groups/{group_hash}` | `project_group`, `assigned_projects[]` (`project_hash`, `project_name`, `project_description`), `statistics.total_projects` |
+| `GET /admin/project-groups/{group_hash}/user-groups` | `user_groups[]` (the `GET /admin/user-groups` items plus `granted_at`, when the active grant was made), `pagination` |
 | `PUT /admin/project-groups/{group_hash}` | `project_group` |
 | `DELETE /admin/project-groups/{group_hash}` | `message`, `warning` |
 | `POST /admin/project-groups/{group_hash}/projects` | `assignment` (`project`, `group`, `assigned_by` username) |
@@ -170,6 +214,29 @@ Details of the nested items:
 
 `project_count`, `assigned_projects` and `statistics.total_projects` include only active,
 non-archived projects.
+
+The lists read `member_count` and `project_count` for the whole page at once. If that read fails
+the request returns `500`; a count is never reported as `0` instead.
+
+### The project a group belongs to
+
+Default group names carry the internal project ID (`admin_<project_id>`, `default_<project_id>`),
+which clients never see. To let them show something readable, group objects also have:
+
+- `scope_project`: `{project_hash, project_name, project_description}` of the group's
+  administrative project (`scope_project_id`) or, for a default group without one, of the project
+  its name refers to. `null` when the group has neither, or when the caller does not administer
+  that project. It grants no access.
+- `default_role` (user groups): `admin`, `user` or `readonly` when the group is that project's
+  default group, otherwise `null`.
+- `is_project_default` (project groups): `true` for the project's own `default_<project_id>`
+  group, `false` for other groups with a project, `null` without one.
+
+They are filled on the user-group and project-group routes above, on
+`GET /projects/{project_hash}/groups`, on `project_groups[]` of `GET /projects/{project_hash}`
+(which names another project only for callers who administer it) and on `groups[]` of
+`GET /users/list`. Login and refresh responses do not include them. The lookup is one query per
+response; if it fails, the response still succeeds with these fields `null`.
 
 ## Idempotency
 
@@ -207,7 +274,7 @@ Envelope and catalog: [errors.md](../errors.md).
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `VAL_3001` | Missing or empty required form field, malformed bulk body, empty or oversized `user_hashes`, query value out of range |
+| `400` | `VAL_3001` | Missing or empty required form field, malformed bulk body, empty or oversized `user_hashes`, query value out of range, unknown `default_groups`, `search` over 200 characters |
 | `400` | `VAL_3002` | `PUT /admin/user-groups/{group_hash}` with nothing to update |
 | `401` | `AUTH_1003` | Missing, invalid or expired access token |
 | `403` | `AUTHZ_2002` | Consumer caller, or a non-root change to protected administrator assignments |
@@ -216,6 +283,7 @@ Envelope and catalog: [errors.md](../errors.md).
 | `404` | `NF_4001` | User unknown or inactive (single add, remove, reverse lookup) |
 | `409` | `CONF_5004` | Group name already in use |
 | `500` | `INT_7001` | Revoking a grant that is not active; `PUT /admin/project-groups/{group_hash}` with no values |
+| `500` | `DB_6xxx` | A database read failed, including the member or project counts of a list page |
 
 ## Related routes
 

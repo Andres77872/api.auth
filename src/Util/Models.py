@@ -175,6 +175,17 @@ class ProfileProjectInfo(ProjectInfo):
     permissions: List[str] = Field(default_factory=list)
 
 
+class GroupProjectInfo(BaseModelConfig):
+    """The project a group belongs to, so a client can name the group without internal ids.
+
+    It is the group's administrative binding (`scope_project_id`) or, for a default group
+    without one, the project its name refers to. It grants no access by itself.
+    """
+    project_hash: str
+    project_name: str
+    project_description: Optional[str] = None
+
+
 class UserGroupInfo(BaseModelConfig):
     """User group information for responses"""
     group_hash: str
@@ -185,11 +196,24 @@ class UserGroupInfo(BaseModelConfig):
     updated_at: Optional[datetime] = None
 
 
+class AdminUserGroupInfo(UserGroupInfo):
+    """A user group as the admin routes return it, with the project it belongs to.
+
+    Filled from src/Util/db/db_group_projects.py; login responses keep `UserGroupInfo`.
+    """
+    scope_project: Optional[GroupProjectInfo] = None
+    # Set on a project's default groups (`admin_<project id>`, `user_…`, `readonly_…`).
+    default_role: Optional[Literal["admin", "user", "readonly"]] = None
+
+
 class ProjectGroupInfo(BaseModelConfig):
     """Project group information for responses.
-    
+
     Project groups are containers that group projects together.
     Access flow: USER → USER_GROUP → PROJECT_GROUP → PROJECT
+
+    The admin project-group routes fill `scope_project` and `is_project_default`
+    (src/Util/db/db_group_projects.py); other responses leave them null.
     """
     group_hash: str
     group_name: str
@@ -197,6 +221,9 @@ class ProjectGroupInfo(BaseModelConfig):
     project_count: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    scope_project: Optional[GroupProjectInfo] = None
+    # True for the project's own `default_<project id>` group; null when no project is known.
+    is_project_default: Optional[bool] = None
 
 
 # =================== SESSION PLAN PROJECTION ===================
@@ -711,7 +738,7 @@ PATREON_ADMIN_HISTORY_ITEM_FIELD_NAMES: FrozenSet[str] = frozenset(
     }
 )
 PATREON_ADMIN_HISTORY_RESPONSE_FIELD_NAMES: FrozenSet[str] = frozenset(
-    {"success", "message", "user_hash", "items"}
+    {"success", "message", "user_hash", "items", "has_more"}
 )
 PATREON_ADMIN_TIER_MAP_ITEM_FIELD_NAMES: FrozenSet[str] = frozenset(
     {
@@ -807,6 +834,7 @@ class PatreonAdminHistoryResponse(BaseResponse):
 
     user_hash: str = Field(..., min_length=1, max_length=255)
     items: List[PatreonAdminHistoryItem] = Field(default_factory=list)
+    has_more: bool = Field(False, description="Older transitions exist beyond `items`.")
 
     def model_dump_safe(self, **kwargs: Any) -> Dict[str, Any]:
         return _model_dump_patreon_safe(self, **kwargs)
@@ -1700,6 +1728,7 @@ class ProjectAccessInfo(BaseModelConfig):
     project_hash: str
     project_name: str
     project_description: Optional[str] = None
+    created_at: Optional[datetime] = None
     access_level: str
     access_through: str
 
@@ -1831,18 +1860,18 @@ class UpdateUserResponse(BaseResponse):
 
 class ListUserGroupsResponse(BaseResponse):
     """List user groups response"""
-    user_groups: List[UserGroupInfo] = Field(default_factory=list)
+    user_groups: List[AdminUserGroupInfo] = Field(default_factory=list)
     pagination: Optional[PaginationInfo] = None
 
 
 class CreateUserGroupResponse(BaseResponse):
     """Create user group response"""
-    user_group: Optional[UserGroupInfo] = None
+    user_group: Optional[AdminUserGroupInfo] = None
 
 
 class UserGroupDetailsResponse(BaseResponse):
     """User group details response"""
-    user_group: Optional[UserGroupInfo] = None
+    user_group: Optional[AdminUserGroupInfo] = None
     members: List[UserInfo] = Field(default_factory=list)
     accessible_projects: List[ProjectInfo] = Field(default_factory=list)
     accessible_project_groups: List[Dict[str, Any]] = Field(default_factory=list)  # Groups-of-Groups architecture
@@ -1852,7 +1881,7 @@ class UserGroupDetailsResponse(BaseResponse):
 
 class UpdateUserGroupResponse(BaseResponse):
     """Update user group response"""
-    user_group: Optional[UserGroupInfo] = None
+    user_group: Optional[AdminUserGroupInfo] = None
 
 
 class DeleteUserGroupResponse(BaseResponse):
@@ -1886,7 +1915,7 @@ class RevokeUserGroupProjectGroupAccessResponse(BaseResponse):
 
 class ListProjectGroupsForUserGroupResponse(BaseResponse):
     """List project groups that a user group has access to"""
-    user_group: Optional[UserGroupInfo] = None
+    user_group: Optional[AdminUserGroupInfo] = None
     project_groups: List[Dict[str, Any]] = Field(default_factory=list)
     total_project_groups: int = 0
     total_derived_projects: int = 0
@@ -1895,6 +1924,17 @@ class ListProjectGroupsForUserGroupResponse(BaseResponse):
 class ListProjectGroupsResponse(BaseResponse):
     """List project groups response"""
     project_groups: List[ProjectGroupInfo] = Field(default_factory=list)
+    pagination: Optional[PaginationInfo] = None
+
+
+class ProjectGroupUserGroupInfo(AdminUserGroupInfo):
+    """A user group granted a project group, with when the grant was made."""
+    granted_at: Optional[datetime] = None
+
+
+class ProjectGroupUserGroupsResponse(BaseResponse):
+    """One page of the user groups granted a project group."""
+    user_groups: List[ProjectGroupUserGroupInfo] = Field(default_factory=list)
     pagination: Optional[PaginationInfo] = None
 
 
@@ -2016,7 +2056,7 @@ class ProjectSummary(BaseModelConfig):
 
 class GroupMembersPaginatedResponse(BaseResponse):
     """Response model for paginated group members listing"""
-    user_group: Optional[UserGroupInfo] = None
+    user_group: Optional[AdminUserGroupInfo] = None
     members: List[Dict[str, Any]] = Field(default_factory=list)
     pagination: Optional[PaginationInfo] = None
     statistics: Optional[Dict[str, Any]] = None
@@ -2290,6 +2330,9 @@ class BillingAdminMetrics(BaseModelConfig):
     # Webhook-secret coverage for the per-group readiness rollup (counts only; no secrets).
     groups_with_webhook_secret: int = 0
     webhook_secret_missing_active_groups: int = 0
+    # Groups not archived whose catalog drifted from Stripe or failed its last sync
+    # (`catalog_sync_status` `drift` or `error`).
+    catalog_sync_issue_groups: int = 0
 
 
 class BillingAdminMetricsResponse(BaseResponse):

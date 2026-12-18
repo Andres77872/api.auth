@@ -183,7 +183,9 @@ Rendered messages carry the headers `X-Transactional-Scope: auth_transactional`,
 ```
 
 `source` is `db` when a stored version is active and `code` when the in-code default is used;
-`is_customized` is `source == "db"`. `GET /admin/email-templates/{template_code}` adds
+`is_customized` is `source == "db"`. The list reads the catalog once and checks every code as
+the detail route does: a missing or damaged control fails the whole list with that route's
+error (`404`), and an unreadable catalog with `400`. `GET /admin/email-templates/{template_code}` adds
 `html_template`, `text_template`, `default` (the in-code subject and bodies for built-in codes,
 `null` for dynamic ones) and `versions[]` (`version`, `subject_template`, `is_active`,
 `created_at`).

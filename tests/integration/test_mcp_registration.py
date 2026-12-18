@@ -6,11 +6,46 @@ import pytest
 
 from tests.integration.mcp_catalog import temporary_bindings
 
+from scripts import schema_sync
 from scripts.provision_mcp_service import provision, reconcile_bindings
 from src.mcp_auth import catalog
 from src.mcp_auth.bindings import backfill
 from src.mcp_auth.config import digest
 from src.Util import db_config
+
+
+@pytest.mark.parametrize("widths,pending", [
+    ((100, 100), ["mcp_oauth_clients", "mcp_oauth_bindings"]),
+    ((255, 100), ["mcp_oauth_bindings"]),
+    ((255, 255), []),
+])
+def test_client_id_upgrade_only_alters_old_columns(monkeypatch, widths, pending):
+    monkeypatch.setattr(schema_sync, "_table_exists", lambda *_: True)
+    cursor = Mock()
+    for dry_run in (True, False):
+        cursor.reset_mock()
+        cursor.fetchone.side_effect = [
+            {"COLUMN_TYPE": f"varchar({width})", "COLLATION_NAME": "ascii_bin", "IS_NULLABLE": "NO"}
+            for width in widths
+        ]
+        actions = schema_sync._widen_mcp_client_ids(cursor, dry_run=dry_run)
+        assert len(actions) == len(pending)
+        ddl = [call.args[0] for call in cursor.execute.call_args_list if call.args[0].startswith("ALTER")]
+        assert [stmt.split()[2] for stmt in ddl] == ([] if dry_run else pending)
+        assert all("VARCHAR(255)" in stmt and "COLLATE ascii_bin" in stmt
+                   and "ALGORITHM=INPLACE, LOCK=NONE" in stmt for stmt in ddl)
+
+
+def test_client_id_upgrade_refuses_unexpected_schema_before_ddl(monkeypatch):
+    monkeypatch.setattr(schema_sync, "_table_exists", lambda *_: True)
+    cursor = Mock()
+    cursor.fetchone.side_effect = [
+        {"COLUMN_TYPE": "varchar(100)", "COLLATION_NAME": "ascii_bin", "IS_NULLABLE": "NO"},
+        {"COLUMN_TYPE": "varchar(512)", "COLLATION_NAME": "ascii_bin", "IS_NULLABLE": "NO"},
+    ]
+    with pytest.raises(ValueError, match="mcp_oauth_bindings"):
+        schema_sync._widen_mcp_client_ids(cursor, dry_run=False)
+    assert all("ALTER" not in call.args[0] for call in cursor.execute.call_args_list)
 
 
 @pytest.mark.real_db

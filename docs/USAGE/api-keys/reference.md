@@ -110,7 +110,9 @@ future `expires_at` on an expired key makes it usable again (the trigger logs
 | `active_only` | `false` | — | Keep keys with `is_active: true`. Ignored by `GET /api-keys/users/{user_hash}` and by `GET /api-keys` with `user_hash`. |
 | `project_hash` | — | — | `GET /users/api-keys` only: keep keys of this project |
 
-Results are ordered newest first.
+Results are ordered newest first; keys created in the same second fall back to the key id, so
+consecutive pages never overlap or skip a key. Every filter applies before `limit` and `offset`.
+A database failure answers `500` with a `DB_60xx` code instead of an empty list.
 
 ### Admin list filters
 
@@ -122,7 +124,7 @@ Results are ordered newest first.
 | `user_hash` only | That user's keys; for an admin, only keys in projects they administer. The user must reach at least one of those projects (`403` `AUTHZ_2001` otherwise). |
 | `project_hash` only | That project's keys. Admin must administer the project. |
 | Neither, root caller | `400` `VAL_3001` "Root users must provide at least user_hash or project_hash filter" |
-| Neither, admin caller | Each administered project is read with the same `limit` and `offset`, the pages are concatenated and cut to `limit`; `total` is the sum of the project totals |
+| Neither, admin caller | The keys of every administered project as one list: `limit` and `offset` page across all of them and `total` counts every key. Keys of root accounts are left out. |
 
 ## Responses
 
@@ -157,8 +159,7 @@ Admin routes add the enrichment columns their procedure returns:
 | Route | Extra fields per key |
 | --- | --- |
 | `GET /api-keys/{key_id}` | `project_name`, `project_hash`, `owner_username`, `owner_user_hash`, `owner_user_type` |
-| `GET /api-keys/projects/{project_hash}`, `GET /api-keys` with `project_hash` only or no filter | `project_name`, `project_hash`, `owner_username`, `owner_user_hash` |
-| `GET /api-keys/users/{user_hash}`, `GET /api-keys` with `user_hash` | `project_name`, `project_hash` |
+| `GET /api-keys`, `GET /api-keys/projects/{project_hash}`, `GET /api-keys/users/{user_hash}` | `project_name`, `project_hash`, `owner_username`, `owner_user_hash` |
 
 ### List payload
 
@@ -177,10 +178,9 @@ How `total` is counted differs by route:
 
 | Route | `total` |
 | --- | --- |
-| `GET /users/api-keys` without filters | All keys the caller owns |
-| `GET /users/api-keys` with `project_hash` or `active_only` | Only the matching keys **on the fetched page**. Filters run after `limit`/`offset`, so a page can be short even when more matches exist. |
-| Admin routes with `user_hash` | Every matching key the caller may see (filtering happens before paging) |
-| Admin project routes | All keys of the project that match `active_only` |
+| `GET /users/api-keys` | Every key the caller owns that matches `project_hash` and `active_only` |
+| Admin routes with `user_hash` | Every key of that user the caller may see, in the `project_hash` project when given |
+| Admin project routes and `GET /api-keys` without filters | Every key in those projects that matches `active_only` |
 
 ### Revoke response
 
@@ -235,8 +235,7 @@ Implemented in `src/Util/api_key_security.py`.
 | --- | --- |
 | `sp_create_api_key` | Both create routes. Re-checks owner and project state and, for non-root creators, the owner's project access. |
 | `sp_get_api_key_by_prefix` | Get, update and revoke lookups by `public_id` |
-| `sp_list_user_api_keys` | Self-service list and admin user listings |
-| `sp_list_project_api_keys` | Admin project listings |
+| `sp_list_user_api_keys`, `sp_list_project_api_keys` | No route calls them any more. Every list route reads through `api_key_page` (`src/Util/db/db_api_keys.py`), which filters, counts and pages in one query. |
 | `sp_update_api_key` | Both update routes. Refuses revoked keys; reactivates a deactivated expired key. |
 | `sp_revoke_api_key` | Both revoke routes. Only changes active keys. |
 | `sp_validate_api_key` | Key validation; returns the stored hash and a `validation_status` |

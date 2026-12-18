@@ -1,6 +1,6 @@
 # Roles reference
 
-The contract of the 28 `/roles` routes in `src/routes/global_roles.py`, plus bulk role assignment in
+The contract of the 31 `/roles` routes in `src/routes/global_roles.py`, plus bulk role assignment in
 `src/routes/bulk_operations.py`. How roles turn into effective permissions is in
 [Permission resolution](../permissions/resolution.md).
 
@@ -26,6 +26,7 @@ rejected (`401`). Every response carries `success: true`; writes add a `message`
 | `/roles/{role_hash}/permission-groups/{group_hash}` | POST | Admin, root if reserved | — | `200` |
 | `/roles/{role_hash}/permission-groups` | GET | Token | — | `200`, `role`, `permission_groups` |
 | `/roles/{role_hash}/permission-groups/{group_hash}` | DELETE | Admin, root if reserved | — | `200` |
+| `/roles/{role_hash}/permissions` | GET | Token | — | `200`, `role`, `permissions` |
 
 ### Permission groups
 
@@ -39,6 +40,7 @@ rejected (`401`). Every response carries `success: true`; writes add a `message`
 | `/roles/permission-groups/{group_hash}/permissions/{permission_hash}` | POST | Admin, root if reserved | — | `200` |
 | `/roles/permission-groups/{group_hash}/permissions` | GET | Token | — | `200`, `permission_group`, `permissions` |
 | `/roles/permission-groups/{group_hash}/permissions/{permission_hash}` | DELETE | Admin, root if reserved | — | `200` |
+| `/roles/permission-groups/{group_hash}/roles` | GET | Token | — | `200`, `permission_group`, `roles` |
 
 ### Permissions
 
@@ -49,6 +51,7 @@ rejected (`401`). Every response carries `success: true`; writes add a `message`
 | `/roles/permissions/{permission_hash}` | GET | Token | — | `200`, `permission` |
 | `/roles/permissions/{permission_hash}` | PUT | Admin, root if reserved | Form: `permission_display_name`, `permission_description`, `permission_category` | `200`, `permission` |
 | `/roles/permissions/{permission_hash}` | DELETE | Admin, root if reserved | — | `200` |
+| `/roles/permissions/{permission_hash}/permission-groups` | GET | Token | — | `200`, `permission`, `permission_groups` |
 
 ### User role assignment
 
@@ -76,8 +79,10 @@ rejected (`401`). Every response carries `success: true`; writes add a `message`
 | `offset` | The three list routes | `0` | `>= 0` |
 | `category` | `GET /roles/permission-groups`, `GET /roles/permissions` | none | Exact match on `group_category` / `permission_category` (case-insensitive collation) |
 
-`pagination` echoes `limit` and `offset`; its `total` is the number of items in **this page**, not
-the overall count. Keep paging until a page returns fewer than `limit` items.
+`pagination` echoes `limit` and `offset`. `total` counts every active item (in `category`, when
+given) and `has_more` says whether another page follows. Each list has a unique order (roles by
+`role_priority` descending, then `role_name`; groups and permissions by name), so pages never
+overlap.
 
 ## Form fields
 
@@ -158,15 +163,15 @@ Assigning, replacing or removing an account’s global role always requires root
 
 ## Response objects
 
-Boolean columns (`is_system_role`, `is_active`) are returned as `0`/`1`. `id`, `created_by`, and
-`added_by` are internal IDs. Timestamps are ISO 8601 strings.
+Boolean columns (`is_system_role`, `is_active`) are returned as `0`/`1`. `id` and `created_by` are
+internal IDs. Timestamps are ISO 8601 strings.
 
 | Object | Fields |
 | --- | --- |
 | Role (`role`, `roles[]`, `previous_role`) | `id`, `role_hash`, `role_name`, `role_display_name`, `role_description`, `role_priority`, `is_system_role`, `created_at`, `updated_at`, `created_by`, `is_active` |
 | Permission group (`permission_group`, `permission_groups[]`) | `id`, `group_hash`, `group_name`, `group_display_name`, `group_description`, `group_category`, `created_at`, `updated_at`, `created_by`, `is_active` |
 | Permission (`permission`, `permissions[]`) | `id`, `permission_hash`, `permission_name`, `permission_display_name`, `permission_description`, `permission_category`, `created_at`, `updated_at`, `created_by`, `is_active` |
-| Cataloged role (`cataloged_roles[]`) | `id`, `role_hash`, `role_name`, `role_display_name`, `role_description`, `role_priority`, `is_system_role`, `catalog_purpose`, `notes`, `added_at`, `added_by`, `added_by_username` |
+| Cataloged role (`cataloged_roles[]`) | `role_hash`, `role_name`, `role_display_name`, `role_description`, `role_priority`, `is_system_role`, `catalog_purpose`, `notes`, `added_at`. Any authenticated user can read a catalog, so it carries no internal IDs and not who added an entry. |
 
 Some routes return short forms instead of full objects:
 
@@ -174,6 +179,9 @@ Some routes return short forms instead of full objects:
 | --- | --- |
 | `GET /roles/{role_hash}/permission-groups` | `role`: `role_hash`, `role_name` |
 | `GET /roles/permission-groups/{group_hash}/permissions` | `permission_group`: `group_hash`, `group_name` |
+| `GET /roles/{role_hash}/permissions` | `role`: `role_hash`, `role_name` |
+| `GET /roles/permission-groups/{group_hash}/roles` | `permission_group`: `group_hash`, `group_name` |
+| `GET /roles/permissions/{permission_hash}/permission-groups` | `permission`: `permission_hash`, `permission_name` |
 | `PUT /roles/users/{user_hash}/role` | `user`: `user_hash`, `username`; `role`: `role_hash`, `role_name` |
 | `GET` role lookups, `DELETE` role removal | `user`: `user_hash`, `username` |
 | Catalog add | `project`: `hash`, `name`; `role`: `role_hash`, `role_name`, `role_display_name` |
@@ -181,6 +189,17 @@ Some routes return short forms instead of full objects:
 
 Lists contain only active rows: active roles, groups, and permissions, and active links between
 them. `role` in a user lookup is `null` when the user has no role or the role is soft-deleted.
+
+The three reverse lookups answer in one request what used to take one request per role or group:
+
+- `GET /roles/{role_hash}/permissions` lists the permissions the role grants through its permission
+  groups. Each appears once, ordered by `permission_name`.
+- `GET /roles/permission-groups/{group_hash}/roles` lists the roles holding the group, in the order of
+  `GET /roles`: `role_priority` highest first, then `role_name`.
+- `GET /roles/permissions/{permission_hash}/permission-groups` lists the groups containing the
+  permission, ordered by `group_name` like `GET /roles/permission-groups`.
+
+None of them is paginated. An unknown or soft-deleted hash in the path returns `404`.
 
 `POST /roles`:
 

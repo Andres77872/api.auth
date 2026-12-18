@@ -158,6 +158,19 @@ def _deny_project_auth(project_hash: str) -> None:
     )
 
 
+def _mark_sign_in_project(request: Optional[Request], project: Any) -> None:
+    """Attribute a completed sign-in to the project it entered.
+
+    Call it once access to ``project`` is checked and the session is issued. The decorator
+    stores the project as the activity row's ``project_id`` and ``affected_project_id``,
+    and the API audit row gets the same ``affected_project_id``, so the project's activity
+    feed lists the sign-in.
+    """
+    project_id = _string_attr(project, "id")
+    if request is not None and project_id:
+        request.state.audit_affected_project_id = project_id
+
+
 def _admin_accessible_project_infos(user_id: str) -> list[ProjectInfo]:
     assignments = get_admin_project_assignments_with_details(user_id)
     project_infos = []
@@ -1156,6 +1169,7 @@ async def login(
         )
         _set_token_pair_cookies(response, token_pair)
         _record_sign_in(user_record.id)
+        _mark_sign_in_project(request, target_project)
 
         # Even for root we still expose list of projects for UI convenience
         accessible_projects = get_user_accessible_projects(user_record.id)
@@ -1226,6 +1240,7 @@ async def login(
         )
         _set_token_pair_cookies(response, token_pair)
         _record_sign_in(user_record.id)
+        _mark_sign_in_project(request, target_project)
 
         return LoginResponse(
             success=True,
@@ -1311,6 +1326,7 @@ async def login(
     )
     _set_token_pair_cookies(response, token_pair)
     _record_sign_in(user_record.id)
+    _mark_sign_in_project(request, target_project)
 
     from src.Util.session_plan import resolve_session_plan
     login_plan = resolve_session_plan(user_record.id, target_project.id)
@@ -1435,7 +1451,10 @@ async def platform_login(
 @router.post("/register", response_model=RegisterResponse, responses={429: _EMAIL_RATE_LIMITED_429_RESPONSE})
 @log_unauthenticated_operation(
     operation_name="user_registration",
-    activity_type=ActivityType.USER_REGISTRATION,
+    # trg_after_user_insert writes the user_registration row for every new account; a row
+    # here was a second one. Refused registrations stay in the API audit log.
+    activity_type=None,
+    log_success=False,
     extract_username=lambda *args, **kwargs: kwargs.get('username')
 )
 async def register(
@@ -1788,15 +1807,55 @@ async def validate_user_api_key(
     )
 
 
+def _live_refresh_family(family_id: str) -> Optional[dict]:
+    """The refresh family record, if its session is still live. Read before logout revokes it."""
+    try:
+        family = _get_refresh_family(family_id)
+    except Exception:
+        logger.debug("Refresh family read for the logout activity row failed", exc_info=True)
+        return None
+    return family if isinstance(family, dict) and family.get("status") == "active" else None
+
+
+def _record_logout(request: Optional[Request], family: dict) -> None:
+    """Write user_logout for a logout that ended a live session.
+
+    The route runs with require_auth=False, so its decorator has no user and cannot write
+    the row. The family record names the user and, for a project session, the project the
+    sign-in already checked access to; the row is attributed to it like the sign-in row.
+    """
+    user_id = family.get("user_id")
+    if not user_id:
+        return
+    project_id = family.get("project_id") or None
+    try:
+        from src.Util.activity_logger import ActivityLogger
+
+        ActivityLogger.log_activity(
+            user_id=str(user_id),
+            activity_type=ActivityType.USER_LOGOUT.value,
+            details={"operation": "user_logout", "success": True},
+            project_id=project_id,
+            affected_project_id=project_id,
+            ip_address=client_ip(request),
+            user_agent=user_agent(request),
+        )
+    except Exception:
+        logger.debug("Logout activity log failed", exc_info=True)
+
+
 @router.post("/logout", response_model=LogoutResponse)
 @log_and_handle_errors(
     operation_name="user_logout",
-    activity_type=ActivityType.USER_LOGOUT,
+    # With require_auth=False the decorator never has a user, so it could not write this
+    # row. The handler writes user_logout itself (_record_logout).
+    activity_type=None,
     log_success=True,
     require_auth=False,  # The handler verifies the signed access token, allowing expiry only for revocation.
 )
 async def logout(
         response: Response,
+        request: Request,
         credentials: HTTPAuthorizationCredentials = Depends(security),
         log_context: LogContext = None
 ) -> LogoutResponse:
@@ -1806,6 +1865,10 @@ async def logout(
     access-token type and lifecycle claims remain mandatory. Repeating logout
     for the same authentic token is idempotent; no session or role is granted.
     Missing, forged or refresh tokens return `401`.
+
+    \f
+    A logout that ends a live session writes one `user_logout` activity row; a repeated
+    logout, or one whose session already ended, writes none.
     """
     access_token = credentials.credentials
 
@@ -1815,12 +1878,17 @@ async def logout(
         # can log itself out instead of leaving the family alive for the rest
         # of its refresh TTL. Signature/type/claims are still enforced.
         claims = JWTTokenHandler.decode_access_token_allow_expired(access_token)
-        revoke_refresh_family(str(claims["family_id"]), reason="logout")
+        family_id = str(claims["family_id"])
+        live_family = _live_refresh_family(family_id)
+        revoke_refresh_family(family_id, reason="logout")
     except HTTPException as exc:
         raise AuthenticationError(
             message=str(exc.detail),
             error_code=ErrorCode.SESSION_EXPIRED,
         )
+
+    if live_family is not None:
+        _record_logout(request, live_family)
 
     # Clear access and refresh cookies with matching security attributes.
     response.delete_cookie(key=COOKIE_NAME, path="/", httponly=True, secure=True, samesite="strict")

@@ -47,7 +47,8 @@ Two different notions exist:
 
 Audit routes resolve the caller's current identity and assigned projects in MySQL. Both log
 tables carry a nullable `affected_project_id`. Project operations, API-key operations, project cache cleanup and project OAuth binding changes
-record the verified resource's project. Cross-project, platform and unverified events retain a null owner and
+record the verified resource's project. A project sign-in (password or OAuth) records the project it
+entered, and the logout that ends that session records the same project. Cross-project, platform and unverified events retain a null owner and
 are visible only to root. API request rows retain the session's `project_id` independently.
 
 Apply `python scripts/schema_sync.py --apply --verify` to an existing installation.

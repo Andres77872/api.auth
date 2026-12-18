@@ -896,7 +896,7 @@ def list_email_delivery_logs(
                    em.updated_at
             FROM email_messages em
             {where_sql}
-            ORDER BY em.created_at DESC
+            ORDER BY em.created_at DESC, em.id DESC
             LIMIT %s OFFSET %s
         """
         params.extend([int(limit), int(offset)])
@@ -908,7 +908,6 @@ def list_email_delivery_logs(
     return handle_db_operation(
         _operation,
         error_context=f"list_email_delivery_logs(limit={limit}, offset={offset})",
-        default_return=[],
     )
 
 

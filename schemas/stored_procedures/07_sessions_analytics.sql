@@ -62,6 +62,10 @@ END$$
 -- ===================================================================================
 -- UPDATE API RESPONSE (Called when request completes)
 -- ===================================================================================
+-- duration_ms is not written here. request_timestamp and response_timestamp are whole
+-- seconds, so a duration computed from them can only be a multiple of 1000 ms.
+-- APIAuditLogger.log_response writes the duration the middleware measured, after this
+-- call and in the same transaction.
 DROP PROCEDURE IF EXISTS sp_update_api_response$$
 CREATE PROCEDURE sp_update_api_response(
     IN p_id VARCHAR(64),
@@ -77,18 +81,11 @@ CREATE PROCEDURE sp_update_api_response(
     IN p_security_event BOOLEAN
 )
 BEGIN
-    DECLARE v_duration_ms INT;
     DECLARE v_is_success BOOLEAN;
-    
-    -- Calculate duration
-    SELECT TIMESTAMPDIFF(MICROSECOND, request_timestamp, NOW()) / 1000
-    INTO v_duration_ms
-    FROM api_audit_log
-    WHERE id = p_id;
-    
-    -- Determine success based on status code (2xx = success)
-    SET v_is_success = (p_response_status >= 200 AND p_response_status < 300);
-    
+
+    -- Failure means 4xx or 5xx. A redirect is a success: the OAuth flows answer 303 and 307.
+    SET v_is_success = (p_response_status >= 200 AND p_response_status < 400);
+
     -- Update the audit log entry
     UPDATE api_audit_log
     SET response_status = p_response_status,
@@ -96,7 +93,6 @@ BEGIN
         response_headers = p_response_headers,
         response_size_bytes = p_response_size_bytes,
         response_timestamp = NOW(),
-        duration_ms = v_duration_ms,
         is_success = v_is_success,
         error_code = p_error_code,
         error_message = p_error_message,

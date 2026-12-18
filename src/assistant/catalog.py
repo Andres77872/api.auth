@@ -346,8 +346,6 @@ def build_catalog(app: FastAPI) -> dict[str, ToolSpec]:
             fixed_query = (("refresh_catalog", True),)
         schema, content_type = _input_schema(operation, components, fixed_query)
         description = (operation.get("description") or operation.get("summary") or endpoint).split("\n\n", 1)[0][:1200]
-        if module == "users" and endpoint == "list_all_users":
-            description += " Pagination total is not scoped by search or group/project filters; do not treat it as the filtered count."
         name = _tool_name(module, endpoint)
         catalog[name] = ToolSpec(
             id=name, name=name, skill=skill, mutates=mutates, method=method,

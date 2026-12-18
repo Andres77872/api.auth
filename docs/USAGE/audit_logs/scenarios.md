@@ -111,7 +111,8 @@ triggers, so they appear in the feed even when no route logs them.
    ```
 
    Also `api_key_created`, `api_key_updated` and `api_key_reactivated`. The row's `metadata` holds
-   `public_id` and, for revocations, `revoke_reason`; read it from a JSON export, because trigger
+   `public_id`; for revocations, `revoke_reason`; for updates, the old and new name, description
+   and expiry (a change of expiry alone is an update too). Read it from a JSON export, because trigger
    rows cannot be fetched by ID and the CSV export has no `metadata` column.
 2. Requests authenticated with `X-API-Key` are in the audit log with the key ID as `session_id`.
    Current key state is in [API keys](../api-keys/usage.md#list-one-projects-keys).
@@ -190,5 +191,8 @@ triggers, so they appear in the feed even when no route logs them.
    curl "http://localhost:8000/admin/audit/logs?endpoint_path=/admin/dashboard&days=7&limit=100" \
      -H "Authorization: Bearer $ADMIN_TOKEN"
    ```
+
+   Rows written before the measured duration was stored hold whole seconds
+   ([troubleshooting](troubleshooting.md#durations-are-multiples-of-1000-ms)).
 
 4. List server errors with `status_code=500`.

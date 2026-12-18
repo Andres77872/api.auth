@@ -59,6 +59,7 @@ from src.Util.email.templates import (
     TRANSACTIONAL_TEMPLATE_CODES,
     TransactionalEmailTemplate,
     allowed_variables,
+    load_template_controls,
     render_template_parts,
     resolve_template,
     sample_variables,
@@ -159,11 +160,20 @@ def _require_known_code(template_code: str) -> str:
     return code
 
 
-def _load_template(code: str, *, allow_disabled: bool = True) -> TransactionalEmailTemplate:
+def _template_state_unavailable() -> ValidationError:
+    return ValidationError(
+        message="Email template state is unavailable",
+        error_code=ErrorCode.INVALID_INPUT,
+    )
+
+
+def _load_template(code: str, *, allow_disabled: bool = True, **control: Any) -> TransactionalEmailTemplate:
+    """``control`` may carry the code's preloaded catalog row (see ``load_template_controls``)."""
     try:
         return resolve_template(
             code,
             allow_disabled=allow_disabled,
+            **control,
         )
     except EmailTemplateDisabled as exc:
         raise ValidationError(
@@ -171,10 +181,7 @@ def _load_template(code: str, *, allow_disabled: bool = True) -> TransactionalEm
             error_code=ErrorCode.INVALID_INPUT,
         ) from exc
     except EmailTemplateLookupError as exc:
-        raise ValidationError(
-            message="Email template state is unavailable",
-            error_code=ErrorCode.INVALID_INPUT,
-        ) from exc
+        raise _template_state_unavailable() from exc
     except Exception as exc:
         raise NotFoundError(
             message=f"Unknown email template: {sanitize_email_log_value(code)}",
@@ -215,8 +222,8 @@ def _provider_from_config(config) -> EmailProvider:
     raise ValidationError(message="Invalid email provider", error_code=ErrorCode.INVALID_INPUT)
 
 
-def _summary(code: str) -> Dict[str, Any]:
-    template = _load_template(code, allow_disabled=True)
+def _summary(code: str, **control: Any) -> Dict[str, Any]:
+    template = _load_template(code, allow_disabled=True, **control)
     return {
         "template_code": code,
         "purpose": template.purpose,
@@ -359,13 +366,17 @@ async def list_email_templates(
     stored version, `code` for the in-code default), `version`, `revision`, `is_enabled`,
     `is_dynamic`, disable metadata and the allowed/required variable lists. Bodies are
     not included; fetch one code for those. 400 if template state cannot be read.
+    \f
+    The catalog is read once for every code, with the checks ``GET /{template_code}`` applies.
     """
 
     _require_root(log_context)
-    rows = db_email_templates.list_active_templates() or []
-    codes = set(TEMPLATES)
-    codes.update(str(row.get("template_code") or "").strip().lower() for row in rows)
-    templates = [_summary(code) for code in sorted(code for code in codes if code)]
+    try:
+        controls = load_template_controls()
+    except EmailTemplateLookupError as exc:
+        raise _template_state_unavailable() from exc
+    codes = set(TEMPLATES) | set(controls)
+    templates = [_summary(code, control=controls.get(code)) for code in sorted(code for code in codes if code)]
     return {"templates": templates, "generated_at": _now_iso()}
 
 

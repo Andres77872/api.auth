@@ -34,8 +34,8 @@ curl "http://localhost:8000/roles/permissions/$PERMISSION_HASH" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Any access token. Active permissions only, ordered by name. `pagination.total` is the size of this
-page, not the overall count.
+Any access token. Active permissions only, ordered by name. `pagination.total` counts every active
+permission in the category and `pagination.has_more` says whether another page follows.
 
 ### Update a permission
 

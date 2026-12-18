@@ -10,13 +10,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.mcp_auth.config import check_callback
 
+# A CIMD identifier is the complete URL, including any per-connection path.
+# Both ASCII client_id columns and both projections in magic_auth_client use this limit.
+MAX_CLIENT_ID_LENGTH = 255
+
 
 class ClientDocument(BaseModel):
     # Store only metadata the issuer uses. Never dereference optional client URLs.
     model_config = ConfigDict(strict=True, extra="ignore")
 
     # These limits match mcp_oauth_clients.client_id and display_name.
-    client_id: str = Field(max_length=100)
+    client_id: str = Field(max_length=MAX_CLIENT_ID_LENGTH)
     client_name: str = Field(min_length=1, max_length=160)
     redirect_uris: list[str] = Field(min_length=1)
     grant_types: list[str] = Field(default_factory=lambda: ["authorization_code"])

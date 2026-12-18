@@ -1248,33 +1248,6 @@ def get_activity_by_id(activity_id: str, *, allowed_projects: Optional[frozenset
     return activity_logger.get_activity_by_id(activity_id, allowed_projects=allowed_projects)
 
 
-def get_recent_security_events(p_hours: int = 24, p_limit: int = 100, *, allowed_projects: Optional[frozenset[str]] = None) -> List[Dict[str, Any]]:
-    """Convenience function for getting recent security events from activity_logs"""
-    try:
-        with get_connection() as con:
-            cur = con.cursor()
-            call_audit_reader(cur, 'sp_get_recent_security_events', [p_hours, p_limit], allowed_projects)
-
-            columns = [
-                'id', 'user_id', 'activity_type', 'details', 'ip_address',
-                'severity_level', 'created_at', 'username', 'activity_name',
-                'activity_description',
-            ]
-
-            results = cur.fetchall()
-            events = []
-            for row in results:
-                event = {}
-                for i, col in enumerate(columns):
-                    event[col] = row[i] if i < len(row) else None
-                events.append(event)
-
-            return events
-
-    except Exception as e:
-        raise DatabaseError("Failed to get recent security events", original_error=e) from e
-
-
 # ========== Request Context Helpers ==========
 
 def set_request_context(ip_address: Optional[str] = None, user_agent: Optional[str] = None):

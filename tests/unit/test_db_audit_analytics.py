@@ -12,6 +12,9 @@ import pymysql
 
 from src.Util.error_handler import DatabaseError
 from src.Util.db.db_audit_analytics import (
+    AUDIT_SEVERITY_SQL,
+    count_security_events,
+    get_activity_security_events,
     get_audit_logs,
     count_audit_logs,
     get_audit_statistics,
@@ -204,14 +207,75 @@ class TestGetAuditStatistics:
 
 class TestGetSecurityEvents:
     @patch("src.Util.db.db_audit_analytics.get_connection")
-    def test_calls_correct_sp(self, mock_get_conn):
+    def test_filters_severity_and_scope_before_the_limit(self, mock_get_conn):
+        cur = _make_mock_cursor(fetchall_rows=[("a1",) + (None,) * 15 + ("critical",)])
+        mock_get_conn.return_value = _make_mock_connection(cur)
+
+        events = get_security_events(limit=50, offset=5, days=1, severity="critical",
+                                     allowed_projects=frozenset({"p2", "p1"}))
+
+        sql, params = cur.execute.call_args.args
+        assert "a.security_event = TRUE" in sql
+        assert "a.affected_project_id IN (%s,%s)" in sql
+        assert f"{AUDIT_SEVERITY_SQL} = %s" in sql.split(" WHERE ", 1)[1]
+        assert sql.endswith("ORDER BY a.request_timestamp DESC, a.id LIMIT %s OFFSET %s")
+        assert params == [1, "p1", "p2", "critical", 50, 5]
+        assert events[0]["id"] == "a1" and events[0]["severity"] == "critical"
+
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_an_admin_without_projects_reads_nothing(self, mock_get_conn):
+        assert get_security_events(allowed_projects=frozenset()) == []
+        assert get_activity_security_events(allowed_projects=frozenset()) == []
+        assert count_security_events(30, allowed_projects=frozenset()) == {"api_audit": {}, "activity_log": {}}
+        mock_get_conn.assert_not_called()
+
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_activity_events_filter_severity_in_sql(self, mock_get_conn):
         cur = _make_mock_cursor(fetchall_rows=[])
-        conn = _make_mock_connection(cur)
-        mock_get_conn.return_value = conn
+        mock_get_conn.return_value = _make_mock_connection(cur)
 
-        get_security_events(limit=50, offset=0, days=1)
+        get_activity_security_events(p_hours=48, p_limit=10, severity="warning")
 
-        cur.callproc.assert_called_once_with("sp_get_security_events", [50, 0, 1])
+        sql, params = cur.execute.call_args.args
+        assert "al.severity_level IN ('warning', 'critical')" in sql
+        assert "al.severity_level = %s" in sql
+        assert "affected_project_id" not in sql  # root reads every project
+        assert sql.endswith("ORDER BY al.created_at DESC, al.id LIMIT %s")
+        assert params == [48, "warning", 10]
+
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_counts_cover_every_matching_event_by_source_and_severity(self, mock_get_conn):
+        cur = _make_mock_cursor()
+        cur.fetchall.side_effect = [[("critical", 4), ("info", 9)], [("warning", 2)]]
+        mock_get_conn.return_value = _make_mock_connection(cur)
+
+        counts = count_security_events(7, allowed_projects=frozenset({"p1"}))
+
+        assert counts == {"api_audit": {"critical": 4, "info": 9}, "activity_log": {"warning": 2}}
+        (audit_sql, audit_params), (activity_sql, activity_params) = (c.args for c in cur.execute.call_args_list)
+        assert "LIMIT" not in audit_sql and audit_sql.endswith("GROUP BY severity")
+        assert audit_params == [7, "p1"]
+        assert activity_params == [7 * 24, "p1"]
+
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_counts_skip_sources_left_out(self, mock_get_conn):
+        cur = _make_mock_cursor()
+        cur.fetchall.side_effect = [[("warning", 3)]]
+        mock_get_conn.return_value = _make_mock_connection(cur)
+
+        counts = count_security_events(1, sources=["activity_log"])
+
+        assert counts == {"api_audit": {}, "activity_log": {"warning": 3}}
+        assert cur.execute.call_count == 1
+
+    @patch("src.Util.db.db_audit_analytics.get_connection")
+    def test_a_database_error_raises(self, mock_get_conn):
+        mock_get_conn.side_effect = pymysql.err.OperationalError(2003, "database down")
+
+        with pytest.raises(DatabaseError):
+            get_security_events(days=1)
+        with pytest.raises(DatabaseError):
+            count_security_events(1)
 
 
 # ─── get_user_api_activity_summary (multi-result-set) ───────────────────────

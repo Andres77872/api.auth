@@ -6,17 +6,23 @@ definitions are in the [Roles reference](../roles/reference.md).
 
 ## Endpoints
 
-"Admin" = user type `root` or `admin`, or a consumer holding `manage_roles` from its role, a user
-group, or a direct assignment (`sp_check_user_has_permission_extended`). "Token" = any valid access
-token. “Scoped admin” means root, or an admin reading their own account or a non-root account
-reachable through a currently assigned project. All routes answer `200` on success.
+"Group scope" = the scope of `/admin/user-groups`, read live: root reaches every user group; an
+`admin` user reaches a group only if it administers every project of the group, meaning its
+administrative project and the projects behind its grants (a group with no project is root's), and
+only root may change an `admin_*` group. Consumers get `403` whatever permissions they hold,
+`manage_roles` included. "Project scope" = root, or an admin limited to its assigned projects;
+consumers get `403`. "Admin" = user type `root` or `admin`, or a consumer
+holding `manage_roles` from its role, a user group, or a direct assignment
+(`sp_check_user_has_permission_extended`). "Token" = any valid access token. “Scoped admin” means
+root, or an admin reading their own account or a non-root account reachable through a currently
+assigned project. All routes answer `200` on success.
 
 | Path | Method | Guard | Request | Returns |
 | --- | --- | --- | --- | --- |
-| `/permissions/admin/user-groups/{group_hash}/permission-groups` | POST | Admin | Form: `permission_group_hash` | `user_group`, `permission_group` |
-| `/permissions/admin/user-groups/{group_hash}/permission-groups` | GET | Admin | — | `user_group`, `permission_groups`, `count` |
-| `/permissions/admin/user-groups/{group_hash}/permission-groups/{pg_hash}` | DELETE | Admin | — | `user_group`, `permission_group` |
-| `/permissions/admin/user-groups/{group_hash}/permission-groups/bulk` | POST | Admin | Form: `permission_group_hashes` (repeat) | `user_group`, `results`, `success_count`, `total_count` |
+| `/permissions/admin/user-groups/{group_hash}/permission-groups` | POST | Group scope | Form: `permission_group_hash` | `user_group`, `permission_group` |
+| `/permissions/admin/user-groups/{group_hash}/permission-groups` | GET | Group scope | — | `user_group`, `permission_groups`, `count` |
+| `/permissions/admin/user-groups/{group_hash}/permission-groups/{pg_hash}` | DELETE | Group scope | — | `user_group`, `permission_group` |
+| `/permissions/admin/user-groups/{group_hash}/permission-groups/bulk` | POST | Group scope | Form: `permission_group_hashes` (repeat) | `user_group`, `results`, `success_count`, `total_count` |
 | `/permissions/users/{user_hash}/permission-groups` | POST | Root | Form: `permission_group_hash`, `notes` | `user`, `permission_group`, `notes` |
 | `/permissions/users/{user_hash}/permission-groups` | GET | Scoped admin | — | `user`, `direct_permission_groups`, `count` |
 | `/permissions/users/{user_hash}/permission-groups/{pg_hash}` | DELETE | Root | — | `user`, `permission_group` |
@@ -27,8 +33,8 @@ reachable through a currently assigned project. All routes answer `200` on succe
 | `/permissions/projects/{project_hash}/permission-group-catalog/{pg_hash}` | POST | Admin | Form: `catalog_purpose`, `notes` | `project`, `permission_group`, `catalog_purpose`, `note` |
 | `/permissions/projects/{project_hash}/permission-group-catalog/{pg_hash}` | DELETE | Admin | — | `project`, `permission_group` |
 | `/permissions/projects/{project_hash}/permission-group-catalog` | GET | Token | — | `project`, `cataloged_permission_groups`, `count`, `note` |
-| `/permissions/permissions/groups/{pg_hash}/project-catalog` | GET | Token | — | `permission_group`, `cataloged_in_projects`, `count`, `note` |
-| `/permissions/permissions/groups/{pg_hash}/user-groups` | GET | Admin | — | `permission_group`, `user_groups`, `count` |
+| `/permissions/permissions/groups/{pg_hash}/project-catalog` | GET | Project scope | — | `permission_group`, `cataloged_in_projects`, `count`, `note` |
+| `/permissions/permissions/groups/{pg_hash}/user-groups` | GET | Group scope | — | `permission_group`, `user_groups`, `count` |
 | `/permissions/permissions/groups/{pg_hash}/users` | GET | Scoped admin | — | `permission_group`, `users_with_direct_assignment`, `count` |
 
 Every write response also has a `message` string. No response from this router has a `success`
@@ -39,7 +45,7 @@ rejected (`401`).
 
 | Parameter | Identifies | Lookup |
 | --- | --- | --- |
-| `group_hash` | User group | Active user groups only (`404` `NF_4003` otherwise) |
+| `group_hash` | User group | Active user groups only (`404` `NF_4003` otherwise), then group scope (`403` `AUTHZ_2003` outside it) |
 | `user_hash` | Target user | Active users only (`404` `NF_4001`) |
 | `project_hash` | Project | Active projects only (`404` `NF_4002`); archived projects are accepted |
 | `pg_hash` | Permission group | Active permission groups only (`404` `NF_4011`) |
@@ -60,8 +66,9 @@ An empty form value is treated as omitted.
 
 ## Response shapes
 
-Examples use placeholder values. `id` and `assigned_by`/`added_by` are internal IDs; timestamps are
-ISO 8601 strings.
+Examples use placeholder values; timestamps are ISO 8601 strings. The group-scope and
+project-scope listings carry no internal IDs; the other listings still include them (`id`,
+`assigned_by`/`added_by`, `role_id`).
 
 ### Assignment writes
 
@@ -107,14 +114,16 @@ item fails.
 
 | Array | Item fields |
 | --- | --- |
-| `permission_groups` (user group) | `id`, `group_hash`, `group_name`, `group_display_name`, `group_description`, `group_category`, `assigned_at`, `assigned_by` |
-| `direct_permission_groups` | Same as above plus `notes` |
-| `user_groups` (usage) | `id`, `group_hash`, `group_name`, `group_description`, `assigned_at`, `assigned_by` |
+| `permission_groups` (user group) | `group_hash`, `group_name`, `group_display_name`, `group_description`, `group_category`, `assigned_at` |
+| `direct_permission_groups` | `id`, `group_hash`, `group_name`, `group_display_name`, `group_description`, `group_category`, `assigned_at`, `assigned_by`, `notes` |
+| `user_groups` (usage) | `group_hash`, `group_name`, `group_description`, `assigned_at`, `scope_project` (`project_hash`, `project_name`, `project_description`, or `null`), `default_role` (`admin`, `user`, `readonly`, or `null`) |
 | `users_with_direct_assignment` (usage) | `id`, `user_hash`, `username`, `email`, `user_type`, `role_id`, `assigned_at`, `assigned_by`, `notes` |
 
-Listings contain only active links to active permission groups, user groups, and users. The `user`
-object on user listings is `{"hash", "username"}`; `user_group` and `permission_group` objects are
-`{"hash", "name"}`.
+Listings contain only active links to active permission groups, user groups, and users.
+`user_groups` holds only the groups in the caller's group scope, so an admin can get a lower `count`
+than root; `scope_project` is the group's administrative project, as on `/admin/user-groups`. The
+`user` object on user listings is `{"hash", "username"}`; `user_group` and `permission_group` objects
+are `{"hash", "name"}`.
 
 ### Self-inspection
 
@@ -168,7 +177,7 @@ kept), and `note: "This is METADATA ONLY - not used for authorization"`.
 | Array | Item fields |
 | --- | --- |
 | `cataloged_permission_groups` | `id`, `group_hash`, `group_name`, `group_display_name`, `group_description`, `group_category`, `catalog_purpose`, `notes`, `added_at`, `added_by` |
-| `cataloged_in_projects` | `id`, `project_hash`, `project_name`, `project_description`, `catalog_purpose`, `notes`, `added_at`, `added_by` |
+| `cataloged_in_projects` | `project_hash`, `project_name`, `project_description`, `catalog_purpose`, `notes`, `added_at`; only projects in the caller's project scope |
 
 ## Errors
 
@@ -179,12 +188,15 @@ Envelope and full catalog: [error reference](../errors.md). `error.details` is r
 | --- | --- | --- |
 | `400` | `VAL_3001` | A required form field is missing, including when the body was sent as JSON |
 | `401` | `AUTH_1003` | Missing, malformed, expired, or revoked access token; inactive caller; API key sent instead |
-| `403` | `AUTHZ_2002` | Admin route and the caller is neither `root`/`admin` nor holds `manage_roles` from any source; or a non-root caller assigns or removes a permission group containing a [reserved permission name](../roles/reference.md#reserved-permission-names) ("Only root users may ...") |
+| `403` | `AUTHZ_2002` | Group- or project-scope route and the caller is not a `root` or `admin` user, whatever permissions it holds; catalog write and the caller is neither `root`/`admin` nor holds `manage_roles` from any source; a non-root caller changes an `admin_*` user group; or a non-root caller assigns or removes a permission group containing a [reserved permission name](../roles/reference.md#reserved-permission-names) ("Only root users may ...") |
+| `403` | `AUTHZ_2003` | A non-root caller names a user group that reaches a project it is not assigned to, or no project at all |
 | `404` | `NF_4003` | User group not found or inactive |
 | `404` | `NF_4001` | Target user not found or inactive |
 | `404` | `NF_4002` | Project not found or inactive |
 | `404` | `NF_4011` | Permission group not found or soft-deleted |
 | `500` | `INT_7001` | The write reported failure, or a database error |
 
-The guard runs before any lookup, so a non-admin caller gets `403` even for unknown hashes. Removing
-something that is not assigned or cataloged is **not** an error (`200`).
+The guard runs before any lookup, so a caller that fails it gets `403` even for unknown hashes. The
+group scope is checked once the user group is found, as on `/admin/user-groups`: an admin gets `404`
+for an unknown group and `403` `AUTHZ_2003` for another tenant's. Removing something that is not
+assigned or cataloged is **not** an error (`200`).

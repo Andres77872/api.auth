@@ -214,6 +214,15 @@ async def create_role(
     }
 
 
+def _catalog_pagination(limit: int, offset: int, rows: list, count) -> dict:
+    """`pagination` for a catalog page. ``count()`` runs only when the page may not end the list."""
+    if len(rows) < limit and (rows or offset == 0):
+        total = offset + len(rows)
+    else:
+        total = count()
+    return {"limit": limit, "offset": offset, "total": total, "has_more": offset + len(rows) < total}
+
+
 @router.get("", responses={**_R401})
 async def list_roles(
     limit: int = Query(50, ge=1, le=100, description="Maximum number of roles to return (1-100)."),
@@ -227,14 +236,14 @@ async def list_roles(
     cookie). Any authenticated user; no role or permission check.
 
     **Responses:**
-    - `200`: `roles` plus `pagination`. `pagination.total` is the number of roles in this page,
-      not the overall count.
+    - `200`: `roles` plus `pagination`. `pagination.total` counts every active role and
+      `pagination.has_more` says whether another page follows.
     """
     roles = global_roles.list_roles(limit=limit, offset=offset)
     return {
         "success": True,
         "roles": roles,
-        "pagination": {"limit": limit, "offset": offset, "total": len(roles)}
+        "pagination": _catalog_pagination(limit, offset, roles, global_roles.count_roles),
     }
 
 
@@ -591,15 +600,17 @@ async def list_permission_groups(
     cookie). Any authenticated user; no role or permission check.
 
     **Responses:**
-    - `200`: `permission_groups` plus `pagination`. `pagination.total` is the number of groups in
-      this page, not the overall count.
+    - `200`: `permission_groups` plus `pagination`. `pagination.total` counts every active group
+      (in `category`, when given) and `pagination.has_more` says whether another page follows.
     """
     # Database function uses handle_db_operation - errors propagate to middleware
     groups = global_roles.list_permission_groups(category=category, limit=limit, offset=offset)
     return {
         "success": True,
         "permission_groups": groups,
-        "pagination": {"limit": limit, "offset": offset, "total": len(groups)}
+        "pagination": _catalog_pagination(
+            limit, offset, groups, lambda: global_roles.count_permission_groups(category=category),
+        ),
     }
 
 
@@ -846,6 +857,39 @@ async def get_permission_group_permissions(
     }
 
 
+@router.get("/permission-groups/{group_hash}/roles", responses={**_R401})
+async def get_permission_group_roles(
+    group_hash: str = Path(..., description="Permission group hash."),
+    session_data=Depends(require_valid_session)
+):
+    """
+    List the active roles that hold a permission group, in one request.
+
+    Rows have the same fields and order as `GET /roles` (`role_priority` highest first, then
+    `role_name`). Only active role links count.
+
+    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
+    cookie). Any authenticated user; no role or permission check.
+
+    **Responses:**
+    - `200`: `permission_group` (`group_hash`, `group_name`) and `roles`.
+    - `404` (`NF_4011`): permission group not found or soft-deleted.
+    """
+    group = global_roles.get_permission_group_by_hash(group_hash)
+    if not group:
+        raise NotFoundError(
+            message="Permission group not found",
+            error_code=ErrorCode.PERMISSION_GROUP_NOT_FOUND,
+            details={"group_hash": group_hash}
+        )
+
+    return {
+        "success": True,
+        "permission_group": {"group_hash": group_hash, "group_name": group['group_name']},
+        "roles": global_roles.get_permission_group_roles(group['id'])
+    }
+
+
 @router.delete("/permission-groups/{group_hash}/permissions/{permission_hash}", responses={
     **_R401, **_R403_ADMIN, **_R404_PERMISSION,
 })
@@ -988,15 +1032,17 @@ async def list_permissions(
     cookie). Any authenticated user; no role or permission check.
 
     **Responses:**
-    - `200`: `permissions` plus `pagination`. `pagination.total` is the number of permissions in
-      this page, not the overall count.
+    - `200`: `permissions` plus `pagination`. `pagination.total` counts every active permission
+      (in `category`, when given) and `pagination.has_more` says whether another page follows.
     """
     # Database function uses handle_db_operation - errors propagate to middleware
     permissions = global_roles.list_permissions(category=category, limit=limit, offset=offset)
     return {
         "success": True,
         "permissions": permissions,
-        "pagination": {"limit": limit, "offset": offset, "total": len(permissions)}
+        "pagination": _catalog_pagination(
+            limit, offset, permissions, lambda: global_roles.count_permissions(category=category),
+        ),
     }
 
 
@@ -1024,6 +1070,39 @@ async def get_permission(
         )
     
     return {"success": True, "permission": permission}
+
+
+@router.get("/permissions/{permission_hash}/permission-groups", responses={**_R401, **_R404_PERMISSION})
+async def get_permission_permission_groups(
+    permission_hash: str = Path(..., description="Permission hash."),
+    session_data=Depends(require_valid_session)
+):
+    """
+    List the active permission groups that contain a permission, in one request.
+
+    Rows have the same fields and order as `GET /roles/permission-groups` (by `group_name`).
+    Only active links count.
+
+    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
+    cookie). Any authenticated user; no role or permission check.
+
+    **Responses:**
+    - `200`: `permission` (`permission_hash`, `permission_name`) and `permission_groups`.
+    - `404`: permission not found or soft-deleted.
+    """
+    permission = global_roles.get_permission_by_hash(permission_hash)
+    if not permission:
+        raise NotFoundError(
+            message="Permission not found",
+            error_code=ErrorCode.PERMISSION_NOT_FOUND,
+            details={"permission_hash": permission_hash}
+        )
+
+    return {
+        "success": True,
+        "permission": {"permission_hash": permission_hash, "permission_name": permission['permission_name']},
+        "permission_groups": global_roles.get_permission_permission_groups(permission['id'])
+    }
 
 
 @router.put("/permissions/{permission_hash}", responses={**_R401, **_R403_ADMIN, **_R404_PERMISSION})
@@ -1165,6 +1244,40 @@ async def get_role(
         "success": True,
         "role": role,
         "permission_groups": permission_groups
+    }
+
+
+# Two segments with a static second one: registered after the static catalog routes too.
+@router.get("/{role_hash}/permissions", responses={**_R401, **_R404_ROLE})
+async def get_role_permissions(
+    role_hash: str = Path(..., description="Role hash."),
+    session_data=Depends(require_valid_session)
+):
+    """
+    List the permissions a role grants, in one request.
+
+    These are the active permissions of the role's active permission groups, each listed once,
+    ordered by `permission_name`. Rows have the same fields as `GET /roles/permissions`.
+
+    **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
+    cookie). Any authenticated user; no role or permission check.
+
+    **Responses:**
+    - `200`: `role` (`role_hash`, `role_name`) and `permissions`.
+    - `404`: role not found or soft-deleted.
+    """
+    role = global_roles.get_role_by_hash(role_hash)
+    if not role:
+        raise NotFoundError(
+            message="Role not found",
+            error_code=ErrorCode.ROLE_NOT_FOUND,
+            details={"role_hash": role_hash}
+        )
+
+    return {
+        "success": True,
+        "role": {"role_hash": role_hash, "role_name": role['role_name']},
+        "permissions": global_roles.get_role_permissions(role['id'])
     }
 
 
@@ -1499,7 +1612,10 @@ async def get_project_cataloged_roles(
     List the active roles in a project's role catalog (metadata only).
 
     The catalog does not restrict which roles can be assigned. Any authenticated user can read any
-    project's catalog; there is no project-membership check.
+    project's catalog; there is no project-membership check. Each entry carries only
+    `role_hash`, `role_name`, `role_display_name`, `role_description`, `role_priority`,
+    `is_system_role`, `catalog_purpose`, `notes` and `added_at`: no internal ids and not who
+    added it.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly
     cookie). Any authenticated user; no role or permission check.

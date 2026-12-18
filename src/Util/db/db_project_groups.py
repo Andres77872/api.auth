@@ -13,7 +13,7 @@ import json
 import logging
 import secrets
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, Iterable, List, Optional
 
 import pymysql
 
@@ -501,6 +501,29 @@ def get_users_with_access_to_project_group(project_group_id: str) -> List[User]:
     return handle_db_operation(
         _get,
         error_context=f"get_users_with_access_to_project_group(project_group_id={project_group_id})"
+    )
+
+
+def get_user_group_grant_times(project_group_id: str, user_group_ids: Iterable[str]) -> Dict[str, Optional[datetime]]:
+    """User group id -> when it was granted the project group, for active grants only."""
+    ids = tuple(dict.fromkeys(str(group_id) for group_id in user_group_ids if group_id))
+    if not ids:
+        return {}
+
+    def _get():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(
+                "SELECT user_group_id, MAX(granted_at) FROM user_group_project_groups"
+                " WHERE project_group_id = %s AND is_active = 1 AND user_group_id IN %s"
+                " GROUP BY user_group_id",
+                (project_group_id, ids),
+            )
+            return {str(row[0]): row[1] for row in cur.fetchall()}
+
+    return handle_db_operation(
+        _get,
+        error_context=f"get_user_group_grant_times(project_group_id={project_group_id})",
     )
 
 

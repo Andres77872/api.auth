@@ -39,20 +39,32 @@ permission group to the user's user group or directly to the user will not work.
 4. The user's existing access token picks up the change within `VALIDATE_CACHE_TTL` seconds
    (default `30`); a refresh picks it up at once. No re-login is needed.
 
-## Delegate the `/permissions` admin routes to a team
+## Delegate permissions work to a team
 
 **Goal:** let a support team manage user-group assignments without giving it `/roles`
 write access.
 
-The `/permissions` admin guard accepts `manage_roles` from any source, while the `/roles` guard and
-session-based guards accept it only from the role.
+The user-group routes use the scope of `/admin/user-groups`: make each team member an `admin` user
+assigned to the projects whose groups it looks after (root only; see
+[user types](../users/user-types.md)). An admin can then assign and remove ordinary permission groups
+on any user group whose projects are all among its own, except `admin_*` groups:
+
+```bash
+curl -X POST "http://localhost:8000/permissions/admin/user-groups/$TEAM_GROUP_HASH/permission-groups" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "permission_group_hash=$PG_HASH"
+```
+
+A consumer holding `manage_roles`, from any source, gets `403` on those routes. It opens only the
+project catalog writes, which accept it from any source, while the `/roles` guard and session-based
+guards accept it only from the role. To delegate catalog upkeep:
 
 1. As root, create a group holding `manage_roles` (a reserved name, so root only):
 
    ```bash
    curl -X POST "http://localhost:8000/roles/permission-groups" \
      -H "Authorization: Bearer $ROOT_TOKEN" \
-     -d "group_name=assignment_admins" -d "group_display_name=Assignment admins"
+     -d "group_name=catalog_admins" -d "group_display_name=Catalog admins"
    curl -X POST "http://localhost:8000/roles/permission-groups/$PG_HASH/permissions/$MANAGE_ROLES_PERMISSION_HASH" \
      -H "Authorization: Bearer $ROOT_TOKEN"
    ```
@@ -72,11 +84,11 @@ session-based guards accept it only from the role.
      -H "Authorization: Bearer $USER_TOKEN"
    ```
 
-The member can now manage ordinary assignments to user groups. Direct account changes require root. `POST /roles` and
-`/admin/project-groups` still return `403`.
+The member can now add and remove project catalog entries. User-group assignments, direct account
+changes, `POST /roles`, and `/admin/project-groups` still return `403`.
 
 Team members cannot widen or narrow the delegation themselves: assigning or removing
-`assignment_admins` is root-only because it contains `manage_roles`. Audit who holds it with
+`catalog_admins` is root-only because it contains `manage_roles`. Audit who holds it with
 `GET /permissions/permissions/groups/{pg_hash}/users` and `.../user-groups`.
 
 ## Grant and later remove a temporary direct assignment
@@ -100,7 +112,7 @@ curl -X DELETE "http://localhost:8000/permissions/users/$USER_HASH/permission-gr
 ```
 
 A direct assignment does not change the user's auth-time permissions. Use it for records that
-clients read through the inspection endpoints, or for `manage_roles` delegation as above. If the
+clients read through the inspection endpoints, or for the catalog delegation above. If the
 exception must pass a guard, change the role instead.
 
 ## Audit why a user has a permission
@@ -127,7 +139,8 @@ exception must pass a guard, change the role instead.
 Without the user's token, an admin can assemble the same picture from
 `GET /roles/users/{user_hash}/role`, `GET /permissions/users/{user_hash}/permission-groups`, and the
 permission groups of each user group the user belongs to
-(`GET /permissions/admin/user-groups/{group_hash}/permission-groups`).
+(`GET /permissions/admin/user-groups/{group_hash}/permission-groups`; an admin reads only the groups
+in its scope).
 
 ## Retire a permission group cleanly
 
@@ -155,8 +168,10 @@ curl -X DELETE "http://localhost:8000/permissions/users/$USER_HASH/permission-gr
 curl -X DELETE "http://localhost:8000/roles/permission-groups/$PG_HASH" -H "Authorization: Bearer $TOKEN"
 ```
 
-If the group contains a reserved name, steps 2 and 3 need a root token: role unlinks, user-group and
-direct removals, and the delete are all root-only for such a group.
+Use a root token for step 1: an admin's usage listings hold only the user groups and users of its
+projects, so other tenants' links would stay behind. If the group contains a reserved name, steps 2
+and 3 need a root token too: role unlinks, user-group and direct removals, and the delete are all
+root-only for such a group.
 
 ## Diagnose a 403 after a permission change
 

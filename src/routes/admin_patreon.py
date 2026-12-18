@@ -356,17 +356,20 @@ async def get_admin_patreon_entitlement_history(
     **Auth:** root only — access token (`Authorization: Bearer <access JWT>` or `access_token`
     cookie) of a root user.
 
-    **Responses:** `200` with `user_hash` and `items[]` (`history_id`, `previous_status`,
+    **Responses:** `200` with `user_hash`, `items[]` (`history_id`, `previous_status`,
     `new_status`, `previous_plan_code`, `new_plan_code`, `previous_tier_code`, `new_tier_code`,
-    `link_status`, `reason`, `sync_source`, `observed_at`). An unknown user returns an empty
-    list. `403` for non-root callers.
+    `link_status`, `reason`, `sync_source`, `observed_at`) and `has_more`, true when older
+    transitions exist beyond the `limit` returned. An unknown user returns an empty list.
+    `403` for non-root callers.
     """
 
     _require_root(log_context)
     safe_hash = str(user_hash or "").strip()
     if not safe_hash:
         raise ValidationError(message="user_hash is required", error_code=ErrorCode.INVALID_INPUT)
-    rows = db_patreon.list_patreon_entitlement_history_admin(user_hash=safe_hash, limit=limit)
+    # One extra row says whether older transitions exist beyond this page.
+    rows = db_patreon.list_patreon_entitlement_history_admin(user_hash=safe_hash, limit=limit + 1)
+    has_more = len(rows) > limit
     items = [
         PatreonAdminHistoryItem(
             history_id=str(row.get("history_id") or ""),
@@ -381,10 +384,10 @@ async def get_admin_patreon_entitlement_history(
             sync_source=str(row.get("sync_source") or "unknown"),
             observed_at=row.get("observed_at"),
         )
-        for row in rows
+        for row in rows[:limit]
         if row.get("history_id")
     ]
-    response = PatreonAdminHistoryResponse(user_hash=safe_hash, items=items)
+    response = PatreonAdminHistoryResponse(user_hash=safe_hash, items=items, has_more=has_more)
     return _sanitize_patreon_admin_value(response.model_dump_safe(mode="json"))
 
 

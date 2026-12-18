@@ -299,7 +299,7 @@ BEGIN
     FROM user_project_api_keys apk
     JOIN projects p ON apk.project_id = p.id
     WHERE apk.owner_user_id = p_owner_user_id
-    ORDER BY apk.created_at DESC
+    ORDER BY apk.created_at DESC, apk.id DESC
     LIMIT p_limit OFFSET p_offset;
 
     -- Return total count for pagination
@@ -351,7 +351,7 @@ BEGIN
     WHERE apk.project_id = p_project_id
       AND (p_include_root OR u.user_type <> 'root')
       AND (p_active_only = FALSE OR apk.is_active = TRUE)
-    ORDER BY apk.created_at DESC
+    ORDER BY apk.created_at DESC, apk.id DESC
     LIMIT p_limit OFFSET p_offset;
 
     -- Return total count for pagination

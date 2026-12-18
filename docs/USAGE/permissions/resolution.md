@@ -13,7 +13,7 @@ This page is the single authoritative description of both. Other pages in the
 
 ## At a glance
 
-| Source | Auth-time set (session and API-key guards) | Inspection endpoints | `/roles` admin guard | `/permissions` admin guard |
+| Source | Auth-time set (session and API-key guards) | Inspection endpoints | `/roles` admin guard | `/permissions` catalog-write guard |
 | --- | --- | --- | --- | --- |
 | Built-in list of a `root` or `admin` session | Yes, instead of the role | No | Passes by user type | Passes by user type |
 | Global role → permission groups → permissions | Yes, consumers only | Yes | Yes (`manage_roles`) | Yes (`manage_roles`) |
@@ -24,9 +24,9 @@ This page is the single authoritative description of both. Other pages in the
 
 A permission granted only through a user group or a direct assignment is therefore visible in
 `GET /permissions/users/me/permissions` but is honored by exactly one guard: the `manage_roles`
-fallback of the `/permissions` admin routes. For that reason a permission group containing a
-[reserved name](../roles/reference.md#reserved-permission-names) such as `manage_roles` can be
-assigned or removed through `/permissions` by root only.
+fallback of the `/permissions` project catalog writes. For that reason a permission group
+containing a [reserved name](../roles/reference.md#reserved-permission-names) such as
+`manage_roles` can be assigned or removed through `/permissions` by root only.
 
 ## Building blocks
 
@@ -158,8 +158,9 @@ Rules that follow from the procedures:
 | Guard | Routes | Passes when |
 | --- | --- | --- |
 | `require_admin` in `src/routes/global_roles.py` | `/roles` writes and catalog writes | Caller's user type is `root` or `admin`, or a live `sp_global_check_user_has_permission(user, 'manage_roles')` is true (role only, same flags as the auth-time resolver) |
-| `require_admin` in `src/routes/permission_assignments.py` | `/permissions` admin routes | Caller's user type is `root` or `admin`, or `sp_check_user_has_permission_extended(user, 'manage_roles')` is true (role, user groups, direct; every hop active) |
-| `require_valid_session` (both files) | Every `GET` route except the four `/permissions` admin reads | Any valid access token |
+| `require_admin` in `src/routes/permission_assignments.py` | `/permissions` project catalog writes | Caller's user type is `root` or `admin`, or `sp_check_user_has_permission_extended(user, 'manage_roles')` is true (role, user groups, direct; every hop active) |
+| `_admin_scope` in `src/routes/permission_assignments.py` | `/permissions` user-group routes, usage listings, catalog reverse lookup | Caller's live user type is `root` or `admin` (no permission name counts); an admin then reaches only the user groups and projects of its assignments |
+| `require_valid_session` (both files) | Every other route | Any valid access token; root-only and scoped routes check the caller in the handler |
 
 Both `require_admin` guards read the database live, so they are not delayed by the 30-second
 session cache, and both deny when the permission lookup itself fails. Past the guard, non-root callers
@@ -201,7 +202,7 @@ documented with each route's suite.
 
 Nothing in these suites is hard-deleted. What each change does to the two views:
 
-| Change | Auth-time set (consumers) | `/me/permissions`, `/check`, `/permissions` admin guard | `/me/permission-sources` |
+| Change | Auth-time set (consumers) | `/me/permissions`, `/check`, `/permissions` catalog-write guard | `/me/permission-sources` |
 | --- | --- | --- | --- |
 | `DELETE /roles/{role_hash}` | Role's permissions dropped | Role source dropped (`users.role_id` and links stay, ignored) | Role rows dropped |
 | `DELETE /roles/permission-groups/{group_hash}` | Dropped unless another linked group grants it (links stay, ignored) | Dropped unless another source grants it | Group rows dropped |
@@ -246,15 +247,16 @@ has group `api_access` (→ `call_api`), and root gave him a direct assignment o
 | Session `permissions` | `read_data` |
 | `GET /permissions/users/me/permissions` | `call_api`, `manage_roles`, `read_data` |
 | `GET /permissions/users/me/permissions/check/manage_roles` | `true` |
-| `POST /permissions/users/{user_hash}/permission-groups` as bob | Allowed for a group without reserved names (extended `manage_roles`); `403` for `reporting` |
+| `POST /permissions/projects/{project_hash}/permission-group-catalog/{pg_hash}` as bob | Allowed (extended `manage_roles`) |
+| `POST /permissions/admin/user-groups/{group_hash}/permission-groups` as bob | `403`: user-group routes need a root or admin user |
 | `POST /roles` as bob | `403` (role-only check finds no `manage_roles`) |
 | `/admin/project-groups` as bob | `403` (session permissions lack `admin` and `manage_roles`) |
 
 If an admin now links `api_access` to role `viewer`, bob's session gains `call_api` within 30
 seconds, without a new login. If the admin instead deletes group `read_only`, bob loses `read_data`
 from his session within 30 seconds and from the inspection endpoints at once, although the role link
-stays in place. If root deletes `reporting`, bob loses `manage_roles` and the `/permissions` admin
-routes answer him `403` on the next request.
+stays in place. If root deletes `reporting`, bob loses `manage_roles` and the `/permissions` catalog
+writes answer him `403` on the next request.
 
 ## Related
 

@@ -215,6 +215,30 @@ def user_in_scope(scope: AdminScope, target_user_id: Any, target_user_type: Opti
     return any(str(_field(project, "id")) in scope.project_ids for project in target_projects)
 
 
+def users_in_scope(scope: AdminScope, users: Iterable[tuple[Any, Optional[str]]]) -> frozenset[str]:
+    """The ids (as strings) of the ``(user_id, user_type)`` pairs ``user_in_scope`` accepts.
+
+    One query for the whole list instead of one or two per user. A pair without a type is
+    checked on its own, because ``user_in_scope`` reads the type of such a user first.
+    """
+
+    pairs = [(str(user_id), user_type) for user_id, user_type in users if user_id is not None]
+    if scope.is_root:
+        return frozenset(user_id for user_id, _ in pairs)
+    if scope.user_type != ADMIN_USER_TYPE:
+        return frozenset()
+    allowed = {user_id for user_id, _ in pairs if user_id == scope.user_id}
+    typed = {user_id for user_id, user_type in pairs
+             if user_id not in allowed and user_type is not None and user_type != ROOT_USER_TYPE}
+    if typed and scope.project_ids:
+        from src.Util.db import db_group_members
+
+        allowed |= db_group_members.users_reaching_projects(typed, scope.project_ids)
+    allowed |= {user_id for user_id, user_type in pairs
+                if user_type is None and user_id not in allowed and user_in_scope(scope, user_id)}
+    return frozenset(allowed)
+
+
 def require_user_in_scope(scope: AdminScope, target_user: Any) -> None:
     if not user_in_scope(scope, _field(target_user, "id"), _field(target_user, "user_type")):
         raise AuthorizationError(
@@ -240,4 +264,5 @@ __all__ = [
     "require_project_in_scope",
     "require_user_in_scope",
     "user_in_scope",
+    "users_in_scope",
 ]

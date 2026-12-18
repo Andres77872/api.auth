@@ -516,8 +516,35 @@ def _apply_enum_patches(cursor, *, dry_run: bool) -> list[str]:
     return changed
 
 
+def _widen_mcp_client_ids(cursor, *, dry_run: bool) -> list[str]:
+    """Extend both sides of the client FK without dropping it or rewriting grants."""
+    pending = []
+    for table in ("mcp_oauth_clients", "mcp_oauth_bindings"):
+        if not _table_exists(cursor, table):
+            continue  # The canonical table file creates it at the current width.
+        cursor.execute(
+            """SELECT COLUMN_TYPE, COLLATION_NAME, IS_NULLABLE FROM information_schema.columns
+               WHERE table_schema=DATABASE() AND table_name=%s AND column_name='client_id'""",
+            (table,),
+        )
+        row = cursor.fetchone()
+        if (not row or row["COLLATION_NAME"] != "ascii_bin" or row["IS_NULLABLE"] != "NO"
+                or row["COLUMN_TYPE"] not in {"varchar(100)", "varchar(255)"}):
+            raise ValueError(f"Unexpected {table}.client_id definition. Review the schema before upgrading.")
+        if row["COLUMN_TYPE"] == "varchar(100)":
+            pending.append(table)
+    if not dry_run:
+        # Both ASCII widths have a one-byte length prefix. Fail rather than
+        # copying a table or disabling FK checks if the server can't do this online.
+        for table in pending:
+            cursor.execute(f"ALTER TABLE {table} MODIFY COLUMN client_id "
+                           "VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, "
+                           "ALGORITHM=INPLACE, LOCK=NONE")
+    return [f"widen {table}.client_id: varchar(100) -> varchar(255)" for table in pending]
+
+
 def _apply_column_patches(cursor, *, dry_run: bool, mcp_only: bool = False) -> list[str]:
-    changed: list[str] = []
+    changed = _widen_mcp_client_ids(cursor, dry_run=dry_run)
     for label, sql in COLUMN_PATCHES:
         table, column = label.split(".", 1)
         if mcp_only and not table.startswith("mcp_oauth_"):
@@ -816,7 +843,7 @@ def _diff_objects(cursor) -> list[Drift]:
 
 
 def _verify_markers(cursor) -> list[str]:
-    failures: list[str] = []
+    failures = _widen_mcp_client_ids(cursor, dry_run=True)
     live = _live_objects(cursor)
     cursor.execute(
         "SELECT COUNT(*) AS count FROM information_schema.parameters "

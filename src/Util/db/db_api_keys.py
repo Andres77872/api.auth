@@ -9,7 +9,7 @@ Cache invalidation is handled at the Python layer (not in SQL) for Redis operati
 """
 
 from datetime import datetime
-from typing import Optional, Any, Dict, List
+from typing import Optional, Any, Dict, Iterable, List, Tuple
 
 from src.Util.cache_manager import cache_manager
 from src.Util.db_config import get_connection
@@ -319,7 +319,6 @@ def list_user_api_keys(
     return handle_db_operation(
         _list,
         error_context=f"list_user_api_keys(owner_user_id={owner_user_id})",
-        default_return=([], 0),
     )
 
 
@@ -371,7 +370,84 @@ def list_project_api_keys(
     return handle_db_operation(
         _list,
         error_context=f"list_project_api_keys(project_id={project_id})",
-        default_return=([], 0),
+    )
+
+
+# Key metadata (never secret_hash) plus the project and owner each key belongs to.
+_KEY_LIST_COLUMNS = (
+    "apk.id, apk.public_id, apk.project_id, p.project_name, p.project_hash, apk.owner_user_id,"
+    " u.username AS owner_username, u.user_hash AS owner_user_hash, apk.created_by, apk.name,"
+    " apk.description, apk.hash_algorithm, apk.fingerprint, apk.secret_last4, apk.is_active,"
+    " apk.expires_at, apk.last_used_at, apk.revoked_at, apk.revoked_by, apk.revoke_reason,"
+    " apk.created_at, apk.updated_at"
+)
+
+
+def api_key_page(
+    *,
+    limit: int,
+    offset: int,
+    owner_user_id: Optional[str] = None,
+    project_ids: Optional[Iterable[Any]] = None,
+    active_only: bool = False,
+    include_root: bool = True,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """One page of API keys, newest first, plus the number of keys that match.
+
+    Every filter runs in SQL before LIMIT/OFFSET and the count uses the same predicate, so
+    ``total`` describes the filtered list. Ties on ``created_at`` fall back to the key id, so
+    consecutive pages neither overlap nor skip a key.
+
+    - ``owner_user_id``: only that user's keys.
+    - ``project_ids``: only keys in those projects. ``None`` means any project; an empty
+      collection matches nothing.
+    - ``active_only``: only keys with ``is_active`` set.
+    - ``include_root``: ``False`` leaves out keys owned by root accounts.
+
+    Raises:
+        DatabaseError: when the database fails, instead of answering with an empty page.
+    """
+    ids = None if project_ids is None else sorted({str(project_id) for project_id in project_ids})
+    if ids is not None and not ids:
+        return [], 0
+    conditions: List[str] = []
+    params: List[Any] = []
+    if owner_user_id is not None:
+        conditions.append("apk.owner_user_id = %s")
+        params.append(str(owner_user_id))
+    if ids is not None:
+        conditions.append(f"apk.project_id IN ({','.join(['%s'] * len(ids))})")
+        params.extend(ids)
+    if active_only:
+        conditions.append("apk.is_active = TRUE")
+    if not include_root:
+        conditions.append("u.user_type <> 'root'")
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    source = (
+        "FROM user_project_api_keys apk JOIN projects p ON apk.project_id = p.id"
+        f" JOIN users u ON apk.owner_user_id = u.id{where}"
+    )
+
+    def _page():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(f"SELECT COUNT(*) {source}", params)
+            total = cur.fetchone()[0]
+            if offset >= total:
+                return [], total
+            cur.execute(
+                f"SELECT {_KEY_LIST_COLUMNS} {source}"
+                " ORDER BY apk.created_at DESC, apk.id DESC LIMIT %s OFFSET %s",
+                [*params, limit, offset],
+            )
+            return _fetch_all_dict_rows(cur), total
+
+    return handle_db_operation(
+        _page,
+        error_context=(
+            f"api_key_page(limit={limit}, offset={offset}, "
+            f"projects={'any' if ids is None else len(ids)}, owner={owner_user_id is not None})"
+        ),
     )
 
 

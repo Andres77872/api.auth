@@ -36,7 +36,7 @@ from src.Util.error_handler import AuthenticationError, DatabaseError
 from src.Util.JWT_Security import JWTTokenHandler
 from src.Util.oauth.connections import OAuthConnectionUnavailable
 from src.Util.oauth.pipeline import client_ip
-from src.Util.oauth_rate_limit import OAuthRateLimiter, OAuthRateLimitExceeded
+from src.Util.oauth_rate_limit import OAuthRateLimitExceeded
 from src.Util.oauth_state import OAuthStateStoreUnavailable
 
 BROWSER_COOKIE = "__Host-mcp-consent"
@@ -98,7 +98,7 @@ class Endpoints:
     def __init__(self, issuer):
         self.issuer = issuer
         self.config = issuer.settings
-        self.limiter = OAuthRateLimiter(redis=issuer.redis)
+        self.limiter = issuer.limiter
 
     async def metadata(self, request):
         origin = self.config.issuer
@@ -146,10 +146,12 @@ class Endpoints:
         try:
             params = parameters(data)
             action = request.url.path.rsplit("/", 1)[1]
-            if action in {"authorize", "consent", "token", "revoke"}:
+            if action in {"authorize", "consent"}:
                 await run_in_threadpool(
                     self.limiter.check_start, ip_address=client_ip(request), scope="mcp-" + action
                 )
+            if action in {"token", "revoke"}:
+                return await run_in_threadpool(self.token_request, request, params, action)
             if action == "resource-bindings":
                 action = "resource_bindings"
             return await run_in_threadpool(getattr(self, action), request, params)
@@ -418,21 +420,32 @@ class Endpoints:
         oauth.consented_scopes = scopes
         oauth.consented_revisions = pending["revisions"]
         logger.info(
-            "MCP consent decision=%s client=%s project=%s",
+            "MCP consent decision=%s client_hash=%s project=%s",
             params["decision"],
-            grant.client.client_id,
+            fingerprint(grant.client.client_id)[:12],
             fingerprint(pending["params"]["login_project"])[:12],
         )
         return self.issuer.create_authorization_response(oauth, grant_user=user, grant=grant)
 
-    def token(self, request, params):
-        oauth = self.oauth_request("POST", "/oauth/token", params, request.headers)
-        if params.get("grant_type") == "refresh_token":
-            return self.issuer.refresh(oauth)
-        return self.issuer.create_token_response(oauth)
-
-    def revoke(self, request, params):
-        return self.issuer.revoke(self.oauth_request("POST", "/oauth/revoke", params, request.headers))
+    def token_request(self, request, params, action):
+        # The ASGI peer already incorporates the server's trusted proxy policy.
+        address = request.client.host if request.client else "unknown"
+        self.limiter.check_mcp_failures(action=action, ip_address=address)
+        oauth = self.oauth_request("POST", "/oauth/" + action, params, request.headers)
+        try:
+            if action == "revoke":
+                response = self.issuer.revoke(oauth)
+            elif params.get("grant_type") == "refresh_token":
+                response = self.issuer.refresh(oauth)
+            else:
+                response = self.issuer.create_token_response(oauth)
+        except OAuth2Error as exc:
+            # Authlib can either return an error response or raise an OAuth error.
+            response = self.issuer.handle_error_response(oauth, exc)
+        if not oauth.verified_caller:
+            # RFC 7009 also returns 200 for unknown tokens.
+            self.limiter.check_mcp_failures(action=action, ip_address=address, record=True)
+        return response
 
     def _service(self, request):
         try:

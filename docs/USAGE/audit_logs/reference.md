@@ -51,7 +51,7 @@ Query parameters outside their range are rejected before the handler runs with `
 | `endpoint_path` | — | — | Substring (`LIKE %value%`) |
 | `http_method` | — | — | Exact |
 | `status_code` | — | — | Exact `response_status` |
-| `is_success` | — | — | `true` = 2xx; `false` = any other logged status |
+| `is_success` | — | — | Stored flag: `true` = 2xx or 3xx; `false` = 4xx or 5xx. Older rows can hold `false` for a redirect ([troubleshooting](troubleshooting.md#redirects-counted-as-failed-requests)) |
 | `security_event` | — | — | Exact flag |
 | `days` | `30` | 1–365 | `request_timestamp` within the window |
 
@@ -132,10 +132,10 @@ Every read response carries `generated_at` (UTC, ISO 8601 with `Z`).
 | `response_status` | `0` until the response row is written |
 | `response_body` | Redacted JSON error body for `4xx`/`5xx` responses up to 64 KiB; `null` for successes and other bodies |
 | `request_timestamp`, `response_timestamp` | Database time |
-| `duration_ms` | Time from writing the request row to writing the response row |
+| `duration_ms` | Milliseconds the middleware measured, with a monotonic clock, from just before the request row is written until the response is ready. `null` while the request is in progress, and for a row completed by older code during an upgrade. Older rows hold whole seconds ([troubleshooting](troubleshooting.md#durations-are-multiples-of-1000-ms)) |
 | `client_ip` | First `X-Forwarded-For` entry, then `X-Real-IP`, then the socket address |
 | `user_agent`, `referer` | Request headers |
-| `is_success` | `true` for 2xx |
+| `is_success` | `true` for 2xx and 3xx (the OAuth flows answer `303` and `307`); `false` for 4xx and 5xx; `null` while in progress |
 | `error_code`, `error_message` | `error.code` and `error.message` of a JSON error body; for an unhandled exception, the exception class name and message |
 | `project_id` | Project of the token or key |
 | `target_resource_type`, `target_resource_id` | Guessed from path segments such as `users`, `projects`, `emails` |
@@ -253,13 +253,17 @@ the row, and uncatalogued types get `info`.
 
 | Route | Activity row |
 | --- | --- |
-| `POST /auth/login`, `POST /auth/platform/login` | `user_login` on success (`details.operation` is `user_login` or `platform_user_login`), `user_login_failed` (`warning`) on failure |
+| `POST /auth/login`, `POST /auth/platform/login` | `user_login` on success (`details.operation` is `user_login` or `platform_user_login`), `user_login_failed` (`warning`) on failure. A project sign-in stores the project it entered as `project_id` and `affected_project_id`, so the row appears in that project's feed; a platform sign-in has neither |
+| `GET` and `POST /auth/oauth/callback` | `oauth_login_succeeded` with the project it entered as `project_id` and `affected_project_id`; `oauth_login_denied` and the other `oauth_*` rows have no project |
+| `POST /auth/logout` | `user_logout` when the logout ends a live session, with the session's project as `project_id` and `affected_project_id` (none for a platform session). A repeated logout, or one whose session had already ended, writes none |
+| `POST /auth/register` | None from the route: `trg_after_user_insert` writes one `user_registration` row for every new account, with the creator as `user_id`, or the account itself when nobody created it. A refused registration is in the API audit log only |
 | `POST /auth/switch-project` | `project_switched` on success, `project_switch_failed` (`warning`) when the switch is refused or fails |
 | `GET /auth/validate`, `POST /auth/refresh` | None |
 | `GET /users/profile`, `GET /users/access-summary`, `GET /users/api-keys`, `GET /users/api-keys/{key_id}` | None: reads write no activity row |
-| `POST`, `PUT`, `DELETE` under `/users/api-keys` | None from the route: the `user_project_api_keys` triggers write `api_key_created`, `api_key_updated`, `api_key_reactivated` and `api_key_revoked` |
+| `POST`, `PUT`, `DELETE` under `/users/api-keys` | None from the route: the `user_project_api_keys` triggers write `api_key_created`, `api_key_updated`, `api_key_reactivated` and `api_key_revoked`. `api_key_updated` covers a change of name (case included), description (a first description included) or expiry; its `metadata` holds the old and new name, description and expiry |
 
-Only a sign-in writes `user_login`. Project-switch rows keep the project the session left in
+Only a sign-in writes `user_login`. Rows written before these rules are described in
+[troubleshooting](troubleshooting.md#sign-ins-missing-from-a-project-feed). Project-switch rows keep the project the session left in
 `project_id` and have no `affected_project_id`: a switch spans two projects, so only root reads
 them. Rows written before these types existed are described in
 [troubleshooting](troubleshooting.md#user_login-rows-that-are-not-sign-ins).
@@ -291,6 +295,11 @@ no catalog name, and `project_switch_failed` does not appear in security events.
 | `act-cat-061` | `email_message_dead_lettered` | `critical` |
 | `act-cat-062` | `email_suppression_updated` | `warning` |
 | `act-cat-063` | `password_changed` | `critical` |
+
+`user_email_activation_requested` (`POST /users/me/emails`) and `user_email_activation_resent`
+(`POST /users/me/emails/{email_id}/resend`) are written only when an activation link was queued.
+Both routes answer a neutral `202` whatever happened, so a replay, an address that is already
+activated, suppressed or cooling down, a failed enqueue and a `429` write no row.
 
 `password_changed` records a successful `POST /auth/password/change`. The reset entries cover the
 link-based flows, which do not create a session. `email_message_enqueued` and

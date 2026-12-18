@@ -270,6 +270,7 @@ async def _default_record_activity(
     request: Request | None = None,
     user_id: str | None = None,
     target_user_id: str | None = None,
+    project_id: str | None = None,
 ) -> None:
     try:
         from src.Util import activity_logger as activity_logger_module
@@ -278,9 +279,13 @@ async def _default_record_activity(
             user_id=user_id,
             activity_type=activity_type.value,
             details=safe_details(details),
+            project_id=project_id,
             target_user_id=target_user_id,
             ip_address=client_ip(request),
             user_agent=user_agent(request),
+            # Only callers that checked access to this project pass it, so the row may
+            # appear in that project's activity feed.
+            affected_project_id=project_id,
         )
     except Exception:
         logger.debug("OAuth activity logging failed", exc_info=True)
@@ -665,6 +670,8 @@ class OAuthPipeline:
             },
             request=request,
             user_id=user_id,
+            # Access to this project was checked above, as for a password sign-in.
+            project_id=text_of(target_project, "id"),
         )
         return _login_response(
             token_pair=token_pair, user=user, project=target_project, accessible_projects=accessible, user_groups=user_groups

@@ -41,7 +41,7 @@ require a root user. Scope rules: [admin authorization and scope](#admin-authori
 
 | Path | Method | Access | Input | Does |
 | --- | --- | --- | --- | --- |
-| `/admin/billing` | GET | Billing admin | Query `limit` (1-1000, default `50`), `offset`, `search` | Lists groups in scope, newest first, with `pagination` |
+| `/admin/billing` | GET | Billing admin | Query `limit` (1-1000, default `50`), `offset`, `search` (up to 255 characters) | Lists groups in scope, newest first (ties by group), with `pagination` counting only those groups |
 | `/admin/billing` | POST | Billing admin | Form `group_name` (required), `description`, `provider` | Creates a group with no credentials and every capability off |
 | `/admin/billing/metrics` | GET | Billing admin | None | Returns aggregate [counts](#metrics-fields) |
 | `/admin/billing/{group_hash}` | GET | Billing admin | None | Returns the group, `projects`, full `catalog`, `credentials`, `readiness` |
@@ -782,8 +782,10 @@ still `200` with empty lists.
 `credentials_active`, `credentials_absent`, `credentials_rotating`, `credentials_revoked`,
 `subscription_plans`, `credit_packages` (non-archived items), `catalog_active`,
 `catalog_pending`, `catalog_failed`, `catalog_archived`, `projects_mapped`,
-`groups_with_webhook_secret`, `webhook_secret_missing_active_groups`. Root gets platform-wide
-counts; admin users get counts over their groups. A database failure returns zeros.
+`groups_with_webhook_secret`, `webhook_secret_missing_active_groups`, and
+`catalog_sync_issue_groups` (groups not archived whose `catalog_sync_status` is `drift` or
+`error`). Root gets platform-wide counts; admin users get counts over the groups
+`GET /admin/billing` lists for them. A database failure returns `500` (`DB_60xx`), never zeros.
 
 ### Admin errors
 

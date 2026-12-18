@@ -9,7 +9,7 @@ Symptom, cause, fix. The rules behind most of these are in [Permission resolutio
 **Cause.** That list is the inspection view: role, user groups, and direct assignments together.
 Route guards use the auth-time set, which for a consumer comes only from the global role. A
 permission reached through a user group or a direct assignment is honored by one guard only, the
-`/permissions` admin fallback for `manage_roles`.
+`manage_roles` fallback of the `/permissions` project catalog writes.
 
 **Fix.** Check `GET /permissions/users/me/permission-sources`. If the group is not under
 `from_role`, link it to the user's role or give the user a role that has it
@@ -17,16 +17,29 @@ permission reached through a user group or a direct assignment is honored by one
 [Changes take up to 30 seconds to apply](#changes-take-up-to-30-seconds-to-apply). If it still fails,
 the route has another condition (project access, admin scope, root only); check that route's suite.
 
-### A consumer can use the `/permissions` admin routes but not `/roles`
+### A consumer holding `manage_roles` gets `403` on user-group routes or `/roles`
 
-**Cause.** The two admin guards differ. `/permissions` accepts `manage_roles` from any source;
-`/roles` accepts it only from the caller's role, and session-based guards such as
-`/admin/project-groups` read the role-derived set too.
+**Cause.** The guards differ. The `/permissions` user-group routes and usage listings use the scope of
+`/admin/user-groups`: they need a `root` or `admin` user, and no permission name grants that scope.
+The `/permissions` catalog writes accept `manage_roles` from any source; `/roles` accepts it only
+from the caller's role, and session-based guards such as `/admin/project-groups` read the
+role-derived set too.
 
-**Fix.** For `/roles` access, the permission must come from the role. `manage_roles` is a reserved
-name, so only root can put it into a role's groups or assign such a role, and only root can assign or
-remove a group containing it through `/permissions`. Review who holds the delegating group with
-`GET /permissions/permissions/groups/{pg_hash}/users` and `.../user-groups`.
+**Fix.** For user-group routes, make the user an admin of the projects whose groups it manages, or
+call as root. For `/roles` access, the permission must come from the role. `manage_roles` is a
+reserved name, so only root can put it into a role's groups or assign such a role, and only root can
+assign or remove a group containing it through `/permissions`. Review who holds the delegating group
+with `GET /permissions/permissions/groups/{pg_hash}/users` and `.../user-groups`.
+
+### An admin gets `403` `AUTHZ_2003` for a user group, or a listing leaves groups out
+
+**Cause.** The user group reaches a project the admin is not assigned to, or no project at all. Group
+scope needs every project of the group, as on `/admin/user-groups`. The usage listing
+(`.../user-groups`) and the catalog reverse lookup (`.../project-catalog`) leave out what is out of
+scope instead of failing.
+
+**Fix.** Ask root to make the change, or to assign the admin to every project of the group. Root can
+see a group's projects with `GET /admin/user-groups/{group_hash}`.
 
 ### A `root` or `admin` user gets `has_permission: false`
 

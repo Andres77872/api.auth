@@ -223,7 +223,7 @@ timestamps. Every write records an activity event naming the changed fields, nev
 | --- | --- | --- | --- |
 | `/admin/oauth/providers` | GET | Admin | Provider catalog: `status`, catalog `login_enabled` / `link_enabled`, `default_scopes`, `adapter_registered`, adapter `capabilities`, `connection_count`, plus `oauth_enabled` |
 | `/admin/oauth/providers/{provider_type}` | PUT | Root | Set catalog `status` (`enabled`, `degraded`, `disabled`, `archived`), `login_enabled`, `link_enabled`. `login_enabled: true` on `patreon` is `400`. |
-| `/admin/oauth/connections` | GET | Admin | List connections. Query `provider_type`, `status`, `search` (display name, max 120), `limit` (1–200, default `50`), `offset` |
+| `/admin/oauth/connections` | GET | Admin | List connections by display name. Query `provider_type`, `status`, `search` (display name, max 120), `limit` (1–200, default `50`), `offset`. Admin users get shared connections and those their projects own; `pagination.total` counts only those. |
 | `/admin/oauth/connections` | POST | Root | Create a connection in `draft` status, without credentials |
 | `/admin/oauth/connections/{connection_hash}` | GET | Admin | Non-secret configuration, credential status, `namespace_locked` |
 | `/admin/oauth/connections/{connection_hash}` | PUT | Root | Partial update of non-secret fields; `null` clears a field |
@@ -327,6 +327,8 @@ The response (`binding`, also used by the list routes) carries `connection_key`,
 `link_enabled`, `provisioning_mode`, `default_user_group_hash`,
 `default_user_group_name`, `existing_user_policy`, `delivery_mode`, `state_ttl_seconds`, `urls[]`
 (`id`, `kind`, `url`, `created_at`), `ready` and `readiness[]` (`check`, `ok`, `message`).
+The project list orders bindings by `connection_key`; the connection list orders them by
+project name, then binding. `urls[]` is ordered by `kind`, then creation time.
 
 ### Allow-list fields
 

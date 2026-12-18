@@ -24,16 +24,16 @@ from src.Util.log_context_models import LogContext
 from src.Util.error_handler import ErrorCode, NotFoundError, ValidationError
 from src.Util.db import db_email, get_user_by_id
 from src.Util.db.db_audit_analytics import (
+    SECURITY_EVENT_SOURCES,
+    count_security_events,
+    get_activity_security_events,
     get_audit_logs,
     count_audit_logs,
     get_audit_statistics,
     get_security_events,
     get_user_api_activity_summary,
 )
-from src.Util.activity_logger import (
-    get_recent_activity,
-    get_recent_security_events as get_activity_security_events,
-)
+from src.Util.activity_logger import get_recent_activity
 from src.Util.audit_export import (
     EXPORT_HARD_LIMIT,
     validate_export_request,
@@ -130,8 +130,9 @@ async def list_admin_email_logs(
 
     **Auth:** Requires a root access token in the Bearer header or the `access_token` cookie. Other callers receive `403`.
 
-    **Responses:** 200 with `logs` and offset `pagination`. There is no total count:
-    `has_more` is true whenever a full page came back. Rows expose `recipient_hash` (hex)
+    **Responses:** 200 with `logs` and offset `pagination`. Rows are newest first, ties broken
+    by message id. There is no total count: `has_more` is true whenever a full page came back.
+    A database failure answers `500` rather than an empty page. Rows expose `recipient_hash` (hex)
     and `recipient_masked` only; plaintext recipients, bodies and template variables are
     never returned.
     """
@@ -278,33 +279,34 @@ async def list_security_events(
 
     **Auth:** Root can read all records. Admins can read records with a verified affected project they currently administer. Supply an access token in the Bearer header or the `access_token` cookie.
 
-    **Behavior:** up to `limit` events are read from each source, filtered by `severity`,
-    merged newest first and cut to `limit`. API-audit severity is derived from the HTTP
-    status (403 = `critical`; 401 and 5xx = `warning`; otherwise `info`); activity-log
-    events keep their stored severity. Each event carries `source`.
+    **Behavior:** `severity` and `source` filter each source in the database, then the newest
+    `limit` events of each are merged newest first and cut to `limit`. API-audit severity is
+    derived from the HTTP status (403 = `critical`; 401 and 5xx = `warning`; otherwise `info`);
+    activity-log events keep their stored severity (`warning` or `critical`). Each event
+    carries `source`.
 
-    **Responses:** 200 with `events` and a `summary` (counts by source and severity,
-    `period_hours`).
+    **Responses:** 200 with `events` and a `summary`. `summary.total`, `by_source` and
+    `by_severity` count every matching event in the period, not only the returned ones, so
+    `summary.total` above `len(events)` means older events were left out. `period_hours`
+    is `days × 24`.
     """
     allowed_projects = audit_project_ids(log_context.user_id)
+    severity = severity or None  # an empty value filters nothing
+    sources = [name for name in SECURITY_EVENT_SOURCES if source is None or source == name]
 
     events: List[Dict[str, Any]] = []
 
     # Fetch from api_audit_log (unless source filter excludes it)
-    if source is None or source == "api_audit":
+    if "api_audit" in sources:
         api_events = get_security_events(
             allowed_projects=allowed_projects,
             limit=limit,
             offset=0,
             days=days,
+            severity=severity,
         )
         for entry in api_events:
             sev = _derive_severity_from_status(entry.get("response_status"))
-
-            # Apply severity filter
-            if severity and sev != severity:
-                continue
-
             events.append({
                 "id": entry.get("id"),
                 "source": "api_audit",
@@ -323,16 +325,13 @@ async def list_security_events(
             })
 
     # Fetch from activity_logs (unless source filter excludes it)
-    if source is None or source == "activity_log":
+    if "activity_log" in sources:
         hours = days * 24
-        activity_events = get_activity_security_events(p_hours=hours, p_limit=limit, allowed_projects=allowed_projects)
+        activity_events = get_activity_security_events(
+            p_hours=hours, p_limit=limit, allowed_projects=allowed_projects, severity=severity,
+        )
         for entry in activity_events:
             sev = entry.get("severity_level", "info")
-
-            # Apply severity filter
-            if severity and sev != severity:
-                continue
-
             events.append({
                 "id": entry.get("id"),
                 "source": "activity_log",
@@ -360,18 +359,16 @@ async def list_security_events(
     # Apply limit to the final merged result (spec: limit is on total merged events)
     events = events[:limit]
 
-    # Compute summary
-    total = len(events)
-    by_source = {"api_audit": 0, "activity_log": 0}
+    # The summary counts every matching event in the period, not only the returned ones.
+    counts = count_security_events(
+        days, sources=sources, severity=severity, allowed_projects=allowed_projects,
+    )
+    by_source = {name: sum(counts.get(name, {}).values()) for name in SECURITY_EVENT_SOURCES}
     by_severity: Dict[str, int] = {}
-
-    for e in events:
-        src = e.get("source", "unknown")
-        if src in by_source:
-            by_source[src] += 1
-
-        sev = e.get("severity", "info")
-        by_severity[sev] = by_severity.get(sev, 0) + 1
+    for per_severity in counts.values():
+        for sev, count in per_severity.items():
+            by_severity[sev] = by_severity.get(sev, 0) + count
+    total = sum(by_source.values())
 
     return {
         "events": events,

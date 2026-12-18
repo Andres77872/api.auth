@@ -10,13 +10,14 @@ This module handles all project-related database operations including:
 
 import secrets
 from datetime import datetime
-from typing import List, Optional, Dict, Any, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.Util.Models import Project
 from src.Util.db_config import get_connection
 from src.Util.uuid_generator import generate_project_id, generate_user_group_id, generate_project_group_id, generate_project_group_member_id
 from src.Util.db_error_wrapper import handle_db_operation
 from src.Util.error_handler import mask_uuid
+from src.Util.text_search import words_predicate
 
 
 # =================== PROJECT MANAGEMENT ===================
@@ -199,6 +200,72 @@ def list_all_projects(
     return handle_db_operation(
         _list,
         error_context=f"list_all_projects(limit={limit}, offset={offset}, sort_by={sort_by})"
+    )
+
+
+# `GET /projects` sort fields and the column each one orders by.
+PROJECT_SORT_FIELDS = {"name": "p.project_name", "created_at": "p.project_created"}
+# What a `GET /projects` search word must appear in (one of them).
+PROJECT_SEARCH_COLUMNS = ("p.project_name", "p.project_description", "p.project_hash")
+
+
+def project_page(
+    project_ids: Optional[Iterable[Any]],
+    limit: int,
+    offset: int,
+    sort_by: str = "name",
+    sort_order: str = "asc",
+    search: Optional[str] = None,
+) -> Tuple[List[Project], int]:
+    """One page of active, non-archived projects, plus the number of matches.
+
+    ``project_ids`` limits the page to those projects; ``None`` means every project. Filtering
+    happens in SQL before LIMIT/OFFSET and the count uses the same predicate, so the total
+    describes the filtered list.
+
+    - ``search``: every word must appear in the project's name, description or hash.
+      Case-insensitive; ``%`` and ``_`` are literal.
+    - ``sort_by``: a ``PROJECT_SORT_FIELDS`` key. Ties fall back to the project id in the same
+      direction, so pages never overlap.
+    - ``sort_order``: ``desc`` (case-insensitive) for descending, anything else ascending.
+    """
+    if sort_by not in PROJECT_SORT_FIELDS:
+        raise ValueError(f"Unknown project sort field: {sort_by}")
+    ids = None if project_ids is None else sorted({str(project_id) for project_id in project_ids})
+    if ids is not None and not ids:
+        return [], 0
+
+    predicate = "p.is_active = 1 AND (p.archived = FALSE OR p.archived IS NULL)"
+    params: List[Any] = []
+    if ids is not None:
+        predicate += f" AND p.id IN ({','.join(['%s'] * len(ids))})"
+        params.extend(ids)
+    search_sql, search_params = words_predicate(PROJECT_SEARCH_COLUMNS, search)
+    if search_sql:
+        predicate += f" AND {search_sql}"
+        params.extend(search_params)
+    direction = "DESC" if str(sort_order).lower() == "desc" else "ASC"
+    source = f"FROM projects p WHERE {predicate}"
+
+    def _page():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(f"SELECT COUNT(*) {source}", params)
+            total = cur.fetchone()[0]
+            if offset >= total:
+                return [], total
+            cur.execute(
+                "SELECT p.id, p.project_hash, p.project_name, p.project_description, p.project_created,"
+                f" p.updated_at, p.owner_id, p.archived, p.is_active {source}"
+                f" ORDER BY {PROJECT_SORT_FIELDS[sort_by]} {direction}, p.id {direction}"
+                " LIMIT %s OFFSET %s",
+                [*params, limit, offset],
+            )
+            return [_project_from_row(row) for row in cur.fetchall()], total
+
+    return handle_db_operation(
+        _page,
+        error_context=f"project_page(limit={limit}, offset={offset}, sort_by={sort_by})"
     )
 
 

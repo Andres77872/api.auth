@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.Util.db.db_user_access import UserAccess
 from tests.integration.conftest import (
     DBPatcher, _make_mock_user, _make_mock_project,
     make_session_payload, create_test_session,
@@ -21,6 +22,9 @@ MINIMAL_API_KEY_PATCHES = [
     "validate_api_key_lookup", "get_project_by_id", "get_user_by_id",
     "get_user_groups_in_project_by_hash", "get_user_permissions",
 ]
+
+# A consumer with no groups and no projects, as read_user_access returns it.
+_EMPTY_ACCESS = UserAccess(type_info={"user_type": "consumer", "capabilities": []}, groups=[], projects=[])
 
 
 def test_api_key_sql_predicate_rejects_archived_and_inactive_direct_chains():
@@ -65,9 +69,7 @@ class TestApiKeyAuthEndToEnd:
              patch("src.routes.users.get_user_by_hash", return_value=_make_mock_user(
                 user_id="1", user_hash="usr-test-hash-001", username="testuser"
              )), \
-             patch("src.routes.users.get_user_type_info", return_value={"user_type": "consumer", "roles": []}), \
-             patch("src.routes.users.get_user_groups_for_user", return_value=[]), \
-             patch("src.routes.users.get_user_accessible_projects", return_value=[]):
+             patch("src.routes.users.read_user_access", return_value=_EMPTY_ACCESS):
             response = await client.get(
                 "/users/profile",
                 headers={
@@ -177,9 +179,7 @@ class TestAuditAuthMethodAttribution:
         with patch("src.routes.users.get_user_by_hash", return_value=_make_mock_user(
                 user_id="usr-2", user_hash="usr-test-hash-audit", username="testuser"
             )), \
-             patch("src.routes.users.get_user_type_info", return_value={"user_type": "consumer", "roles": []}), \
-             patch("src.routes.users.get_user_groups_for_user", return_value=[]), \
-             patch("src.routes.users.get_user_accessible_projects", return_value=[]):
+             patch("src.routes.users.read_user_access", return_value=_EMPTY_ACCESS):
             response = await client.get(
                 "/users/profile",
                 headers={"Authorization": f"Bearer {access_token}"},

@@ -35,6 +35,7 @@ from src.mcp_auth.config import (
 from src.mcp_auth.config import digest as fingerprint
 from src.Util import auth_lifecycle
 from src.Util.auth_constants import REFRESH_FAMILY_PREFIX, REVOKED_FAMILY_PREFIX
+from src.Util.oauth_rate_limit import OAuthRateLimiter
 
 CODE_TTL = 90
 ACCESS_TTL = 600
@@ -58,6 +59,7 @@ class TokenResponse(dict):
 class Request(OAuth2Request):
     consented_scopes: set[str] | None = None
     consented_revisions: list[int | str] | None = None
+    verified_caller: bool = False
 
     def __init__(self, method, uri, params, headers):
         super().__init__(method, uri, headers=headers)
@@ -160,6 +162,7 @@ class Issuer(AuthorizationServer):
         super().__init__(scopes_supported=[ACCESS_SCOPE, *INTERNAL_SCOPES, OFFLINE_SCOPE])
         self.settings = settings
         self.redis = redis
+        self.limiter = OAuthRateLimiter(redis=redis)
         self.catalog = catalog
         self.prefix = "mcp_oauth:" + fingerprint(settings.issuer) + ":"
         self.register_grant(Grant, [CodeChallenge(required=True)])
@@ -247,8 +250,15 @@ class Issuer(AuthorizationServer):
             self.key("project-user-grants", json.dumps([grant["user_hash"], grant["project_hash"]])),
         )
 
+    def _admit_grant(self, request, action, grant):
+        if not request.verified_caller:
+            self.limiter.check_mcp_grant(action=action, user_hash=grant["user_hash"], client_id=grant["client_id"])
+            request.verified_caller = True
+
     def save_token(self, token, request):
         code = request.authorization_code
+        # Authlib has checked the code, client, PKCE and current identity.
+        self._admit_grant(request, "token", code.record)
         grant = {k: v for k, v in code.record.items() if k not in {"challenge", "redirect_uri"}}
         now = int(time.time())
         ttl = REFRESH_TTL if "refresh_token" in token else ACCESS_TTL
@@ -270,7 +280,8 @@ class Issuer(AuthorizationServer):
                 pipe.execute()
         except WatchError as exc:
             raise InvalidGrantError() from exc
-        logger.info("OAuth access granted client=%s resource=%s", grant["client_id"], grant["resource"])
+        logger.info("OAuth access granted client_hash=%s resource=%s",
+                    fingerprint(grant["client_id"])[:12], grant["resource"])
 
     def identity_context(self, grant, *, local_permissions=False):
         verified = self._authorization(grant, local_permissions=local_permissions)
@@ -397,6 +408,8 @@ class Issuer(AuthorizationServer):
                             pipe.zrem(index, ref["grant_id"])
                         pipe.execute()
                         raise InvalidGrantError("Refresh token reuse detected.")
+                    # A WATCH retry is still the same verified request.
+                    self._admit_grant(request, "token", grant)
                     requested = set(data.get("scope", grant["scope"]).split())
                     required = PROJECT_SCOPE if grant["resource"] == self.settings.resource else ACCESS_SCOPE
                     if not requested <= set(grant["scope"].split()) or required not in requested:
@@ -437,6 +450,9 @@ class Issuer(AuthorizationServer):
             raise InvalidRequestError("Missing token.")
         ref = self.read("refresh", token) or self.read("access", token)
         if ref and ref["client_id"] == client.client_id:
+            grant = self.read("grant", ref["grant_id"]) if "grant_id" in ref else ref
+            if grant and grant.get("user_hash"):
+                self._admit_grant(request, "revoke", grant)
             if "grant_id" in ref:
                 self.revoke_grant(ref["grant_id"])
             else:

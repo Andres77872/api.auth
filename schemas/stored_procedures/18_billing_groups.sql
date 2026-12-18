@@ -240,7 +240,7 @@ BEGIN
     WHERE (p_search IS NULL OR p_search = ''
            OR bg.name LIKE CONCAT('%', p_search, '%')
            OR bg.billing_group_hash LIKE CONCAT('%', p_search, '%'))
-    ORDER BY bg.created_at DESC
+    ORDER BY bg.created_at DESC, bg.id DESC
     LIMIT p_limit OFFSET p_offset;
 
     SELECT FOUND_ROWS() AS total_count;
@@ -545,7 +545,7 @@ BEGIN
     WHERE billing_group_id = p_billing_group_id
       AND (p_item_type IS NULL OR p_item_type = '' OR item_type = p_item_type)
       AND (COALESCE(p_include_archived, FALSE) = TRUE OR provisioning_status <> 'archived')
-    ORDER BY item_type, sort_order, created_at;
+    ORDER BY item_type, sort_order, created_at, id;
 END$$
 
 -- ===================================================================================
@@ -588,7 +588,7 @@ BEGIN
      AND ci.provider = COALESCE(NULLIF(TRIM(p_provider), ''), 'stripe')
     WHERE p.project_hash = p_project_hash
       AND (p_item_type IS NULL OR p_item_type = '' OR ci.item_type = p_item_type)
-    ORDER BY ci.item_type, ci.sort_order, ci.created_at;
+    ORDER BY ci.item_type, ci.sort_order, ci.created_at, ci.id;
 END$$
 
 -- ===================================================================================
@@ -643,7 +643,7 @@ BEGIN
     FROM billing_catalog_items
     WHERE billing_group_id = p_billing_group_id
       AND (COALESCE(p_include_archived, FALSE) = TRUE OR provisioning_status <> 'archived')
-    ORDER BY item_type, sort_order, created_at;
+    ORDER BY item_type, sort_order, created_at, id;
 END$$
 
 -- ===================================================================================

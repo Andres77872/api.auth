@@ -272,16 +272,23 @@ ASSIGNMENT_WRITERS = (
 
 
 async def _assign(caller, method, path, **kwargs):
-    """Call a /permissions route as `caller`; returns the response and the writers it reached."""
+    """Call a /permissions route as `caller`; returns the response and the writers it reached.
+
+    TEAM belongs to project A, the admin's only project, so an admin reaches the reserved-name
+    check. CONSUMER_ADMIN passes the extended `manage_roles` check, which the user-group routes
+    must ignore since AA-21.
+    """
     role_db = FakeRoleDB()
     writers = {name: MagicMock(return_value=True) for name in ASSIGNMENT_WRITERS}
     session = SimpleNamespace(user_id=caller.id, user_hash=caller.user_hash, permissions=[])
     with ExitStack() as stack:
         stack.enter_context(patch("src.Util.db.get_user_type", return_value=caller.user_type))
+        stack.enter_context(patch("src.Util.db.get_admin_assigned_projects", return_value=["prj-A"]))
+        stack.enter_context(patch("src.Util.admin_group_scope.group_project_ids", return_value=frozenset({"prj-A"})))
         stack.enter_context(patch(f"{PERMS}.validate_session", return_value=session))
         stack.enter_context(patch(f"{PERMS}.get_user_by_hash", side_effect=lambda user_hash, **kw: USERS.get(user_hash)))
         stack.enter_context(patch(f"{PERMS}.get_user_group_by_hash", side_effect={TEAM.group_hash: TEAM}.get))
-        # The router's guard admits a consumer holding manage_roles from any source.
+        # The catalog-write guard admits a consumer holding manage_roles from any source.
         stack.enter_context(patch(f"{PERMS}.check_user_has_permission_extended", side_effect=role_db.check_user_has_permission))
         stack.enter_context(patch(f"{PERMS}.is_root_user", side_effect=lambda user_id: user_id == ROOT.id, create=True))
         stack.enter_context(patch(f"{PERMS}.global_roles", role_db))
@@ -315,7 +322,7 @@ ASSIGNMENT_ROUTE_IDS = ["user-group-assign", "user-group-remove", "user-group-bu
 @pytest.mark.parametrize("caller", NON_ROOT, ids=NON_ROOT_IDS)
 @pytest.mark.parametrize("method, path, kwargs, writer", _assignment_routes("GH-PRIV"), ids=ASSIGNMENT_ROUTE_IDS)
 async def test_non_root_cannot_assign_or_remove_groups_granting_reserved_permissions(caller, method, path, kwargs, writer):
-    """`manage_roles` via a group assignment unlocks this router, so its names must be root-only here too."""
+    """`manage_roles` via a group assignment unlocks the catalog writes, so its names must be root-only here too."""
     response, reached = await _assign(caller, method, path, **kwargs)
 
     assert response.status_code == 403, f"{method.upper()} {path}: {response.status_code} {response.text}"
@@ -325,15 +332,22 @@ async def test_non_root_cannot_assign_or_remove_groups_granting_reserved_permiss
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method, path, kwargs, writer", _assignment_routes("GH-PLAIN"), ids=ASSIGNMENT_ROUTE_IDS)
-async def test_manage_roles_holders_can_only_assign_ordinary_permissions_to_groups(method, path, kwargs, writer):
+async def test_manage_roles_holders_cannot_assign_permission_groups(method, path, kwargs, writer):
+    """User-group routes need a root or admin user (AA-21); direct assignments need root."""
     response, reached = await _assign(CONSUMER_ADMIN, method, path, **kwargs)
 
-    if writer in {"assign_permission_group_to_user", "remove_permission_group_from_user"}:
-        assert response.status_code == 403, response.text
-        assert writer not in reached
-    else:
-        assert response.status_code == 200, response.text
-        assert writer in reached
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "AUTHZ_2002"
+    assert not reached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, path, kwargs, writer", _assignment_routes("GH-PLAIN")[:3], ids=ASSIGNMENT_ROUTE_IDS[:3])
+async def test_admins_assign_ordinary_permission_groups_to_groups_of_their_projects(method, path, kwargs, writer):
+    response, reached = await _assign(ADMIN, method, path, **kwargs)
+
+    assert response.status_code == 200, response.text
+    assert reached == {writer}
 
 
 @pytest.mark.asyncio

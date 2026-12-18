@@ -7,7 +7,7 @@ for the group-based multi-project authentication system.
 
 import logging
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Request, HTTPException, Depends, Query, Path, Form, Body
 from fastapi.security import HTTPAuthorizationCredentials
@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from src.Util.Models import (
     ListProjectsResponse, CreateProjectResponse, ProjectDetailsResponse,
     UpdateProjectResponse, DeleteProjectResponse, ProjectAccessInfo,
-    ProjectInfo, PaginationInfo, ListUserGroupsResponse, UserGroupInfo
+    ProjectInfo, PaginationInfo, ListUserGroupsResponse, AdminUserGroupInfo
 )
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.error_handler import (
@@ -26,8 +26,8 @@ from src.Util.error_handler import (
 from src.Util.activity_logger import ActivityLogger, ActivityType, get_recent_activity, count_activity_logs
 from src.Util.db import (
     validate_session, get_user_by_hash,
-    create_project, get_project_by_hash, list_all_projects,
-    update_project, delete_project, search_projects,
+    create_project, get_project_by_hash, project_page,
+    update_project, delete_project,
     get_project_stats, get_user_accessible_projects,
     get_project_members_page,
     get_user_groups_for_user,
@@ -35,10 +35,15 @@ from src.Util.db import (
     get_user_groups_for_project,
     # Project groups for groups-of-groups architecture
     get_project_groups_for_project,
-    get_admin_project_assignments_with_details
 )
-from src.Util.admin_group_scope import group_in_scope
+from src.Util.admin_group_scope import groups_in_scope
 from src.Util.admin_scope import AdminScope, resolve_admin_scope, require_project_in_scope
+from src.Util.text_search import MAX_SEARCH_LENGTH, MAX_SEARCH_WORDS, search_words
+from src.Util.db.db_group_members import user_groups_of_users
+from src.Util.db.db_group_projects import (
+    NO_PROJECT_GROUP_PROJECT, NO_USER_GROUP_PROJECT, project_group_projects, scope_visibility,
+    user_group_projects,
+)
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -78,54 +83,47 @@ def _require_admin_caller(session_data, message: str) -> AdminScope:
     return scope
 
 
-def _assigned_project_rows(user_id: str, search: Optional[str]) -> List[Any]:
-    """An admin user's assigned projects, optionally filtered like ``search_projects``."""
-    rows = [
-        ProjectInfo(
-            project_hash=row.get("project_hash"),
-            project_name=row.get("project_name") or "",
-            project_description=row.get("project_description"),
-        )
-        for row in get_admin_project_assignments_with_details(user_id) or []
-        if row.get("project_hash")
-    ]
-    if search is None:
-        return rows
-    needle = search.strip().lower()
-    return [
-        row for row in rows
-        if needle in (row.project_name or "").lower() or needle in (row.project_description or "").lower()
-    ]
+PROJECT_SEARCH_DOC = (
+    f"Words separated by spaces (up to {MAX_SEARCH_WORDS}; at most {MAX_SEARCH_LENGTH} characters). Every word "
+    "must appear, case-insensitively, in the project's name, description or `project_hash`; `%` and `_` are "
+    "literal. A blank value lists every project."
+)
 
 
 @router.get("", response_model=ListProjectsResponse)
 async def list_projects(
         limit: int = Query(10, ge=1, le=500, description="Maximum number of projects to return (1-500)."),
-        offset: int = Query(0, ge=0, description="Number of projects to skip. Ignored for root callers when `search` is set."),
-        search: str = Query(None, description=(
-            "Root and admin callers only: case-insensitive substring match on project name or description "
-            "(whitespace-only values return 400). Ignored for other callers."
+        offset: int = Query(0, ge=0, description="Number of matching projects to skip."),
+        search: Optional[str] = Query(None, max_length=MAX_SEARCH_LENGTH, description=PROJECT_SEARCH_DOC),
+        sort_by: Optional[Literal["name", "created_at"]] = Query(None, description=(
+            "`name` or `created_at`. Omitted: `created_at` for root callers without a search, `name` otherwise."
+        )),
+        sort_order: Optional[str] = Query(None, description=(
+            "`desc` (case-insensitive) for descending; any other value sorts ascending. "
+            "Omitted: `desc` for `created_at`, `asc` for `name`."
         )),
         credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> ListProjectsResponse:
     """
-    List the projects the caller can see, with pagination.
+    List the projects the caller can see, one page at a time.
 
     **Auth:** access token (`Authorization: Bearer <access JWT>` or the `access_token` HttpOnly cookie); any user type.
-    - Root users see all active, non-archived projects, newest first (`user_access_level: "admin"`,
-      `access_level: "admin_access"`). With `search`, matches are sorted by name and `offset` is ignored.
-    - Admin users see only the active, non-archived projects they are assigned to administer, sorted by name
+    - Root users see all active, non-archived projects (`user_access_level: "admin"`,
+      `access_level: "admin_access"`).
+    - Admin users see only the active, non-archived projects they are assigned to administer
       (`user_access_level: "admin"`, `access_level: "admin_access"`).
     - Everyone else, including consumers whose global role grants the `admin` permission, sees only the
       active, non-archived projects reachable through their user groups (user → user group → project group →
-      project), sorted by name (`access_level: "group_access"`).
+      project), with `access_level: "group_access"`.
 
-    **Pagination:** for admin and group-access callers `pagination.total` is the full count. For root callers
-    `total` is only the number of rows on this page, so `has_more` is always `false`; keep paging until a page
-    has fewer than `limit` rows.
+    **Search, sorting and pagination** work the same for every caller. `search` filters before the page is cut,
+    `pagination.total` counts every match and `has_more` says whether another page follows. Without `sort_by`,
+    root callers get the newest projects first unless they search; everyone else gets projects by name. Ties
+    fall back to the project id, so consecutive pages never overlap or skip a project. Each project carries
+    its `created_at`.
 
-    **Responses:** 400 whitespace-only `search` (root and admin callers); 401 missing, invalid or expired access
-    token; 404 caller's user record not found.
+    **Responses:** 400 `VAL_3001` for a `limit` outside 1-500, a `search` over 200 characters or an unknown
+    `sort_by`; 401 missing, invalid or expired access token; 404 caller's user record not found.
     """
     access_token = credentials.credentials
     session_data = validate_session(access_token)
@@ -148,64 +146,39 @@ async def list_projects(
     # names (a consumer's global role may carry `admin`) grant no admin view.
     scope = resolve_admin_scope(user_data.id)
     is_admin = scope.is_admin
-
     if scope.is_root:
-        if search:
-            projects = search_projects(search, limit)
-        else:
-            projects = list_all_projects(limit, offset)
+        visible_project_ids = None
     elif is_admin:
-        if search and not search.strip():
-            raise ValidationError(
-                message="Search term cannot be empty",
-                error_code=ErrorCode.MISSING_REQUIRED_FIELD,
-                details={"field": "search_term"}
-            )
-        assigned_projects = _assigned_project_rows(user_data.id, search or None)
-        total_accessible = len(assigned_projects)
-        projects = assigned_projects[offset:offset + limit]
+        visible_project_ids = scope.project_ids
     else:
-        # Regular users see only accessible projects
-        accessible_projects = get_user_accessible_projects(user_data.id)
-        total_accessible = len(accessible_projects)
-        projects = accessible_projects[offset:offset + limit] if accessible_projects else []
+        # Everyone else reaches projects through their user groups.
+        visible_project_ids = [project.id for project in get_user_accessible_projects(user_data.id) or []]
 
-    # Add access level information
-    projects_with_access = []
-    for project in projects:
-        project_hash = getattr(project, 'project_hash', '')
+    field = sort_by or ("created_at" if scope.is_root and not search_words(search) else "name")
+    direction = sort_order or ("desc" if field == "created_at" else "asc")
+    projects, total_count = project_page(visible_project_ids, limit, offset, field, direction, search)
 
-        if is_admin:
-            access_level = "admin_access"
-            access_through = "admin_access"
-        else:
-            # Non-admin users access projects via groups-of-groups chain.
-            # get_user_permissions() returns GLOBAL permissions, not
-            # project-scoped ones, so we report honest group-based access.
-            access_level = "group_access"
-            access_through = "user_group"
-
-        project_access = ProjectAccessInfo(
-            project_hash=project_hash,
-            project_name=getattr(project, 'project_name', ''),
-            project_description=getattr(project, 'project_description', None),
+    access_level = "admin_access" if is_admin else "group_access"
+    # Non-admin users reach projects through the groups-of-groups chain; their global
+    # permissions are not project-scoped, so the honest answer is group-based access.
+    access_through = "admin_access" if is_admin else "user_group"
+    projects_with_access = [
+        ProjectAccessInfo(
+            project_hash=project.project_hash,
+            project_name=project.project_name,
+            project_description=project.project_description,
+            created_at=project.project_created,
             access_level=access_level,
-            access_through=access_through
+            access_through=access_through,
         )
-        projects_with_access.append(project_access)
-
-    # Pagination: the root path uses DB-level pagination so total is the page size;
-    # the other paths track the full count before slicing.
-    if scope.is_root:
-        total_count = len(projects_with_access)
-    else:
-        total_count = total_accessible
+        for project in projects
+    ]
 
     pagination = PaginationInfo(
         limit=limit,
         offset=offset,
         total=total_count,
-        has_more=offset + limit < total_count
+        has_more=offset + len(projects_with_access) < total_count
     )
 
     return ListProjectsResponse(
@@ -295,6 +268,27 @@ async def create_new_project(
     )
 
 
+def _visible_statistics(stats: Optional[Dict[str, Any]], project_id: Any, scope: Any) -> Dict[str, Any]:
+    """``statistics`` as the caller may see it.
+
+    ``group_distribution`` names every user group that reaches the project, with its member
+    count. Root sees all of it; an admin of the project sees the groups fully in their scope,
+    as ``GET /projects/{hash}/groups`` lists them; anyone else gets ``{}``.
+    """
+    stats = dict(stats or {})
+    distribution = stats.get("group_distribution") or {}
+    if scope.is_root or not distribution:
+        return stats
+    visible: Dict[str, int] = {}
+    if scope.allows_project(project_id):
+        groups = get_user_groups_for_project(project_id) or []
+        administered = groups_in_scope(scope, "user", [group.id for group in groups])
+        names = {group.group_name for group in groups if str(group.id) in administered}
+        visible = {name: count for name, count in distribution.items() if name in names}
+    stats["group_distribution"] = visible
+    return stats
+
+
 @router.get("/{project_hash}", response_model=ProjectDetailsResponse)
 async def get_project_details(
         request: Request,
@@ -315,6 +309,10 @@ async def get_project_details(
       (`access_level: "admin_access"`) and `[]` otherwise.
     - `user_access.user_groups` lists all of the caller's user groups, not only those that grant this project.
     - `project_groups` lists the active project groups that contain the project.
+    - `statistics.group_distribution` maps user group names to member counts. Root sees every group that
+      reaches the project, an admin of the project only the groups fully in their scope (those
+      `GET /projects/{project_hash}/groups` lists), and other callers get `{}`. The totals in `statistics`
+      still count every group.
 
     **Responses:** 401 missing, invalid or expired access token; 403 no access to this project;
     404 unknown or deleted project.
@@ -352,7 +350,8 @@ async def get_project_details(
     # The admin view covers only projects the caller administers (root: all; admin
     # users: assigned). Everyone else, whatever their session permissions, needs
     # group access to the project.
-    is_admin = resolve_admin_scope(session_data.user_id).allows_project(project.id)
+    admin_scope = resolve_admin_scope(session_data.user_id)
+    is_admin = admin_scope.allows_project(project.id)
 
     if not is_admin:
         accessible = get_user_accessible_projects(user_data.id)
@@ -365,18 +364,25 @@ async def get_project_details(
             )
 
     # Get project statistics
-    project_stats = get_project_stats(project.id)
+    project_stats = _visible_statistics(get_project_stats(project.id), project.id, admin_scope)
 
     # Get user groups that have access to this project
     user_groups = get_user_groups_for_user(user_data.id)
 
     # Get project_groups this project belongs to (groups-of-groups architecture)
     project_groups = get_project_groups_for_project(project.id)
+    # A group containing this project may belong to another project; name that one only
+    # for callers who administer it (consumers reach this route too).
+    group_projects = project_group_projects(
+        [pg.id for pg in project_groups],
+        lambda project_id: project_id == str(project.id) or admin_scope.allows_project(project_id),
+    )
     project_groups_info = [
         {
             "group_hash": pg.group_hash,
             "group_name": pg.group_name,
-            "description": getattr(pg, 'group_description', None)
+            "description": getattr(pg, 'group_description', None),
+            **group_projects.get(str(pg.id), NO_PROJECT_GROUP_PROJECT),
         }
         for pg in project_groups
     ]
@@ -399,7 +405,7 @@ async def get_project_details(
         success=True,
         project=project_info,
         user_access=user_access,
-        statistics=project_stats or {},
+        statistics=project_stats,
         project_groups=project_groups_info
     )
 
@@ -609,6 +615,13 @@ async def list_project_members(
         include_root=scope.is_root,
     )
 
+    # The consumers' user groups, and which of them the caller administers: one query each for
+    # the page. Permissions are not read per member: they are global, not per project.
+    consumer_groups = user_groups_of_users(row["user_id"] for row in results if row["user_type"] == "consumer")
+    administered = groups_in_scope(
+        scope, "user", [group_id for groups in consumer_groups.values() for group_id, _ in groups],
+    )
+
     # Build members list
     members = []
     for row in results:
@@ -622,14 +635,10 @@ async def list_project_members(
         granted_at = row["granted_at"]
         granted_by = row["granted_by"]
 
-        # Get user groups for consumer users.
-        # We do NOT call get_user_permissions() per-member because it
-        # returns GLOBAL permissions (ignores project_id), making per-member
-        # access_level labels misleading and causing N+1 DB round-trips.
+        # Consumers list the user groups visible to the caller.
         groups = []
         if user_type_val == 'consumer':
-            user_groups = get_user_groups_for_user(user_id)
-            groups = [g.group_name for g in user_groups if group_in_scope(scope, "user", g.id)]
+            groups = [name for group_id, name in consumer_groups.get(str(user_id), []) if group_id in administered]
 
         # access_level reflects the user's type within this project context,
         # not their global permissions.
@@ -827,6 +836,8 @@ async def get_detailed_project_stats(
 
     Returns the project's hash, name and description, the same `statistics` object embedded in the project
     details response, and a `generated_at` timestamp. No activity metrics or health scores are computed.
+    `statistics.group_distribution` is filtered as in the details response: complete for root, limited to the
+    groups fully in scope for an admin of the project, and `{}` for other callers.
 
     **Responses:** 401 missing, invalid or expired access token; 403 no access to this project;
     404 unknown or deleted project.
@@ -856,7 +867,8 @@ async def get_detailed_project_stats(
     # The admin view covers only projects the caller administers (root: all; admin
     # users: assigned). Everyone else, whatever their session permissions, needs
     # group access to the project.
-    is_admin = resolve_admin_scope(session_data.user_id).allows_project(project.id)
+    scope = resolve_admin_scope(session_data.user_id)
+    is_admin = scope.allows_project(project.id)
 
     if not is_admin:
         accessible = get_user_accessible_projects(current_user.id)
@@ -869,7 +881,7 @@ async def get_detailed_project_stats(
             )
 
     # Get detailed project statistics
-    stats = get_project_stats(project.id) or {}
+    stats = _visible_statistics(get_project_stats(project.id), project.id, scope)
 
     request.state.audit_affected_project_id = project.id
     return {
@@ -1063,20 +1075,23 @@ async def list_project_user_groups(
         )
     require_project_in_scope(scope, project)
 
-    # Fetch groups
-    groups_all = [group for group in get_user_groups_for_project(project.id)
-                  if group_in_scope(scope, "user", group.id)]
+    # Fetch groups; one footprint query decides which of them the caller administers.
+    project_groups = get_user_groups_for_project(project.id)
+    administered = groups_in_scope(scope, "user", [group.id for group in project_groups])
+    groups_all = [group for group in project_groups if str(group.id) in administered]
     groups_paginated = groups_all[offset:offset + limit]
+    group_projects = user_group_projects([grp.id for grp in groups_paginated], scope_visibility(scope))
 
     user_groups_info = []
     for grp in groups_paginated:
-        user_groups_info.append(UserGroupInfo(
+        user_groups_info.append(AdminUserGroupInfo(
             group_hash=grp.group_hash,
             group_name=grp.group_name,
             description=grp.group_description,
             member_count=grp.member_count,
             created_at=grp.created_at,
-            updated_at=grp.updated_at
+            updated_at=grp.updated_at,
+            **group_projects.get(str(grp.id), NO_USER_GROUP_PROJECT),
         ))
 
     pagination = PaginationInfo(

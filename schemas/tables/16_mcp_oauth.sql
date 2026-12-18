@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_resources (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
-    client_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    client_id VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     display_name VARCHAR(160) NOT NULL,
     redirect_uris JSON NOT NULL,
     resource_ids JSON NOT NULL,
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
 -- A removed link is a tombstone. Re-enabling it advances the same revision.
 CREATE TABLE IF NOT EXISTS mcp_oauth_bindings (
     binding_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-    client_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    client_id VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     resource_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     profile VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NULL,
     legacy_key VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NULL,

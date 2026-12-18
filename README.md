@@ -135,7 +135,7 @@ or answer the secure prompt. SQL includes no default root credential. See
 
 ## 📡 API Surface
 
-The app currently registers **242 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
+The app currently registers **246 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
 
 | Surface | Prefix | Module | Count | Contract |
 |---------|--------|--------|-------|----------|
@@ -148,8 +148,8 @@ The app currently registers **242 route-module endpoint methods across 27 `src/r
 | User Types | `/user-types` | `user_types_auth.py` | 10 | Root/admin user-type workflows |
 | Projects | `/projects` | `projects.py` | 11 | Project CRUD and project reads |
 | User Groups | `/admin/user-groups` | `admin_user_groups.py` | 13 | User-group CRUD, membership, project-group access |
-| Project Groups | `/admin/project-groups` | `admin_project_groups.py` | 7 | Project-group CRUD and project membership |
-| Roles | `/roles` | `global_roles.py` | 28 | Roles, permission groups, permissions, role catalogs |
+| Project Groups | `/admin/project-groups` | `admin_project_groups.py` | 8 | Project-group CRUD, project membership and the user groups granted each project group |
+| Roles | `/roles` | `global_roles.py` | 31 | Roles, permission groups, permissions, role catalogs |
 | Permission Assignments | `/permissions` | `permission_assignments.py` | 17 | Permission-group assignment and lookup |
 | Admin Billing | `/admin/billing` | `admin_billing.py` | 22 | Billing groups, credentials, capabilities, catalog, metrics |
 | Admin OAuth | `/admin/oauth` | `admin_oauth.py` | 19 | Provider catalog, connections, write-only credentials, project bindings, URL allow-lists, readiness |

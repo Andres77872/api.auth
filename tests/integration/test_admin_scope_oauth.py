@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 from cryptography.fernet import Fernet
 
+from src.Util.admin_scope import AdminScope
 from tests.integration.test_admin_oauth_routes import FakeOAuthDB
 
 
@@ -79,13 +80,17 @@ def _as(oauth_db, *, user_type: str, permissions=("admin",)):
         stack.enter_context(patch(f"{target}.validate_session", return_value=session))
         stack.enter_context(patch(f"{target}.is_root_user", return_value=user_type == "root"))
         stack.enter_context(patch(f"{target}.is_admin_user", return_value=user_type == "admin", create=True))
-        stack.enter_context(patch(
+        access = stack.enter_context(patch(
             f"{target}.check_admin_multi_project_access",
             side_effect=lambda user_id, project_id: user_type == "admin" and str(project_id) in assigned,
         ))
+        scope = stack.enter_context(patch(
+            f"{target}.resolve_admin_scope",
+            side_effect=lambda user_id: AdminScope(str(user_id), user_type, frozenset(assigned)),
+        ))
         stack.enter_context(patch(f"{target}.get_project_by_hash", lambda project_hash: MY_PROJECT if project_hash == "ph-mine" else None))
         stack.enter_context(patch(f"{target}.db_oauth_connections", oauth_db))
-        yield
+        yield SimpleNamespace(access_checks=access, scope_reads=scope)
 
 
 @pytest.mark.asyncio
@@ -96,6 +101,34 @@ async def test_admin_lists_shared_and_own_connections_only(client, oauth_db):
     assert response.status_code == 200, response.text
     assert {c["connection_hash"] for c in response.json()["connections"]} == {"SHARED", "MINE"}
     assert response.json()["pagination"]["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_admin_connection_list_is_filtered_and_paged_by_the_database(client, oauth_db):
+    with _as(oauth_db, user_type="admin") as calls:
+        response = await client.get("/admin/oauth/connections", headers=AUTH, params={"limit": 1, "offset": 1})
+
+    assert response.status_code == 200, response.text
+    assert oauth_db.connection_list_calls == [{"limit": 1, "offset": 1, "owner_project_ids": frozenset({"prj-mine"})}]
+    assert [c["connection_hash"] for c in response.json()["connections"]] == ["MINE"]
+    assert response.json()["pagination"]["total"] == 2
+    assert calls.scope_reads.call_count == 1
+    calls.access_checks.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_admin_binding_list_reads_the_scope_once(client, oauth_db):
+    for index in range(3):
+        oauth_db.bindings[(f"ph-extra-{index}", "google")] = _binding(
+            f"b-extra-{index}", oauth_db.connections["SHARED"], f"prj-extra-{index}", f"ph-extra-{index}")
+    with _as(oauth_db, user_type="admin") as calls:
+        response = await client.get("/admin/oauth/connections/SHARED/bindings", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    assert [b["project_hash"] for b in response.json()["bindings"]] == ["ph-mine"]
+    assert calls.scope_reads.call_count == 1, "one scope read, not one per binding"
+    calls.access_checks.assert_not_called()  # SHARED has no owner project to check
+    assert oauth_db.url_reads == [["b-mine"]]
 
 
 @pytest.mark.asyncio
@@ -132,6 +165,7 @@ async def test_root_still_sees_everything(client, oauth_db):
     assert {c["connection_hash"] for c in listed.json()["connections"]} == {"SHARED", "MINE", "OTHER"}
     assert {b["project_hash"] for b in bindings.json()["bindings"]} == {"ph-mine", "ph-other"}
     assert foreign.status_code == 200, foreign.text
+    assert oauth_db.connection_list_calls[0]["owner_project_ids"] is None, "root lists every connection"
 
 
 @pytest.mark.asyncio

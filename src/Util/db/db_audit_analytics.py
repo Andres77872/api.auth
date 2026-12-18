@@ -7,7 +7,7 @@ Wraps stored procedures from 07_sessions_analytics.sql with handle_db_operation 
 
 import logging
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, Iterable, List, Tuple
 
 from src.Util.admin_scope import call_audit_reader
 from src.Util.audit_paths import audit_path_digest
@@ -229,47 +229,170 @@ def get_audit_statistics(days: int = 7, *, allowed_projects: Optional[frozenset[
 
 
 # =================== SECURITY EVENTS ===================
+# GET /admin/audit/security-events reads two sources. These queries mirror
+# sp_get_security_events_scoped and sp_get_recent_security_events_scoped, adding the severity
+# filter in SQL so it applies before LIMIT, and counting every matching event.
+
+SECURITY_EVENT_SOURCES = ("api_audit", "activity_log")
+
+# Severity of an API-audit security event, from its HTTP status: 403 critical, 401 and 5xx
+# warning, anything else info.
+AUDIT_SEVERITY_SQL = (
+    "CASE WHEN a.response_status = 403 THEN 'critical'"
+    " WHEN a.response_status = 401 OR a.response_status BETWEEN 500 AND 599 THEN 'warning'"
+    " ELSE 'info' END"
+)
+
+_AUDIT_EVENT_COLUMNS = (
+    "id", "request_id", "http_method", "endpoint_path", "user_id", "user_type", "client_ip",
+    "response_status", "error_code", "error_message", "request_timestamp", "duration_ms",
+    "tags", "metadata", "username", "user_hash", "severity",
+)
+_ACTIVITY_EVENT_COLUMNS = (
+    "id", "user_id", "activity_type", "details", "ip_address", "severity_level", "created_at",
+    "username", "activity_name", "activity_description",
+)
+
+
+def _security_event_predicate(
+    source: str, *, window: int, severity: Optional[str], allowed_projects: Optional[Iterable[str]],
+) -> Tuple[str, List[Any]]:
+    """The WHERE clause selecting one source's security events, and its parameters.
+
+    ``window`` is in days for ``api_audit`` and in hours for ``activity_log``.
+    """
+    if source == "api_audit":
+        conditions = ["a.security_event = TRUE", "a.request_timestamp >= DATE_SUB(NOW(), INTERVAL %s DAY)"]
+        project_column, severity_sql = "a.affected_project_id", AUDIT_SEVERITY_SQL
+    else:
+        conditions = ["al.severity_level IN ('warning', 'critical')",
+                      "al.created_at >= DATE_SUB(NOW(), INTERVAL %s HOUR)"]
+        project_column, severity_sql = "al.affected_project_id", "al.severity_level"
+    params: List[Any] = [window]
+    if allowed_projects is not None:
+        ids = sorted(str(project_id) for project_id in allowed_projects)
+        conditions.append(f"{project_column} IN ({','.join(['%s'] * len(ids))})")
+        params.extend(ids)
+    if severity is not None:
+        conditions.append(f"{severity_sql} = %s")
+        params.append(severity)
+    return " AND ".join(conditions), params
+
+
+def _no_projects(allowed_projects: Optional[Iterable[str]]) -> bool:
+    """An admin who administers no project sees no events, so there is nothing to read."""
+    return allowed_projects is not None and not list(allowed_projects)
+
 
 def get_security_events(
     limit: int = 100,
     offset: int = 0,
     days: int = 30,
     *, allowed_projects: Optional[frozenset[str]] = None,
+    severity: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Get security events from api_audit_log (security_event=TRUE).
+    """The newest API-audit security events (``security_event`` set), each with its ``severity``.
 
-    Returns:
-        List of security event dictionaries
+    ``severity`` keeps one severity before ``limit`` and ``offset`` apply.
     """
+    if _no_projects(allowed_projects):
+        return []
+    predicate, params = _security_event_predicate(
+        "api_audit", window=days, severity=severity, allowed_projects=allowed_projects,
+    )
+
     def _get():
         with get_connection() as con:
             cur = con.cursor()
-            call_audit_reader(cur, 'sp_get_security_events', [limit, offset, days], allowed_projects)
-
-            columns = [
-                'id', 'request_id', 'http_method', 'endpoint_path',
-                'user_id', 'user_type', 'client_ip',
-                'response_status', 'error_code', 'error_message',
-                'request_timestamp', 'duration_ms',
-                'tags', 'metadata',
-                'username', 'user_hash',
-            ]
-
-            results = cur.fetchall()
-            events = []
-            for row in results:
-                event = {}
-                for i, col in enumerate(columns):
-                    event[col] = row[i] if i < len(row) else None
-                events.append(event)
-
-            return events
+            cur.execute(
+                "SELECT a.id, a.request_id, a.http_method, a.endpoint_path, a.user_id, a.user_type,"
+                " a.client_ip, a.response_status, a.error_code, a.error_message, a.request_timestamp,"
+                f" a.duration_ms, a.tags, a.metadata, u.username, u.user_hash, {AUDIT_SEVERITY_SQL}"
+                " FROM api_audit_log a LEFT JOIN users u ON a.user_id = u.id"
+                f" WHERE {predicate} ORDER BY a.request_timestamp DESC, a.id LIMIT %s OFFSET %s",
+                [*params, limit, offset],
+            )
+            return [dict(zip(_AUDIT_EVENT_COLUMNS, row)) for row in cur.fetchall()]
 
     return handle_db_operation(
         _get,
         error_context=f"get_security_events(limit={limit}, offset={offset}, days={days})",
     )
+
+
+def get_activity_security_events(
+    p_hours: int = 24,
+    p_limit: int = 100,
+    *, allowed_projects: Optional[frozenset[str]] = None,
+    severity: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """The newest activity-log events of severity ``warning`` or ``critical``.
+
+    ``severity`` keeps one of them before ``p_limit`` applies.
+    """
+    if _no_projects(allowed_projects):
+        return []
+    predicate, params = _security_event_predicate(
+        "activity_log", window=p_hours, severity=severity, allowed_projects=allowed_projects,
+    )
+
+    def _get():
+        with get_connection() as con:
+            cur = con.cursor()
+            cur.execute(
+                "SELECT al.id, al.user_id, al.activity_type, al.details, al.ip_address, al.severity_level,"
+                " al.created_at, u.username, ac.activity_name, ac.activity_description"
+                " FROM activity_logs al LEFT JOIN users u ON al.user_id = u.id"
+                " LEFT JOIN activity_catalog ac ON al.activity_catalog_id = ac.id"
+                f" WHERE {predicate} ORDER BY al.created_at DESC, al.id LIMIT %s",
+                [*params, p_limit],
+            )
+            return [dict(zip(_ACTIVITY_EVENT_COLUMNS, row)) for row in cur.fetchall()]
+
+    return handle_db_operation(
+        _get,
+        error_context=f"get_activity_security_events(hours={p_hours}, limit={p_limit})",
+    )
+
+
+def count_security_events(
+    days: int,
+    *, sources: Iterable[str] = SECURITY_EVENT_SOURCES,
+    severity: Optional[str] = None,
+    allowed_projects: Optional[frozenset[str]] = None,
+) -> Dict[str, Dict[str, int]]:
+    """Every matching security event of the last ``days`` days, counted by source and severity.
+
+    Uses the predicates of ``get_security_events`` and ``get_activity_security_events`` without
+    their limits. A source missing from ``sources`` counts as empty.
+    """
+    wanted = set(sources)
+    counts: Dict[str, Dict[str, int]] = {source: {} for source in SECURITY_EVENT_SOURCES}
+    queries = []
+    for source in SECURITY_EVENT_SOURCES:
+        if source not in wanted:
+            continue
+        window = days if source == "api_audit" else days * 24
+        predicate, params = _security_event_predicate(
+            source, window=window, severity=severity, allowed_projects=allowed_projects,
+        )
+        if source == "api_audit":
+            sql = f"SELECT {AUDIT_SEVERITY_SQL} AS severity, COUNT(*) FROM api_audit_log a WHERE {predicate}"
+        else:
+            sql = f"SELECT al.severity_level AS severity, COUNT(*) FROM activity_logs al WHERE {predicate}"
+        queries.append((source, f"{sql} GROUP BY severity", params))
+    if _no_projects(allowed_projects) or not queries:
+        return counts
+
+    def _count():
+        with get_connection() as con:
+            cur = con.cursor()
+            for source, sql, params in queries:
+                cur.execute(sql, params)
+                counts[source] = {str(severity): int(count) for severity, count in cur.fetchall()}
+            return counts
+
+    return handle_db_operation(_count, error_context=f"count_security_events(days={days})")
 
 
 # =================== FAILED REQUESTS ===================

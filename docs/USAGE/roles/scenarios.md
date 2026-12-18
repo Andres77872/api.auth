@@ -64,8 +64,8 @@ curl -X PUT "http://localhost:8000/roles/users/$DELEGATE_HASH/role" -H "Authoriz
 
 The delegate can now create and edit roles, groups, and permissions, link them, and assign roles to
 other users. It still gets `403` for anything involving a reserved name and for its own role.
-Role-derived `manage_roles` also opens the `/permissions` admin routes and the first check of
-`/admin/project-groups`, so plan the delegation with the full
+Role-derived `manage_roles` also opens the `/permissions` project catalog writes and the first check
+of `/admin/project-groups`, so plan the delegation with the full
 [guard list](../permissions/resolution.md#guards-on-the-role-and-permission-apis) in mind.
 
 ## Change a user's role
