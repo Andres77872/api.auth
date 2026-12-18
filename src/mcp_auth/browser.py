@@ -6,8 +6,9 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
+from src.mcp_auth.client_metadata import gemini_redirect_uris
 from src.mcp_auth.config import ACCESS_SCOPE, OFFLINE_SCOPE, PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE
 from src.mcp_auth.issuer import NO_STORE
 
@@ -49,9 +50,10 @@ def _steps(current):
 
 def page(title, content, *, client="", service="", step=1, callback_origin="", footer="", status=200):
     nonce = secrets.token_urlsafe(24)
+    form_action = f"'self' {callback_origin}" if callback_origin else "'self'"
     policy = (
         f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-        f"font-src 'self'; connect-src 'self'; form-action 'self' {callback_origin}; "
+        f"font-src 'self'; connect-src 'self'; form-action {form_action}; "
         "frame-ancestors 'none'; base-uri 'none'"
     )
     brand = f'<div class="brand"><span class="mark">{icon("shield-check")}</span>Magic Auth</div>'
@@ -316,6 +318,33 @@ def _admin_choice(name, title, description):
 <span><strong>{title}</strong><small>{description}</small></span></label>"""
 
 
+def consent_response(request, client_id, response):
+    """End the form submission before Google's relay redirects to another origin."""
+    if not isinstance(response, RedirectResponse) or "text/html" not in request.headers.get("accept", "").lower():
+        return response
+    location = response.headers["location"]
+    if location.partition("?")[0] not in gemini_redirect_uris(client_id):
+        return response
+
+    # Chromium applies form-action to the whole 302 chain. Refresh starts a new
+    # GET after the POST completes and keeps the issuer's code and state out of the DOM.
+    return HTMLResponse(
+        '<!doctype html><html lang="es"><head><meta charset="utf-8">'
+        '<meta name="color-scheme" content="light dark"><title>Volviendo a Google</title></head>'
+        '<body><p>Volviendo a Google…</p>'
+        '<p>Si la página no avanza, inicia una nueva conexión desde Gemini.</p></body></html>',
+        headers={
+            **NO_STORE,
+            "Refresh": f"0; url={location}",
+            "Content-Security-Policy": (
+                "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+            ),
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 def consent_page(client, redirect_uri, resource, project, project_name, username, ticket, scopes, choices):
     callback = urlsplit(redirect_uri)
     name = client.display_name or client.client_id
@@ -394,5 +423,8 @@ def consent_page(client, redirect_uri, resource, project, project_name, username
         client=name,
         service=resource.display_name,
         step=3,
-        callback_origin=f"{callback.scheme}://{callback.netloc}",
+        callback_origin=(
+            "" if redirect_uri in gemini_redirect_uris(client.client_id)
+            else f"{callback.scheme}://{callback.netloc}"
+        ),
     )

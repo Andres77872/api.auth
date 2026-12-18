@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import sys
 
 if __name__ == "__main__":
@@ -103,7 +102,7 @@ def provision_gemini(manifest, *, apply=False):
 
     from src.mcp_auth.admin import BindingSelection, Profile, PublishedClientCreate
     from src.mcp_auth.catalog import Catalog
-    from src.mcp_auth.client_metadata import ClientDocument, MAX_CLIENT_ID_LENGTH
+    from src.mcp_auth.client_metadata import ClientDocument, MAX_CLIENT_ID_LENGTH, gemini_redirect_uris
     from src.mcp_auth.config import INTERNAL_RESOURCE, Settings, digest
     from src.Util.db_transaction import group_transaction
     from src.Util.oauth.http import guarded_get_json
@@ -122,18 +121,11 @@ def provision_gemini(manifest, *, apply=False):
 
     # Only the operator command does a fetch. Never dereference arbitrary IDs
     # in authorize, exchange, introspection or the browser's management API.
-    match = re.fullmatch(
-        r"https://accountlinking\.google\.com/clientidmetadata/user_bound_provider/"
-        r"(user_bound_custom-mcp-[A-Za-z0-9_-]+)", plan.client_id,
-    )
-    if not match:
+    expected = gemini_redirect_uris(plan.client_id)
+    if not expected:
         raise ValueError("Expected the exact Gemini Apps client metadata URL.")
     raw, _ = guarded_get_json(plan.client_id)
     document = ClientDocument.model_validate(raw)
-    expected = {
-        f"https://oauth-redirect{env}.googleusercontent.com/{path}/{match[1]}"
-        for env in ("", "-sandbox", "-test") for path in ("r", "a")
-    }
     if (document.client_id != plan.client_id or document.client_name != "Google"
             or set(document.redirect_uris) != expected or document.token_endpoint_auth_method != "none"
             or set(document.grant_types) != {"authorization_code", "refresh_token"}

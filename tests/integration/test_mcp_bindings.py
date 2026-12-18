@@ -1,7 +1,9 @@
 """Authorization invariants across independently versioned resource links."""
 from dataclasses import replace
 import json
+import re
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -14,7 +16,7 @@ from scripts.provision_mcp_service import provision_gemini
 from src.mcp_auth import admin
 from src.mcp_auth.bindings import Binding, backfill, check_history
 from src.mcp_auth.catalog import Catalog, CatalogConflict
-from src.mcp_auth.config import Settings
+from src.mcp_auth.config import OAuthClient, Settings
 from src.mcp_auth.installation import install
 from tests.integration.test_mcp_oauth_pilot import (
     ACCESS_SCOPE, OFFLINE_SCOPE, ORIGIN, PUBLISHED_CALLBACK, PUBLISHED_ID,
@@ -336,13 +338,70 @@ async def test_resource_ids_projection_never_authorizes_a_missing_pair(pilot):
     assert response.status_code == 302 and "invalid_target" in response.headers["location"]
 
 
-PUBLISHED_CLIENTS = [
-    (GOOGLE_ID, GOOGLE_CALLBACKS, GOOGLE_CALLBACKS[0]),
+DIRECT_CLIENTS = [
     ("https://claude.ai/oauth/mcp-oauth-client-metadata", ["https://claude.ai/api/mcp/auth_callback"],
      "https://claude.ai/api/mcp/auth_callback"),
     ("https://chatgpt.com/oauth/codex/client.json", ["http://127.0.0.1/callback", "http://localhost/callback"],
      "http://127.0.0.1:51099/callback"),
 ]
+PUBLISHED_CLIENTS = [(GOOGLE_ID, GOOGLE_CALLBACKS, GOOGLE_CALLBACKS[0]), *DIRECT_CLIENTS]
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+@pytest.mark.parametrize("callback", GOOGLE_CALLBACKS)
+async def test_gemini_browser_leaves_form_before_google_redirects(pilot, callback, decision):
+    resource = pilot.resources["external"]
+    pilot.clients[GOOGLE_ID] = OAuthClient(
+        GOOGLE_ID, tuple(GOOGLE_CALLBACKS), resource_ids=("external",),
+        bindings=(Binding("bnd_google", "external"),),
+    )
+    params, verifier = authorization(
+        client_id=GOOGLE_ID, redirect_uri=callback, resource=resource.audience, scope=SCOPE,
+        state="opaque+&%/?;=" + "a" * 1200,
+    )
+    headers = {"Origin": ORIGIN, "Accept": "text/html,application/xhtml+xml"}
+    page = await pilot.http.get("/oauth/authorize", params=params, headers=headers)
+    assert "form-action 'self';" in page.headers["content-security-policy"]
+    token = re.search(r'name="ticket" type="hidden" value="([^"]+)"', page.text)[1]
+    data = {"ticket": token, "decision": decision}
+    reply = await pilot.http.post("/oauth/consent", data=data, headers=headers)
+    assert reply.status_code == 200 and "location" not in reply.headers
+    assert reply.headers["content-type"].startswith("text/html")
+    assert reply.headers["cache-control"] == "no-store"
+    assert reply.headers["referrer-policy"] == "no-referrer"
+    assert "form-action 'none'" in reply.headers["content-security-policy"]
+    refresh = reply.headers["refresh"]
+    assert refresh.startswith("0; url=" + callback + "?")
+    query = parse_qs(urlsplit(refresh.removeprefix("0; url=")).query)
+    assert query["iss"] == [ORIGIN] and query["state"] == [params["state"]]
+    assert "a" * 1200 not in reply.text and data["ticket"] not in reply.text
+    replay = await pilot.http.post("/oauth/consent", data=data, headers=headers)
+    assert replay.status_code == 403 and "refresh" not in replay.headers
+    if decision == "deny":
+        assert query["error"] == ["access_denied"] and "code" not in query
+        return
+    assert query["code"][0] not in reply.text
+    result = await pilot.http.post("/oauth/token", data={
+        "grant_type": "authorization_code", "code": query["code"][0], "code_verifier": verifier,
+        "redirect_uri": callback, "client_id": GOOGLE_ID, "resource": resource.audience,
+    })
+    assert result.status_code == 200 and "refresh_token" in result.json()
+
+
+@pytest.mark.parametrize(("identifier", "registered", "callback"), DIRECT_CLIENTS)
+async def test_other_browser_clients_keep_direct_consent_redirect(pilot, identifier, registered, callback):
+    pilot.clients[identifier] = OAuthClient(
+        identifier, tuple(registered), resource_ids=("external",), bindings=(Binding("bnd_other", "external"),)
+    )
+    params, _ = authorization(
+        client_id=identifier, redirect_uri=callback, resource=pilot.resources["external"].audience, scope=SCOPE
+    )
+    reply = await pilot.http.post(
+        "/oauth/consent", data={"ticket": await ticket(pilot.http, params), "decision": "allow"},
+        headers={"Accept": "text/html", "Origin": ORIGIN},
+    )
+    assert reply.status_code == 302 and "refresh" not in reply.headers
+    assert reply.headers["location"].startswith(callback + "?")
 
 
 @pytest.mark.parametrize(("identifier", "registered", "callback"), PUBLISHED_CLIENTS)
@@ -352,7 +411,6 @@ async def test_discovered_token_endpoint_rotates_twice_after_access_expiry(
 ):
     """Use the real token endpoint and SDK verifier, with local test identities and storage."""
     from src.Util import auth_lifecycle
-    from src.mcp_auth.config import OAuthClient
 
     resource = replace(pilot.resources["external"], profiles=(PROFILE,), admin_only=admin_only)
     pilot.resources["external"] = resource

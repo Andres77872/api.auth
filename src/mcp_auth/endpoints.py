@@ -17,6 +17,7 @@ from src.mcp_auth.bindings import generations
 from src.mcp_auth.browser import (
     choose_project_page,
     consent_page,
+    consent_response,
     login_page,
     signed_project_page,
 )
@@ -425,7 +426,8 @@ class Endpoints:
             fingerprint(grant.client.client_id)[:12],
             fingerprint(pending["params"]["login_project"])[:12],
         )
-        return self.issuer.create_authorization_response(oauth, grant_user=user, grant=grant)
+        response = self.issuer.create_authorization_response(oauth, grant_user=user, grant=grant)
+        return consent_response(request, grant.client.client_id, response)
 
     def token_request(self, request, params, action):
         # The ASGI peer already incorporates the server's trusted proxy policy.

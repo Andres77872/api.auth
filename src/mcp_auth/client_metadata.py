@@ -4,6 +4,7 @@ The exact identifier URL, name and approved redirects live in mcp_oauth_clients.
 No browser request can trigger a fetch or register a new identity (CIMD §9.2).
 """
 
+import re
 from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -13,6 +14,20 @@ from src.mcp_auth.config import check_callback
 # A CIMD identifier is the complete URL, including any per-connection path.
 # Both ASCII client_id columns and both projections in magic_auth_client use this limit.
 MAX_CLIENT_ID_LENGTH = 255
+
+
+def gemini_redirect_uris(client_id: str) -> set[str]:
+    """Return the exact Google relay URLs for this Gemini Apps document, without fetching it."""
+    match = re.fullmatch(
+        r"https://accountlinking\.google\.com/clientidmetadata/user_bound_provider/"
+        r"(user_bound_custom-mcp-[A-Za-z0-9_-]+)", client_id,
+    )
+    if not match:
+        return set()
+    return {
+        f"https://oauth-redirect{env}.googleusercontent.com/{path}/{match[1]}"
+        for env in ("", "-sandbox", "-test") for path in ("r", "a")
+    }
 
 
 class ClientDocument(BaseModel):
