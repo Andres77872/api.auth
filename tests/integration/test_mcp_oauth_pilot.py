@@ -37,6 +37,7 @@ from src.mcp_auth.config import (
 from src.mcp_auth.endpoints import BROWSER_COOKIE
 from src.mcp_auth.installation import install
 from src.mcp_auth.resource import PRM_PATH
+from src.middleware.log_privacy import ReferrerPolicy
 from src.Util import auth_lifecycle
 from src.Util.cache_manager import cache_manager
 
@@ -107,6 +108,9 @@ async def pilot(monkeypatch):
     monkeypatch.setenv("OAUTH_ENABLED", "false")
 
     app = FastAPI()
+    # As in src.main: the app-wide no-referrer default must not replace the
+    # consent page's strict-origin, or browsers send `Origin: null` on consent.
+    app.add_middleware(ReferrerPolicy)
     app.state.calls = []
 
     async def read_users(request: Request, limit: int = 10):
@@ -243,7 +247,7 @@ async def test_authorization_rejections_preserve_issuer_and_state(pilot, overrid
     assert result["error"] == [expected] and result["iss"] == [ORIGIN] and result["state"] == ["test-state"]
 
 
-async def test_callback_and_consent_binding(pilot):
+async def test_callback_and_consent_binding(pilot, caplog):
     http = pilot.http
     bad = await http.get(
         "/oauth/authorize", params=authorization(redirect_uri="https://other.example/callback")[0]
@@ -253,7 +257,10 @@ async def test_callback_and_consent_binding(pilot):
     assert (
         await http.post("/oauth/consent", data=data, headers={"Origin": "https://other.example"})
     ).status_code == 400
-    assert (await http.post("/oauth/consent", data=data, headers={"Origin": "null"})).status_code == 400
+    with caplog.at_level(logging.WARNING, logger="src.mcp_auth.endpoints"):
+        assert (await http.post("/oauth/consent", data=data, headers={"Origin": "null"})).status_code == 400
+    assert "MCP consent refused: origin null (HTTP 400)" in caplog.text
+    assert data["ticket"] not in caplog.text
     cookie = http.cookies.get(BROWSER_COOKIE)
     http.cookies.delete(BROWSER_COOKIE)
     assert (await http.post("/oauth/consent", data=data)).status_code == 403

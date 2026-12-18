@@ -35,7 +35,10 @@ class ReferrerPolicy:
         async def send_private(message: Message):
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                headers["Referrer-Policy"] = "no-referrer"
+                # A route that sets its own policy keeps it. The MCP consent and login pages
+                # send strict-origin: under no-referrer a browser sends `Origin: null` on
+                # their same-origin form POSTs, and the issuer refuses those.
+                headers.setdefault("Referrer-Policy", "no-referrer")
                 if scope["path"].startswith(("/auth/", "/users/me/emails", "/admin/email-templates")):
                     headers["Cache-Control"] = "no-store"
             await send(message)

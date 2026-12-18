@@ -57,6 +57,24 @@ def error(name, status, headers=None):
     return JSONResponse({"error": name}, status, headers={**NO_STORE, **(headers or {})})
 
 
+def _origin_kind(request):
+    # Classify instead of logging the header: it is caller-controlled.
+    origin = request.headers.get("origin")
+    return "absent" if origin is None else "null" if origin == "null" else "foreign"
+
+
+def refused(action, reason, name, status, request=None):
+    """Refuse a browser step and say why in the log, without tickets, codes or query values.
+
+    These routes skip the API audit and the access log carries no path, so this line is
+    the only record of a refused consent or login.
+    """
+    if request is not None and reason == "origin":
+        reason = f"origin {_origin_kind(request)}"
+    logger.warning("MCP %s refused: %s (HTTP %s)", action, reason, status)
+    return error(name, status)
+
+
 def parameters(data):
     result = {}
     for name, value in data.multi_items():
@@ -108,7 +126,7 @@ class Endpoints:
 
     async def handle(self, request: Request):
         if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
-            return error("invalid_request", 400)
+            return refused(request.url.path.rsplit("/", 1)[1], "host not allowed", "invalid_request", 400)
         if request.url.path == "/oauth/resource-bindings":
             # Resource identity comes entirely from Basic authentication.
             # No body or selector can request a different resource's data.
@@ -121,7 +139,7 @@ class Endpoints:
                 request.headers.get("content-type", "").split(";")[0].strip()
                 != "application/x-www-form-urlencoded"
             ):
-                return error("invalid_request", 400)
+                return refused(request.url.path.rsplit("/", 1)[1], "not a form post", "invalid_request", 400)
             data = await request.form()
         else:
             data = request.query_params
@@ -136,8 +154,11 @@ class Endpoints:
                 action = "resource_bindings"
             return await run_in_threadpool(getattr(self, action), request, params)
         except OAuth2Error as exc:
+            # The error code only: a description can quote a submitted value.
+            logger.warning("MCP %s refused: %s", request.url.path.rsplit("/", 1)[1], exc.error)
             return self.issuer.handle_error_response(None, exc)
         except OAuthRateLimitExceeded as exc:
+            logger.warning("MCP %s refused: rate limited", request.url.path.rsplit("/", 1)[1])
             return error("temporarily_unavailable", 429, {"Retry-After": str(exc.retry_after)})
         except (
             RedisError,
@@ -145,7 +166,9 @@ class Endpoints:
             DatabaseError,
             OAuthConnectionUnavailable,
             OAuthStateStoreUnavailable,
-        ):
+        ) as exc:
+            # The type only: a database message can quote row values.
+            logger.warning("MCP %s unavailable: %s", request.url.path.rsplit("/", 1)[1], type(exc).__name__)
             return error("temporarily_unavailable", 503)
 
     def oauth_request(self, method, path, params, headers):
@@ -317,11 +340,10 @@ class Endpoints:
 
     async def login_projects(self, request):
         """Show a password holder their login projects without issuing a session or OAuth grant."""
-        if (
-            request.headers.get("host", "").lower() not in self.config.allowed_hosts
-            or request.headers.get("origin") != self.config.issuer
-        ):
-            return error("access_denied", 403)
+        if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
+            return refused("login projects", "host not allowed", "access_denied", 403)
+        if request.headers.get("origin") != self.config.issuer:
+            return refused("login projects", "origin", "access_denied", 403, request)
         if (
             request.headers.get("content-type", "").split(";")[0].strip()
             != "application/x-www-form-urlencoded"
@@ -360,35 +382,35 @@ class Endpoints:
             return error("temporarily_unavailable", 503)
 
     def consent(self, request, params):
-        if request.headers.get("origin", self.config.issuer) != self.config.issuer or params.get(
-            "decision"
-        ) not in {"allow", "deny"}:
-            return error("invalid_request", 400)
+        if request.headers.get("origin", self.config.issuer) != self.config.issuer:
+            return refused("consent", "origin", "invalid_request", 400, request)
+        if params.get("decision") not in {"allow", "deny"}:
+            return refused("consent", "unknown decision", "invalid_request", 400)
         ticket = params.get("ticket", "")
         pending = self.take_ticket(request, "consent", ticket)
         if not pending or not pending["params"].get("login_project"):
-            return error("access_denied", 403)
+            return refused("consent", "ticket expired, reused or from another browser", "access_denied", 403)
         session = self.browser_session(request)
         current = self.session_for_project(session, pending["params"]["login_project"])
         if current is None or pending["binding"] != current[0]:
-            return error("access_denied", 403)
+            return refused("consent", "browser session changed since the consent page", "access_denied", 403)
         oauth = self.oauth_request("GET", "/oauth/authorize", pending["params"], {})
         grant = self.issuer.get_consent_grant(oauth)
         if not grant.request.resource.accepts_project(pending["params"]["login_project"]) or pending.get(
             "revisions"
         ) != generations(grant.client, grant.request.resource):
-            return error("access_denied", 403)
+            return refused("consent", "client, resource or binding changed", "access_denied", 403)
         user = pending["binding"] if params["decision"] == "allow" else None
         if grant.request.resource.admin_only:
             role = pending.get("admin_role")
             if role not in {"root", "admin"} or session[0].user_type != role:
-                return error("access_denied", 403)
+                return refused("consent", "administrator role changed", "access_denied", 403)
             if user:
                 user = {**user, "admin_role": role}
         # A client cannot add administrator scopes to an existing pilot consent.
         scopes = self.consent_scopes(grant, session[0]) & set(pending.get("scopes", []))
         if grant.request.resource.scope not in scopes:
-            return error("access_denied", 403)
+            return refused("consent", "resource scope no longer granted", "access_denied", 403)
         if params.get("allow_reads") != "yes":
             scopes.discard(TOOLS_READ)
         if params.get("allow_changes") != "yes":
@@ -449,16 +471,17 @@ class Endpoints:
         return JSONResponse(self.issuer.inspect_access(params["token"], resource.audience), headers=NO_STORE)
 
     async def federated_start(self, request):
-        if (
-            request.headers.get("host", "").lower() not in self.config.allowed_hosts
-            or request.headers.get("origin") != self.config.issuer
-        ):
-            return error("access_denied", 403)
+        if request.headers.get("host", "").lower() not in self.config.allowed_hosts:
+            return refused("federated login", "host not allowed", "access_denied", 403)
+        if request.headers.get("origin") != self.config.issuer:
+            return refused("federated login", "origin", "access_denied", 403, request)
         try:
             data = parameters(await request.form())
             pending = await run_in_threadpool(self.take_ticket, request, "login", data.get("ticket", ""))
             if not pending:
-                return error("access_denied", 403)
+                return refused(
+                    "federated login", "ticket expired, reused or from another browser", "access_denied", 403
+                )
             return await federation.start(self, request, data, pending)
         except OAuth2Error as exc:
             return self.issuer.handle_error_response(None, exc)

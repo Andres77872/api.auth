@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from src.Util import docs_site
 from src.Util.api_audit_logger import APIAuditLogger
@@ -103,6 +104,21 @@ async def test_link_is_missing_from_audit_and_access_logs(path, expected):
         assert start.call_args.kwargs["referer"] is None
         assert start.call_args.kwargs["request_query"] is None
         assert MARK not in str((start.call_args, end.call_args, access.await_args))
+
+
+@pytest.mark.asyncio
+async def test_route_referrer_policy_is_kept():
+    # The MCP consent page needs strict-origin: under no-referrer its form POST carries `Origin: null`.
+    app = FastAPI()
+    app.add_middleware(ReferrerPolicy)
+
+    @app.get("/oauth/authorize")
+    async def page():
+        return JSONResponse({}, headers={"Referrer-Policy": "strict-origin"})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as h:
+        response = await h.get("/oauth/authorize")
+    assert response.headers.get_list("referrer-policy") == ["strict-origin"]
 
 
 def test_error_audit_retains_classification_without_request_secrets():
