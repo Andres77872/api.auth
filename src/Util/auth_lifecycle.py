@@ -43,6 +43,8 @@ from src.Util.auth_constants import (
     SESSION_FULL_PREFIX,
     SESSION_PREFIX,
     TOKEN_TYPE_BEARER,
+    USER_AUTH_REVOKED_PREFIX,
+    USER_AUTH_REVOKED_TTL_SECONDS,
     USER_REFRESH_FAMILIES_PREFIX,
     USER_SESSIONS_PREFIX,
 )
@@ -1648,6 +1650,13 @@ def revoke_user_auth_state(user_id: str, reason: str = "user_revoked") -> None:
     for family_id in _decode_set_members(redis_client.smembers(family_index_key)):
         revoke_refresh_family(family_id, reason=reason)
     redis_client.delete(session_key, family_index_key)
+    # An MCP connection to another service does not hang from a session family.
+    # This mark ends the ones authorized before it (src/mcp_auth/issuer.py).
+    redis_client.set(
+        f"{USER_AUTH_REVOKED_PREFIX}{user_id}",
+        int(_utc_now().timestamp()),
+        ex=USER_AUTH_REVOKED_TTL_SECONDS,
+    )
 
 
 def revoke_user_auth_state_except_current(

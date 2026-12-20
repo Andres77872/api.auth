@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -36,6 +37,7 @@ from src.mcp_auth.config import (
 )
 from src.mcp_auth.endpoints import BROWSER_COOKIE
 from src.mcp_auth.installation import install
+from src.mcp_auth.issuer import REFRESH_TTL
 from src.mcp_auth.resource import PRM_PATH
 from src.middleware.log_privacy import ReferrerPolicy
 from src.Util import auth_lifecycle
@@ -718,6 +720,114 @@ async def test_refresh_rotation_replay_revocation_and_client_isolation(pilot):
     assert (await http.post("/oauth/revoke", data=revoke)).status_code == 200
     assert (await http.post("/oauth/revoke", data=revoke)).status_code == 200
     assert await introspect(pilot, independent["access_token"]) == {"active": False}
+
+
+OFFLINE_ACCESS = f"{ACCESS_SCOPE} {OFFLINE_SCOPE}"
+
+
+def advance(monkeypatch, seconds):
+    """Move the issuer's clock only. Redis keeps real time, so its keys stay as written."""
+    start = time.time()
+    monkeypatch.setattr("src.mcp_auth.issuer.time", SimpleNamespace(time=lambda: start + seconds))
+
+
+def sign_in_again(pilot):
+    project = SimpleNamespace(id="2", project_hash="project-a", project_name="Project A")
+    pair = auth_lifecycle.issue_project_token_pair(user=pilot.user, project=project)
+    pilot.http.cookies.set("access_token", pair.access_token)
+
+
+async def renew(pilot, refresh_token):
+    ext = pilot.resources["external"].audience
+    data = {"grant_type": "refresh_token", "client_id": "codex-cli", "resource": ext}
+    return await pilot.http.post("/oauth/token", data=data | {"refresh_token": refresh_token})
+
+
+async def test_external_connection_renews_while_used_and_outlives_its_browser_session(pilot, monkeypatch):
+    ext = pilot.resources["external"].audience
+    connection = await issue(pilot, resource=ext, scope=OFFLINE_ACCESS)
+    own_tools = await issue(pilot, scope=f"{PROJECT_SCOPE} {OFFLINE_SCOPE}")
+
+    async def lifetimes():
+        items = (await pilot.http.get("/auth/mcp/connections")).json()["items"]
+        return {item["resource"]: item["expires_at"] - item["created_at"] for item in items}
+
+    # The browser session lasts 72 hours. Only api.auth's own tools inherit what is left of it.
+    spans = await lifetimes()
+    assert spans[ext] == REFRESH_TTL and 0 < spans[RESOURCE] <= 72 * 3600
+
+    auth_lifecycle.revoke_refresh_family(pilot.pair.access_claims["family_id"], reason="logout")
+    assert (await introspect(pilot, connection["access_token"]))["active"]
+    assert (await call_tool(pilot.http, own_tools["access_token"])).status_code == 401
+
+    # A renewal restarts the idle limit, as a refresh restarts the login's.
+    advance(monkeypatch, 20 * 86400)
+    renewed = await renew(pilot, connection["refresh_token"])
+    assert renewed.status_code == 200
+    assert (await introspect(pilot, renewed.json()["access_token"]))["active"]
+    sign_in_again(pilot)
+    span = (await lifetimes())[ext]
+    assert 20 * 86400 + REFRESH_TTL <= span < 20 * 86400 + REFRESH_TTL + 60
+
+    # Without a renewal it ends when the limit runs out.
+    advance(monkeypatch, 20 * 86400 + REFRESH_TTL + 60)
+    late = await renew(pilot, renewed.json()["refresh_token"])
+    assert late.status_code == 400 and late.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("event", ["password_changed", "signed_out_everywhere", "deactivated", "left_project"])
+async def test_account_changes_end_an_external_connection(pilot, event):
+    connection = await issue(pilot, resource=pilot.resources["external"].audience, scope=OFFLINE_ACCESS)
+    assert (await introspect(pilot, connection["access_token"]))["active"]
+    if event == "password_changed":
+        pilot.user.auth_generation = 2
+    elif event == "signed_out_everywhere":
+        auth_lifecycle.revoke_user_auth_state(pilot.user.id, reason="user_type_changed")
+    elif event == "deactivated":
+        pilot.user.is_active = False
+    else:
+        pilot.members.clear()
+    assert await introspect(pilot, connection["access_token"]) == {"active": False}
+    refused = await renew(pilot, connection["refresh_token"])
+    assert refused.status_code == 400 and refused.json()["error"] == "invalid_grant"
+
+
+async def test_signing_out_everywhere_spares_connections_authorized_later(pilot, monkeypatch):
+    auth_lifecycle.revoke_user_auth_state(pilot.user.id, reason="user_type_changed")
+    sign_in_again(pilot)
+    advance(monkeypatch, 5)
+    later = await issue(pilot, resource=pilot.resources["external"].audience, scope=OFFLINE_ACCESS)
+    assert (await introspect(pilot, later["access_token"]))["active"]
+    assert (await renew(pilot, later["refresh_token"])).status_code == 200
+
+
+async def test_connection_issued_before_sliding_renewal_adopts_it_on_its_next_renewal(pilot):
+    connection = await issue(pilot, resource=pilot.resources["external"].audience, scope=OFFLINE_ACCESS)
+    # As stored by the previous release: no account row, and the session's remaining life.
+    (key,) = pilot.store.scan_iter(match="mcp_oauth:*:grant:*")
+    stored = json.loads(pilot.store.get(key))
+    del stored["user_id"]
+    stored["expires_at"] = stored["created_at"] + 3600
+    pilot.store.set(key, json.dumps(stored), ex=3600)
+    auth_lifecycle.revoke_refresh_family(pilot.pair.access_claims["family_id"], reason="logout")
+
+    assert (await introspect(pilot, connection["access_token"]))["active"]
+    assert (await renew(pilot, connection["refresh_token"])).status_code == 200
+    stored = json.loads(pilot.store.get(key))
+    assert stored["user_id"] == "1" and pilot.store.ttl(key) > 72 * 3600
+
+
+async def test_refused_renewals_reach_the_log_without_caller_values(pilot, caplog):
+    connection = await issue(pilot, resource=pilot.resources["external"].audience, scope=OFFLINE_ACCESS)
+    with caplog.at_level(logging.WARNING, logger="src.mcp_auth"):
+        unknown = await renew(pilot, "not-a-refresh-token")
+        assert (await renew(pilot, connection["refresh_token"])).status_code == 200
+        replayed = await renew(pilot, connection["refresh_token"])
+    assert unknown.status_code == replayed.status_code == 400
+    refusal = f"MCP renewal refused: invalid_grant client_hash={digest('codex-cli')[:12]} (HTTP 400)"
+    assert caplog.text.count(refusal) == 2
+    assert "MCP refresh token reused, connection closed" in caplog.text
+    assert "not-a-refresh-token" not in caplog.text and connection["refresh_token"] not in caplog.text
 
 
 async def test_confidential_application_and_registration_versions(pilot):

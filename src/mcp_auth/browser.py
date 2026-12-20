@@ -9,7 +9,14 @@ from urllib.parse import urlsplit
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from src.mcp_auth.client_metadata import gemini_redirect_uris
-from src.mcp_auth.config import ACCESS_SCOPE, OFFLINE_SCOPE, PROJECT_SCOPE, TOOLS_READ, TOOLS_WRITE
+from src.mcp_auth.config import (
+    ACCESS_SCOPE,
+    INTERNAL_RESOURCE,
+    OFFLINE_SCOPE,
+    PROJECT_SCOPE,
+    TOOLS_READ,
+    TOOLS_WRITE,
+)
 from src.mcp_auth.issuer import NO_STORE
 
 _UI = Path(__file__).with_name("ui")
@@ -381,7 +388,11 @@ def consent_page(client, redirect_uri, resource, project, project_name, username
         )
     if OFFLINE_SCOPE in scopes:
         permissions += _permission(
-            "refresh-cw", "Mantener la conexión", "Renovar el acceso mientras tu sesión siga vigente."
+            "refresh-cw",
+            "Mantener la conexión",
+            "Renovar el acceso mientras tu sesión siga vigente."
+            if resource.resource_id == INTERNAL_RESOURCE
+            else "Renovar el acceso mientras la uses. Se cierra tras 30 días sin uso o cuando la revoques.",
         )
     options = ""
     if TOOLS_READ in scopes:

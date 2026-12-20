@@ -1,3 +1,4 @@
+import json
 import logging
 import secrets
 from urllib.parse import urlencode
@@ -447,6 +448,17 @@ class Endpoints:
         if not oauth.verified_caller:
             # RFC 7009 also returns 200 for unknown tokens.
             self.limiter.check_mcp_failures(action=action, ip_address=address, record=True)
+        if response.status_code >= 400:
+            # Authlib answers most refusals without raising, so this is their only record.
+            # The server's own error code and a hash: every other value is the caller's.
+            kind = "renewal" if params.get("grant_type") == "refresh_token" else action
+            logger.warning(
+                "MCP %s refused: %s client_hash=%s (HTTP %s)",
+                kind,
+                json.loads(response.body).get("error"),
+                fingerprint(params.get("client_id", ""))[:12],
+                response.status_code,
+            )
         return response
 
     def _service(self, request):

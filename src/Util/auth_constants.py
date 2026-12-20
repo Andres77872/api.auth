@@ -40,6 +40,7 @@ REFRESH_USED_PREFIX = "refresh_used:"
 REVOKED_FAMILY_PREFIX = "revoked_family:"
 USER_SESSIONS_PREFIX = "user_sessions:"
 USER_REFRESH_FAMILIES_PREFIX = "user_refresh_families:"
+USER_AUTH_REVOKED_PREFIX = "user_auth_revoked:"
 EMAIL_RATE_PREFIX = "email_rate:"
 EMAIL_COOLDOWN_PREFIX = "email_cooldown:"
 EMAIL_IDEMPOTENCY_CACHE_PREFIX = "email_idem:"
@@ -117,6 +118,14 @@ STRIPE_SYNC_RATE_PREFIX = "stripe_rate:sync:"
 # TTL/config names ------------------------------------------------------------
 REFRESH_FAMILY_TTL_SECONDS = 72 * 60 * 60
 REMEMBER_ME_REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60
+
+# Idle limit of an MCP connection to another service. Each renewal restarts it, as a
+# refresh restarts the login's 72 hours. It bounds how long an unused refresh token
+# stays valid in Redis.
+MCP_CONNECTION_IDLE_SECONDS = 30 * 24 * 60 * 60
+# How long a sign-out-everywhere mark is kept. One day longer than the idle limit, so
+# every connection authorized before the mark expires or is refused before it lapses.
+USER_AUTH_REVOKED_TTL_SECONDS = MCP_CONNECTION_IDLE_SECONDS + 24 * 60 * 60
 
 # Grace window in which re-presenting the refresh token that was *just* rotated
 # is treated as a benign duplicate (lost response, retry, second tab) instead of

@@ -34,13 +34,19 @@ from src.mcp_auth.config import (
 )
 from src.mcp_auth.config import digest as fingerprint
 from src.Util import auth_lifecycle
-from src.Util.auth_constants import REFRESH_FAMILY_PREFIX, REVOKED_FAMILY_PREFIX
+from src.Util.auth_constants import (
+    MCP_CONNECTION_IDLE_SECONDS,
+    REFRESH_FAMILY_PREFIX,
+    REVOKED_FAMILY_PREFIX,
+    USER_AUTH_REVOKED_PREFIX,
+)
 from src.Util.oauth_rate_limit import OAuthRateLimiter
 
 CODE_TTL = 90
 ACCESS_TTL = 600
 CONSENT_TTL = 300
-REFRESH_TTL = 30 * 86400
+# How long a connection lives without a renewal. Each renewal restarts it.
+REFRESH_TTL = MCP_CONNECTION_IDLE_SECONDS
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"}
 logger = logging.getLogger(__name__)
 
@@ -150,7 +156,12 @@ class Grant(AuthorizationCodeGrant):
         return Code(self.server.key("code", code), record, "redirect_uri" in self.request.form)
 
     def authenticate_user(self, code):
-        return code.record if self.server.identity_context(code.record) else None
+        context = self.server.identity_context(code.record, issuing=True)
+        if not context:
+            return None
+        # The grant keeps the account row its session proved, for when that session is gone.
+        code.record["user_id"] = str(context.user.id)
+        return code.record
 
     def delete_authorization_code(self, authorization_code):
         # save_token consumes the code and publishes the token in one Redis operation.
@@ -272,8 +283,10 @@ class Issuer(AuthorizationServer):
                 family_ttl = pipe.ttl(family_key)
                 if family_ttl <= 0 or pipe.exists(REVOKED_FAMILY_PREFIX + grant["family_id"]):
                     raise InvalidGrantError()
-                ttl = min(ttl, family_ttl)
-                grant["expires_at"] = now + ttl
+                # Only api.auth's own tools inherit what is left of the approving session.
+                if self.session_bound(grant):
+                    ttl = min(ttl, family_ttl)
+                    grant["expires_at"] = now + ttl
                 pipe.multi()
                 pipe.delete(code.key)
                 self._write_pair(pipe, token, grant, ttl)
@@ -283,11 +296,18 @@ class Issuer(AuthorizationServer):
         logger.info("OAuth access granted client_hash=%s resource=%s",
                     fingerprint(grant["client_id"])[:12], grant["resource"])
 
-    def identity_context(self, grant, *, local_permissions=False):
-        verified = self._authorization(grant, local_permissions=local_permissions)
+    def session_bound(self, grant):
+        # api.auth's own tools act inside the administrator's session and end with it.
+        # A connection to another service belongs to that service's user: like their
+        # login there, it lasts while it is used, whatever happens to the browser
+        # session that approved it.
+        return grant["resource"] == self.settings.resource
+
+    def identity_context(self, grant, *, local_permissions=False, issuing=False):
+        verified = self._authorization(grant, local_permissions=local_permissions, issuing=issuing)
         return verified[0] if verified else None
 
-    def _authorization(self, grant, *, local_permissions=False):
+    def _authorization(self, grant, *, local_permissions=False, issuing=False):
         resource = self.catalog.resource_for(grant["resource"])
         client = self.query_client(grant["client_id"])
         if (
@@ -304,35 +324,48 @@ class Issuer(AuthorizationServer):
         ):
             return None
         family_id = grant["family_id"]
-        raw, revoked = self.redis.mget(REFRESH_FAMILY_PREFIX + family_id, REVOKED_FAMILY_PREFIX + family_id)
-        family = json.loads(raw) if raw else {}
         session_scope = grant.get("session_scope", "project")
-        if (
-            revoked
-            or family.get("status") != "active"
-            or not grant.get("auth_generation")
-            or family.get("auth_generation") != grant.get("auth_generation")
-            or family.get("session_id") != grant.get("session_id")
-            or family.get("scope") != session_scope
-            or family.get("user_hash") != grant["user_hash"]
-            or (session_scope == "project" and family.get("project_hash") != grant["project_hash"])
-        ):
+        if not grant.get("auth_generation"):
             return None
+        # The session that approves a grant must be the live one when the code is
+        # exchanged. After that only api.auth's own tools keep following it.
+        bound = issuing or self.session_bound(grant)
+        user_id = grant.get("user_id")
+        if bound:
+            raw, revoked = self.redis.mget(REFRESH_FAMILY_PREFIX + family_id, REVOKED_FAMILY_PREFIX + family_id)
+            family = json.loads(raw) if raw else {}
+            if (
+                revoked
+                or family.get("status") != "active"
+                or family.get("auth_generation") != grant["auth_generation"]
+                or family.get("session_id") != grant.get("session_id")
+                or family.get("scope") != session_scope
+                or family.get("user_hash") != grant["user_hash"]
+                or (session_scope == "project" and family.get("project_hash") != grant["project_hash"])
+            ):
+                return None
+            user_id = family["user_id"]
+        # Checks the account, its auth generation and its access to the project now.
         context = auth_lifecycle.reconstruct_auth_context(
             {
                 "user_hash": grant["user_hash"],
-                "user_id": family["user_id"],
-                "session_id": family["session_id"],
+                "user_id": user_id,
+                "session_id": grant.get("session_id"),
                 "family_id": family_id,
-                "auth_generation": family["auth_generation"],
+                "auth_generation": grant["auth_generation"],
                 "scope": "project",
                 "project_hash": grant["project_hash"],
             },
             get_user_permissions_fn=None if local_permissions else lambda _: [],
             get_user_accessible_projects_fn=lambda _: [],
         )
-        if context and str(context.user.id) != str(family["user_id"]):
+        if context and user_id is not None and str(context.user.id) != str(user_id):
             return None
+        if context and not bound:
+            # Signing the account out everywhere ends the connections it had authorized.
+            mark = self.redis.get(USER_AUTH_REVOKED_PREFIX + str(context.user.id))
+            if mark and grant.get("created_at", 0) <= int(mark):
+                return None
         # Rechecked at code exchange, refresh and every introspection. A grant never
         # acquires new authority on promotion, or survives loss of the original role.
         if resource.admin_only:
@@ -399,7 +432,8 @@ class Issuer(AuthorizationServer):
                     pipe.watch(key)
                     raw = pipe.get(key)
                     grant = json.loads(raw) if raw else None
-                    if not grant or not self.identity_context(grant):
+                    context = self.identity_context(grant) if grant else None
+                    if not context:
                         raise InvalidGrantError()
                     if grant.get("current_refresh") != fingerprint(old):
                         pipe.multi()
@@ -407,7 +441,13 @@ class Issuer(AuthorizationServer):
                         for index in self.grant_indexes(grant):
                             pipe.zrem(index, ref["grant_id"])
                         pipe.execute()
+                        logger.warning(
+                            "MCP refresh token reused, connection closed client_hash=%s resource=%s",
+                            fingerprint(grant["client_id"])[:12], grant["resource"],
+                        )
                         raise InvalidGrantError("Refresh token reuse detected.")
+                    # Grants issued before the account row was kept learn it here.
+                    grant.setdefault("user_id", str(context.user.id))
                     # A WATCH retry is still the same verified request.
                     self._admit_grant(request, "token", grant)
                     requested = set(data.get("scope", grant["scope"]).split())
@@ -415,10 +455,15 @@ class Issuer(AuthorizationServer):
                     if not requested <= set(grant["scope"].split()) or required not in requested:
                         raise InvalidScopeError()
                     grant["scope"] = " ".join(sorted(requested))
-                    ttl = grant["expires_at"] - int(time.time())
+                    now = int(time.time())
+                    ttl = grant["expires_at"] - now
                     if ttl <= 0:
                         raise InvalidGrantError()
                     token = self.generate_token(scope=grant["scope"])
+                    if "refresh_token" in token and not self.session_bound(grant):
+                        # Use restarts the idle limit, as a refresh restarts the login's.
+                        ttl = REFRESH_TTL
+                        grant["expires_at"] = now + ttl
                     pipe.multi()
                     self._write_pair(pipe, token, grant, ttl)
                     pipe.execute()
