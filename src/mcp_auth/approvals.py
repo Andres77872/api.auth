@@ -16,6 +16,8 @@ from src.assistant.tools import MAX_ARGUMENT_BYTES, redact
 from src.Util.JWT_Security import JWT_SECRET_KEY
 
 APPROVAL_TTL = 300
+# Open requests of one user from one client application. Protects the reviewer's list:
+# one client cannot fill it for the others.
 MAX_PENDING = 50
 
 
@@ -23,6 +25,9 @@ class ApprovalQueue:
     def __init__(self, issuer, user_hash):
         self.redis = issuer.redis
         self.index = issuer.key("approvals", user_hash)
+
+    def client_index(self, client_id):
+        return self.index + ":client:" + hashlib.sha256(client_id.encode()).hexdigest()
 
     def fingerprint(self, identity, name, arguments, revision, tool_revision):
         payload = json.dumps(
@@ -45,10 +50,15 @@ class ApprovalQueue:
             JWT_SECRET_KEY.encode(), b"mcp:approve:v1\0" + payload.encode(), hashlib.sha256
         ).hexdigest()
 
-    def check(self, identity, name, arguments, revision, tool_revision):
-        """An identical retry consumes an approved action at most once across workers."""
+    def check(self, identity, name, arguments, revision, tool_revision, *, before_use=None):
+        """An identical retry consumes an approved action at most once across workers.
+
+        `before_use` runs once, right before an approval is consumed. If it raises, the
+        approval stays valid for a later retry.
+        """
         fingerprint = self.fingerprint(identity, name, arguments, revision, tool_revision)
         key = self.index + ":" + fingerprint
+        client_index = self.client_index(identity["client_id"])
         for _ in range(3):
             with self.redis.pipeline() as pipe:
                 try:
@@ -61,13 +71,16 @@ class ApprovalQueue:
                             return "expired"
                         if item["status"] != "approved":
                             return item["status"]
+                        if before_use:
+                            before_use()
+                            before_use = None  # A WATCH retry is still the same request.
                         pipe.multi()
                         pipe.delete(key)
                         pipe.zrem(self.index, fingerprint)
                         pipe.execute()
                         return "approved"
-                    pipe.watch(self.index)
-                    if pipe.zcount(self.index, now + 1, "+inf") >= MAX_PENDING:
+                    pipe.watch(client_index)
+                    if pipe.zcount(client_index, now + 1, "+inf") >= MAX_PENDING:
                         return "limit_reached"
                     record = {
                         "id": fingerprint + "." + secrets.token_urlsafe(18),
@@ -82,9 +95,10 @@ class ApprovalQueue:
                     }
                     pipe.multi()
                     pipe.set(key, json.dumps(record), ex=APPROVAL_TTL)
-                    pipe.zremrangebyscore(self.index, "-inf", now)
-                    pipe.zadd(self.index, {fingerprint: record["expires_at"]})
-                    pipe.expire(self.index, APPROVAL_TTL + 1)
+                    for index in (self.index, client_index):
+                        pipe.zremrangebyscore(index, "-inf", now)
+                        pipe.zadd(index, {fingerprint: record["expires_at"]})
+                        pipe.expire(index, APPROVAL_TTL + 1)
                     pipe.execute()
                     return "pending"
                 except WatchError:
@@ -120,6 +134,7 @@ class ApprovalQueue:
                 pipe.multi()
                 pipe.set(key, json.dumps(item), keepttl=True)
                 pipe.zrem(self.index, fingerprint)
+                pipe.zrem(self.client_index(item["client_id"]), fingerprint)
                 pipe.execute()
                 return True
             except WatchError:

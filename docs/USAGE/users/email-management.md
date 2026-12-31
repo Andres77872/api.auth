@@ -81,8 +81,8 @@ ordinary `200` bodies.
 
 ## Rate limits and cooldown
 
-Each send consumes four fixed-window buckets for the `email_activation` purpose. The defaults come
-from `.env.example`; see [Settings](reference.md#settings).
+Each send consumes four fixed-window buckets for the `email_activation` purpose. To change
+the defaults, see [Settings](reference.md#settings).
 
 | Bucket | Default | Key |
 | --- | --- | --- |

@@ -58,16 +58,24 @@ class BudgetUnavailable(RuntimeError):
         super().__init__("Patreon shared provider budget unavailable")
 
 
+def provider_windows(env=None) -> dict[str, tuple[int, int]]:
+    """Calls allowed and seconds per window. A variable can only make them stricter."""
+    windows = {}
+    for name in ("api_client", "api_access_token", "api_edge_4xx"):
+        limit, window = _configured_bucket(os.environ if env is None else env, name)
+        ceiling, minimum = PATREON_RATE_LIMIT_DEFAULTS[name]
+        windows[name] = min(limit, ceiling), max(window, minimum)
+    return windows
+
+
 class CreatorBudget:
     def __init__(self, family: str, *, redis: Any = None, env=None):
         self.redis = redis if redis is not None else _default_redis_client()
         # One creator per installation. A refresh never buys more quota.
         self.prefix = "patreon:provider:{" + hashlib.sha256(family.encode()).hexdigest() + "}:"
         self.windows = []
-        for name in ("api_client", "api_access_token", "api_edge_4xx"):
-            limit, window = _configured_bucket(os.environ if env is None else env, name)
-            ceiling, minimum = PATREON_RATE_LIMIT_DEFAULTS[name]
-            self.windows.extend((min(limit, ceiling), max(window, minimum) * 1000))
+        for limit, window in provider_windows(env).values():
+            self.windows.extend((limit, window * 1000))
 
     def reserve(self, *, refresh: bool = False) -> None:
         keys = ("client", "creator", "errors", "pause", "refresh_pause" if refresh else "rejected")

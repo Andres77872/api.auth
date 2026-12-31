@@ -1998,6 +1998,27 @@ class CacheStatsResponse(BaseResponse):
     timestamp: str
 
 
+class RateLimitValue(BaseModel):
+    value: int
+    source: Literal["code", "env"] = Field(..., description="`env` when the value in use is the variable's")
+    variable: Optional[str] = Field(None, description="Environment variable that can change it; null if none can")
+
+
+class RateLimitEntry(BaseModel):
+    name: str
+    counted_by: str = Field(..., description="Who or what shares one counter")
+    limit: RateLimitValue
+    window_seconds: Optional[RateLimitValue] = Field(None, description="Null for a limit on simultaneous work")
+
+
+class RateLimitsResponse(BaseResponse):
+    """Rate limits in use by the process that answers"""
+    limits: List[RateLimitEntry]
+    variables_in_use: List[str] = Field(..., description="Variables whose value is in use, even if it equals the code's")
+    variables_ignored: List[str] = Field(..., description="Variables that are set but unreadable or out of range")
+    timestamp: str
+
+
 class ClearCacheResponse(BaseResponse):
     """Clear cache response"""
     cleared_by: Optional[str] = None

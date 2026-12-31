@@ -14,7 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from src.Util.Models import (
     SystemInfoResponse, HealthCheckResponse, PingResponse,
-    CacheStatsResponse, ClearCacheResponse, InvalidateCacheResponse
+    CacheStatsResponse, ClearCacheResponse, InvalidateCacheResponse, RateLimitsResponse
 )
 from src.Util.security import HTTPBearerOrCookie
 from src.Util.decorators import log_and_handle_errors
@@ -24,6 +24,7 @@ from src.Util.admin_scope import require_root_authority, resolve_admin_scope
 from src.Util.error_handler import AuthenticationError, AuthorizationError, ErrorCode, mask_uuid
 from src.Util.db_error_wrapper import handle_db_operation
 from src.Util.cache_manager import cache_manager
+from src.Util.rate_limits import rate_limits_in_use
 from src.Util.system_metrics import SystemMetrics
 from src.Util.db import (
     count_users, count_projects, count_user_groups,
@@ -326,6 +327,32 @@ async def get_cache_statistics(
         success=True,
         cache_statistics=cache_stats,
         cache_configuration=cache_config,
+        timestamp=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+
+
+@router.get("/rate-limits", response_model=RateLimitsResponse)
+@log_and_handle_errors(
+    operation_name="get_rate_limits",
+    activity_type=ActivityType.ADMIN_ACTION,
+    log_success=False
+)
+async def get_rate_limits(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    log_context: LogContext = None
+) -> RateLimitsResponse:
+    """
+    Return every rate limit in use, what it counts by, and whether the value comes from the code or the environment.
+
+    **Auth:** requires a root access token in the Bearer header or `access_token` cookie. Other callers receive 403.
+
+    **Responses:** 200 with `limits`, the environment variables whose value is in use, and those that are set
+    but ignored because they are unreadable or out of range. It reports the configuration, not current usage.
+    """
+    require_root_authority(log_context.user_id)
+    return RateLimitsResponse(
+        success=True,
+        **rate_limits_in_use(),
         timestamp=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
 

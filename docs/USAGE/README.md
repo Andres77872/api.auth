@@ -112,7 +112,7 @@ Operations → Runbooks.
 
 MCP management and personal connections are implemented separately under `src/mcp_auth/`. The dashboard at `/mcp` uses `/admin/mcp` and users can list or revoke their grants at `/auth/mcp/connections`. OAuth clients discover the public protocol endpoints from the resource and issuer metadata.
 
-API version `3.0.0` registers **246 HTTP method/path operations across 27 `src/routes/*.py`
+API version `3.0.0` registers **247 HTTP method/path operations across 27 `src/routes/*.py`
 modules** (`assistant.py` adds one WebSocket endpoint and no HTTP operations). The count excludes
 FastAPI's built-in `/docs`, `/redoc` and `/openapi.json` routes and the routes declared directly in
 `src/main.py` (`/ping`, the `/documentation` wiki, `/llms.txt`
@@ -147,7 +147,7 @@ document.
 | Audit logs | `/admin/audit`, `/admin/email/logs` | `audit_logs.py` | 6 | Admin/root |
 | Admin dashboard | `/admin` | `admin_dashboard.py` | 8 | Admin/root |
 | Bulk operations | `/admin` | `bulk_operations.py` | 4 | Admin/permission |
-| System | `/system` | `system.py` | 7 | Mixed session/admin/public ping |
+| System | `/system` | `system.py` | 8 | Mixed session/admin/public ping |
 
 ## Platform-wide contracts
 

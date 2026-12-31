@@ -135,7 +135,7 @@ or answer the secure prompt. SQL includes no default root credential. See
 
 ## 📡 API Surface
 
-The app currently registers **246 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
+The app currently registers **247 route-module endpoint methods across 27 `src/routes/*.py` modules** for API version `3.0.0`. This count treats each method/path pair as one endpoint and excludes FastAPI's built-in routes plus every route declared directly in `src/main.py`.
 
 | Surface | Prefix | Module | Count | Contract |
 |---------|--------|--------|-------|----------|
@@ -165,7 +165,7 @@ The app currently registers **246 route-module endpoint methods across 27 `src/r
 | Audit Logs | `/admin/audit`, `/admin/email/logs` | `audit_logs.py` | 6 | Audit, security events, export, user activity |
 | Admin Dashboard | `/admin` | `admin_dashboard.py` | 8 | Dashboard, health, activity, statistics |
 | Bulk Operations | `/admin` | `bulk_operations.py` | 4 | Bulk user, group, and role assignment operations |
-| System | `/system` | `system.py` | 7 | Info, health, ping, cache management |
+| System | `/system` | `system.py` | 8 | Info, health, ping, cache management, rate limits in use |
 
 Detailed request/response examples live in the domain docs under [docs/USAGE](docs/USAGE/README.md). The running API also serves:
 - Swagger UI: `/docs` — tags collapsed by default, with a filter box.

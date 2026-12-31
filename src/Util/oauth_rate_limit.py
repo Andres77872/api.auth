@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from src.Util.auth_constants import OAUTH_CALLBACK_RATE_LIMIT_ENV, OAUTH_CALLBACK_RATE_PREFIX, OAUTH_CALLBACK_RATE_WINDOW_SECONDS_ENV, OAUTH_START_RATE_LIMIT_ENV, OAUTH_START_RATE_PREFIX, OAUTH_START_RATE_WINDOW_SECONDS_ENV, OAUTH_STATE_CONSUME_RATE_LIMIT_ENV, OAUTH_STATE_CONSUME_RATE_PREFIX, OAUTH_STATE_CONSUME_RATE_WINDOW_SECONDS_ENV, OAUTH_SUB_COLLISION_RATE_LIMIT_ENV, OAUTH_SUB_COLLISION_RATE_PREFIX, OAUTH_SUB_COLLISION_RATE_WINDOW_SECONDS_ENV, OAUTH_UNLINK_RATE_LIMIT_ENV, OAUTH_UNLINK_RATE_PREFIX, OAUTH_UNLINK_RATE_WINDOW_SECONDS_ENV
+from src.Util.client_network import client_network
 
 
 redis_client = None
@@ -106,6 +107,10 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
 
 
+def _client_digest(ip_address: Any) -> str:
+    return _digest(client_network(ip_address))
+
+
 def _bucket_key(prefix: str, bucket: str, *parts: Any, scope: str | None = None) -> str:
     """Build a hashed bucket key.
 
@@ -162,30 +167,33 @@ class OAuthRateLimiter:
     def check_start(self, *, ip_address: str, init_token_fingerprint: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(
             "start",
-            _bucket_key(OAUTH_START_RATE_PREFIX, "start", _digest(ip_address), init_token_fingerprint, scope=scope),
+            _bucket_key(OAUTH_START_RATE_PREFIX, "start", _client_digest(ip_address), init_token_fingerprint, scope=scope),
             limit=self.policy.start_limit,
             window_seconds=self.policy.start_window_seconds,
         )
 
-    def _consume_mcp_bucket(self, bucket: str, key: str) -> None:
+    def _consume_mcp_bucket(self, bucket: str, key: str, *, limit: int, window_seconds: int) -> None:
         # Create the window and charge it atomically on the shared Redis clock.
         # Never leave a permanent IP ban if a worker exits between INCR and EXPIRE.
         with self.redis.pipeline() as pipe:
-            pipe.set(key, 0, ex=self.policy.start_window_seconds, nx=True)
+            pipe.set(key, 0, ex=window_seconds, nx=True)
             pipe.incr(key)
             pipe.ttl(key)
             _, count, ttl = pipe.execute()
-        if count > self.policy.start_limit:
-            raise OAuthRateLimitExceeded(bucket=bucket, limit=self.policy.start_limit, retry_after=ttl)
+        if count > limit:
+            raise OAuthRateLimitExceeded(bucket=bucket, limit=limit, retry_after=ttl)
 
-    def check_mcp_failures(self, *, action: str, ip_address: str, record: bool = False) -> None:
-        """Gate an exhausted address before client lookup. Only charge failed requests."""
-        key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-failures", action, _digest(ip_address))
+    def check_mcp_failures(self, *, action: str, ip_address: str, record: bool = False,
+                           limit: int | None = None, window_seconds: int | None = None) -> None:
+        """Gate an exhausted network before any lookup. Only charge failed requests."""
+        limit = limit or self.policy.start_limit
+        window_seconds = window_seconds or self.policy.start_window_seconds
+        key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-failures", action, _client_digest(ip_address))
         if record:
-            self._consume_mcp_bucket("mcp-failures", key)
-        elif int(self.redis.get(key) or 0) >= self.policy.start_limit:
-            raise OAuthRateLimitExceeded(bucket="mcp-failures", limit=self.policy.start_limit,
-                                         retry_after=self._ttl(key, self.policy.start_window_seconds))
+            self._consume_mcp_bucket("mcp-failures", key, limit=limit, window_seconds=window_seconds)
+        elif int(self.redis.get(key) or 0) >= limit:
+            raise OAuthRateLimitExceeded(bucket="mcp-failures", limit=limit,
+                                         retry_after=self._ttl(key, window_seconds))
 
     def check_mcp_grant(self, *, action: str, user_hash: str, client_id: str) -> None:
         """Share the configured token budget across one verified caller's grants.
@@ -195,12 +203,19 @@ class OAuthRateLimiter:
         """
         key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-grant", action,
                           hashlib.sha256(user_hash.encode()).hexdigest(), client_id)
-        self._consume_mcp_bucket("mcp-grant", key)
+        self._consume_mcp_bucket("mcp-grant", key, limit=self.policy.start_limit,
+                                 window_seconds=self.policy.start_window_seconds)
+
+    def check_mcp_call(self, *, budget: str, user_hash: str, client_id: str, limit: int) -> None:
+        """Charge one verified caller of the built-in MCP. See src/mcp_auth/limits.py."""
+        key = _bucket_key(OAUTH_START_RATE_PREFIX, "mcp-call", budget,
+                          hashlib.sha256(user_hash.encode()).hexdigest(), client_id)
+        self._consume_mcp_bucket("mcp-" + budget, key, limit=limit, window_seconds=60)
 
     def check_callback(self, *, ip_address: str, state_fingerprint: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(
             "callback",
-            _bucket_key(OAUTH_CALLBACK_RATE_PREFIX, "callback", _digest(ip_address), state_fingerprint, scope=scope),
+            _bucket_key(OAUTH_CALLBACK_RATE_PREFIX, "callback", _client_digest(ip_address), state_fingerprint, scope=scope),
             limit=self.policy.callback_limit,
             window_seconds=self.policy.callback_window_seconds,
         )
@@ -209,7 +224,7 @@ class OAuthRateLimiter:
     def check_state_consumption(self, *, ip_address: str, state_fingerprint: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(
             "state_consume",
-            _bucket_key(OAUTH_STATE_CONSUME_RATE_PREFIX, "state_consume", _digest(ip_address), state_fingerprint, scope=scope),
+            _bucket_key(OAUTH_STATE_CONSUME_RATE_PREFIX, "state_consume", _client_digest(ip_address), state_fingerprint, scope=scope),
             limit=self.policy.state_consume_limit,
             window_seconds=self.policy.state_consume_window_seconds,
         )
@@ -219,7 +234,7 @@ class OAuthRateLimiter:
     def check_provider_sub_collision(self, *, provider_sub_fingerprint: str, ip_address: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(
             "sub_collision",
-            _bucket_key(OAUTH_SUB_COLLISION_RATE_PREFIX, "sub_collision", provider_sub_fingerprint, _digest(ip_address), scope=scope),
+            _bucket_key(OAUTH_SUB_COLLISION_RATE_PREFIX, "sub_collision", provider_sub_fingerprint, _client_digest(ip_address), scope=scope),
             limit=self.policy.sub_collision_limit,
             window_seconds=self.policy.sub_collision_window_seconds,
         )
@@ -227,7 +242,7 @@ class OAuthRateLimiter:
     def check_unlink_attempt(self, *, user_id: str, ip_address: str | None = None, scope: str | None = None) -> OAuthRateLimitDecision:
         return self._consume_bucket(
             "unlink",
-            _bucket_key(OAUTH_UNLINK_RATE_PREFIX, "unlink", _digest(user_id), _digest(ip_address), scope=scope),
+            _bucket_key(OAUTH_UNLINK_RATE_PREFIX, "unlink", _digest(user_id), _client_digest(ip_address), scope=scope),
             limit=self.policy.unlink_limit,
             window_seconds=self.policy.unlink_window_seconds,
         )

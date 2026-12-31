@@ -437,6 +437,29 @@ Fixed windows in Redis, shared by every provider.
 With that variable set, leave `OAUTH_TRUSTED_PROXY_CIDRS` empty: it takes the first
 `X-Forwarded-For` entry, which a caller can choose.
 
+An IPv6 client counts by its `/64` network, because one subscriber controls all of its addresses.
+
+### Built-in MCP limits
+
+The `/mcp` tool server counts per minute in Redis, shared by every replica. A caller is a user plus
+a client application: another token, grant or project does not get a new counter.
+
+| What | Per minute | Keyed on |
+| --- | --- | --- |
+| Failed or missing credentials | `30` | Client network. Checked before any lookup; a valid credential never counts. |
+| Authenticated requests | `240` | User and client application |
+| Tool listings and reads | `120` | User and client application |
+| Change requests | `30` | User and client application. Every call to a tool that changes data counts, approved or not. |
+| Approved changes | `10` | User and client application. A refusal keeps the approval. |
+
+| Open at once | Limit | Keyed on |
+| --- | --- | --- |
+| Open approvals | `50` | User and client application. Each one expires after five minutes. |
+
+Over a limit the answer is `429` with `{"error": "rate_limited"}` and `Retry-After`. With too many
+open approvals the tool result carries `approval_limit_reached`. If Redis is unavailable, calls are
+refused with `503`.
+
 ## Redis keys
 
 | Key prefix | Holds | TTL |

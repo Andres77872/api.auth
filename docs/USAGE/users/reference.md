@@ -282,7 +282,7 @@ was granted the project, not when this admin joined the group.
 ## Settings
 
 The email routes and `POST /users/{user_hash}/reset-password` use the shared email limiter. Values
-below are the `.env.example` defaults.
+below are the defaults of the code. `GET /system/rate-limits` (root) returns the ones in use.
 
 ```env
 # Minimum gap between activation resends for one address

@@ -227,9 +227,11 @@ async def test_system_views_keep_global_counters_and_diagnostics_private(graph, 
             health = await client.get("/system/health", headers=AUTH)
             assert health.status_code == 200 and set(health.json()["components"]) == {"database", "redis"}
             assert (await client.get("/system/cache/stats", headers=AUTH)).status_code == 403
+            assert (await client.get("/system/rate-limits", headers=AUTH)).status_code == 403
         authenticate(monkeypatch, graph.root, graph.b["project"])
         assert "total_users" in (await client.get("/system/info", headers=AUTH)).json()["statistics"]
         assert (await client.get("/system/cache/stats", headers=AUTH)).status_code == 200
+        assert (await client.get("/system/rate-limits", headers=AUTH)).status_code == 200
 
 
 async def test_global_account_mutations_require_live_root(graph, real_db_conn, fake_redis, monkeypatch):

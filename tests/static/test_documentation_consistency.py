@@ -49,7 +49,7 @@ ROUTE_COUNTS = {
     "permission_assignments.py": 17,
     "projects.py": 11,
     "stripe_webhooks.py": 1,
-    "system.py": 7,
+    "system.py": 8,
     "user_api_keys.py": 5,
     "user_types_auth.py": 10,
     "users.py": 19,
@@ -191,11 +191,11 @@ def test_route_inventory_matches_source_and_central_indexes():
     }
 
     assert actual == ROUTE_COUNTS
-    assert sum(actual.values()) == 246
+    assert sum(actual.values()) == 247
 
     for index in CENTRAL_INDEXES:
         text = index.read_text(encoding="utf-8")
-        assert re.search(r"\b246\b.*\b27\b|\b27\b.*\b246\b", text, re.DOTALL)
+        assert re.search(r"\b247\b.*\b27\b|\b27\b.*\b247\b", text, re.DOTALL)
         for module, count in ROUTE_COUNTS.items():
             assert re.search(
                 rf"`{re.escape(module)}`[^\n]*\|\s*{count}\s*\|",

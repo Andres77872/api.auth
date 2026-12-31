@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from src.assistant.tools import MAX_ARGUMENT_BYTES, AssistantToolExecutor
+from src.mcp_auth import limits
 from src.mcp_auth.approvals import ApprovalQueue
 from src.mcp_auth.catalog import PROJECT_DESCRIPTION, PROJECT_TOOL
 from src.mcp_auth.config import (
@@ -35,6 +36,7 @@ from src.mcp_auth.config import (
 from src.mcp_auth.endpoints import error
 from src.mcp_auth.issuer import fingerprint
 from src.Util.db.db_global_roles import get_user_permissions
+from src.Util.oauth_rate_limit import OAuthRateLimitExceeded
 from src.Util.operation_session import root_operation
 
 PRM_PATH = "/.well-known/oauth-protected-resource/mcp"
@@ -128,8 +130,14 @@ class ProjectResource:
             allowed[key] = rule
         return settings, allowed
 
+    def charge(self, state, budget):
+        limits.charge(self.issuer.limiter, state.mcp_identity, budget)
+
     async def list_tools(self, state, call):
         try:
+            # The engine also lists tools to validate the headers of some calls. Those are charged already.
+            if call.operation == "tools/list":
+                await run_in_threadpool(self.charge, state, "read")
             _, allowed = await run_in_threadpool(self.permitted, state)
         except (RedisError, MySQLError):
             raise RpcError(INTERNAL_ERROR, "Tool authorization is temporarily unavailable.") from None
@@ -154,7 +162,9 @@ class ProjectResource:
         name = params["name"]
         if name not in self.tools:
             return failure("Tool access denied.")
+        changes = name in self.operations and self.operations[name].mutates
         try:
+            await run_in_threadpool(self.charge, state, "write" if changes else "read")
             settings, allowed = await run_in_threadpool(self.permitted, state, name)
             if name not in allowed:
                 return failure("Tool access denied.")
@@ -176,7 +186,10 @@ class ProjectResource:
             if spec.mutates:
                 queue = ApprovalQueue(self.issuer, identity["sub"])
                 revisions = (settings["revision"], allowed[name]["revision"])
-                decision = await run_in_threadpool(queue.check, identity, name, arguments, *revisions)
+                decision = await run_in_threadpool(
+                    queue.check, identity, name, arguments, *revisions,
+                    before_use=lambda: self.charge(state, "apply"),
+                )
                 if decision != "approved":
                     message = (
                         "Open MCP management → Approvals in the dashboard. After approving this action, "
@@ -235,9 +248,20 @@ class ProjectResource:
         return JSONResponse(self.description.document(), headers={"Cache-Control": "no-store"})
 
     async def __call__(self, scope, receive, send):
+        try:
+            await self.handle(scope, receive, send)
+        except OAuthRateLimitExceeded as exc:
+            logger.warning("MCP call refused: rate limited (%s)", exc.bucket)
+            await error("rate_limited", 429, {"Retry-After": str(exc.retry_after)})(scope, receive, send)
+        except (RedisError, MySQLError):
+            await error("temporarily_unavailable", 503)(scope, receive, send)
+
+    async def handle(self, scope, receive, send):
         request = Request(scope, receive)
+        address = request.client.host if request.client else "unknown"
         try:
             check_origin(request.headers, self.description)
+            await run_in_threadpool(limits.check_network, self.issuer.limiter, address)
             resource = await run_in_threadpool(self.issuer.catalog.resource_by_id, INTERNAL_RESOURCE)
             if not resource or not resource.enabled:
                 return await error("resource_disabled", 404)(scope, receive, send)
@@ -247,12 +271,13 @@ class ProjectResource:
             )
             if not identity.get("active"):
                 raise AccessDenied(401, "invalid_token")
+            await run_in_threadpool(limits.charge, self.issuer.limiter, identity, "request")
             if PROJECT_SCOPE not in identity["scope"].split():
                 raise AccessDenied(403, "insufficient_scope")
         except AccessDenied as exc:
+            if exc.status == 401:
+                await run_in_threadpool(limits.check_network, self.issuer.limiter, address, failed=True)
             return await denial(self.description, exc)(scope, receive, send)
-        except (RedisError, MySQLError):
-            return await error("temporarily_unavailable", 503)(scope, receive, send)
         if request.method != "POST":
             # Preserve the original SDK's authenticated GET stream and DELETE semantics.
             return await self.server.dispatch(scope, receive, send)

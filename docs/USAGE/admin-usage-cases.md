@@ -15,7 +15,7 @@ Authenticated routes here take the access token as `Authorization: Bearer <acces
 | `POST /system/cache/clear`, `POST /system/cache/invalidate/user/{user_hash}` | Root | `403` `AUTHZ_2001` |
 | `POST /system/cache/invalidate/project/{project_id}` | Root or an admin currently assigned to that project | `403` `AUTHZ_2001` |
 | `GET /system/info`, `GET /system/health` | Any valid session for service identity and database/Redis readiness. Root for tenant counts and detailed diagnostics | `401` `AUTH_1003` |
-| `GET /system/cache/stats` | Root | `403` `AUTHZ_2002` |
+| `GET /system/cache/stats`, `GET /system/rate-limits` | Root | `403` `AUTHZ_2002` |
 | Account bulk update, deletion and global role assignment | Root | `403` `AUTHZ_2002` |
 | `POST /admin/user-groups/bulk-assign` | Root or admin with the required project scope | `403` |
 
@@ -351,6 +351,54 @@ CPU above `60`/`80` %, `10`/`20` for memory above `75`/`90` %, `30` if the datab
 `status` is `healthy` at `80` or more, `degraded` at `60` or more, otherwise `unhealthy`. If the
 overview itself fails, `system_overview` is `{"status": "error", "health_score": 0, ...}` with an
 `error` message.
+
+### Rate limits in use
+
+`GET /system/rate-limits` requires root. It lists every rate limit, what it counts by, the value in
+use and where that value comes from. It reports the configuration, not how much of a limit is spent.
+
+```bash
+curl "$BASE_URL/system/rate-limits" \
+  -H "Authorization: Bearer $ROOT_TOKEN"
+```
+
+```json
+{
+  "success": true,
+  "message": null,
+  "limits": [
+    {
+      "name": "oauth.start",
+      "counted_by": "client network and sign-in attempt",
+      "limit": { "value": 40, "source": "env", "variable": "OAUTH_START_RATE_LIMIT" },
+      "window_seconds": { "value": 60, "source": "code", "variable": "OAUTH_START_RATE_WINDOW_SECONDS" }
+    },
+    {
+      "name": "mcp.read",
+      "counted_by": "user and client application, tool listings and reads",
+      "limit": { "value": 120, "source": "code", "variable": null },
+      "window_seconds": { "value": 60, "source": "code", "variable": null }
+    }
+  ],
+  "variables_in_use": ["OAUTH_START_RATE_LIMIT"],
+  "variables_ignored": [],
+  "timestamp": "2026-12-31T10:30:00Z"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `source` | `env` when the value in use is the one in `variable`, otherwise `code`. |
+| `variable` | The environment variable that can change the value. `null` means only a new version can. |
+| `variables_in_use` | Variables that supply a value, including one that repeats the value of the code. |
+| `variables_ignored` | Variables that are set but not used: not a number, below `1` (the limit becomes `1`), or looser than Patreon's own quota. |
+
+Set a variable only to change its limit. A copied value stays the same when a later version changes
+the limit, so `.env.example` keeps all of them commented out. The container reads its environment
+when it is created: recreate it after a change, a restart is not enough.
+
+`PATREON_WEBHOOK_SIGNATURE_FAILURE_ALERT_LIMIT` and its window are not in the list because they
+refuse nothing. They decide when Patreon shows as degraded in [component health](#component-health).
 
 ## Cache management
 

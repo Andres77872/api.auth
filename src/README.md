@@ -114,7 +114,7 @@ The [error reference](/documentation/USAGE/errors.md) lists every code.
 
 ## Route Modules
 
-API version `3.0.0` registers 246 method/path operations across 27 modules in
+API version `3.0.0` registers 247 method/path operations across 27 modules in
 `src/routes`, each under one tag:
 
 | Module | Tag | Operations | Surface |
@@ -145,7 +145,7 @@ API version `3.0.0` registers 246 method/path operations across 27 modules in
 | `audit_logs.py` | Audit Logs | 6 | Audit, security events, export, email logs |
 | `admin_dashboard.py` | Admin Dashboard | 8 | Dashboard, health, activity, statistics |
 | `bulk_operations.py` | Bulk Operations | 4 | Bulk user, group, and role operations |
-| `system.py` | System Information | 7 | Authenticated details, public ping, cache operations |
+| `system.py` | System Information | 8 | Authenticated details, public ping, cache operations, rate limits in use |
 
 The count excludes FastAPI's built-in documentation routes and the seven routes
 declared directly in `src/main.py`: `/ping`, the three `/documentation` routes
