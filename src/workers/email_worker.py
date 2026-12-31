@@ -336,11 +336,14 @@ class EmailWorker:
                     or not all(32 < ord(c) < 127 for c in result.provider_message_id)):
                 return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
         except EmailProviderError as exc:
+            # The provider's sanitized reason. Without it a rejection cannot be diagnosed here.
+            failure = {key: exc.metadata[key] for key in ("http_status", "error_type", "error")
+                       if exc.metadata.get(key)}
             if exc.uncertain:
-                return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
+                return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN", failure=failure)
             if exc.retryable:
-                return self._retry(message, "EMAIL_PROVIDER_FAILED")
-            return self._close(message, "dead", "EMAIL_PROVIDER_REJECTED")
+                return self._retry(message, "EMAIL_PROVIDER_FAILED", failure=failure)
+            return self._close(message, "dead", "EMAIL_PROVIDER_REJECTED", failure=failure)
         except Exception:
             return self._close(message, "uncertain", "EMAIL_DELIVERY_UNCERTAIN")
 
@@ -368,19 +371,21 @@ class EmailWorker:
         return dict(email_message_id=message["id"], worker_id=self.worker_id,
                     claim_id=message["claim_id"], provider=self.config.provider)
 
-    def _retry(self, message, code):
+    def _retry(self, message, code, *, failure=None):
         count = int(message.get("attempt_count") or 0)
         maximum = min(int(message.get("max_attempts") or 8), self.config.worker_max_attempts)
         if should_dead_letter(attempt_count=count + 1, max_attempts=maximum):
-            return self._close(message, "dead", code)
+            return self._close(message, "dead", code, failure=failure)
         plan = compute_next_retry(attempt_count=count, base_schedule_seconds=self.config.worker_backoff_seconds)
-        return self._close(message, "retry", code, delay=max(1, int(plan.delay_seconds)))
+        return self._close(message, "retry", code, delay=max(1, int(plan.delay_seconds)), failure=failure)
 
-    def _close(self, message, status, code=None, *, delay=None, provider_message_id=None):
+    def _close(self, message, status, code=None, *, delay=None, provider_message_id=None, failure=None):
         metadata = {"template_code": message.get("template_code"), "purpose": message.get("purpose"),
                     "template_revision": message.get("template_revision"), "status": status}
         if code:
             metadata["error_code"] = code
+        if failure:
+            metadata["provider_error"] = failure
         for _ in range(2):
             try:
                 receipt = self.db.finalize_email_message(

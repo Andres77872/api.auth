@@ -319,6 +319,8 @@ docker build -t api-auth .
 docker run --env-file .env -p 8000:8000 api-auth
 ```
 
+Write the values in that file without quotes. `docker --env-file` passes them as part of the value, while a local run removes them, so the same file can work locally and fail in the container. Docker reads the file when it creates the container: after changing it, recreate the container instead of restarting it.
+
 The container entrypoint ([scripts/docker-entrypoint.sh](scripts/docker-entrypoint.sh)) starts the API server, the email outbox worker, the Patreon sync worker, and the billing sync worker. Set `PATREON_SYNC_WORKER_ENABLED=0` or `BILLING_SYNC_WORKER_ENABLED=0` if that worker should not start in the container, for example when it runs as its own deployment.
 
 The billing sync worker processes queued billing resync jobs while `BILLING_ENABLED` is on, and only for billing groups whose `sync_enabled` capability is on (set per group in the dashboard or with `PUT /admin/billing/{group_hash}/capabilities`); the jobs of other groups wait until their sync is turned on. It runs the billing retention purge either way. Its heartbeat id defaults to `container-<HOSTNAME>-billing` (override with `BILLING_WORKER_ID`).

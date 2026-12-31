@@ -497,6 +497,35 @@ def test_worker_treats_unknown_transport_and_authorization_separately(fake_redis
         assert result.status == "retry" and not fake.sent_messages
 
 
+@pytest.mark.parametrize(
+    "retryable,uncertain,status,code",
+    [
+        (False, False, "dead", "EMAIL_PROVIDER_REJECTED"),
+        (True, False, "retry", "EMAIL_PROVIDER_FAILED"),
+        (False, True, "uncertain", "EMAIL_DELIVERY_UNCERTAIN"),
+    ],
+)
+def test_a_failed_send_stores_the_provider_reason(fake_redis, monkeypatch, retryable, uncertain, status, code):
+    from unittest.mock import Mock
+    from src.Util.db import db_email_templates
+    from src.Util.email.fake_provider import FakeEmailProvider
+    from src.Util.email.provider import EmailProviderError
+    from src.workers.email_worker import EmailWorker
+
+    monkeypatch.setattr(db_email_templates, "get_active_template", lambda _: _dynamic_template_row())
+    reason = {"http_status": "422", "error_type": "validation_error", "error": "Invalid `from` field."}
+    fake = FakeEmailProvider()
+    fake.send = Mock(side_effect=EmailProviderError(
+        "rejected", metadata={"provider": "fake", **reason}, retryable=retryable, uncertain=uncertain,
+    ))
+    db = WorkerDbStub()
+    worker = EmailWorker(provider=fake, redis=fake_redis, db_module=db)
+
+    assert worker.process_message(_message(worker, variables={"notice": "test"})).status == status
+    assert db.finalized[-1]["error_code"] == code
+    assert db.finalized[-1]["response_metadata"]["provider_error"] == reason
+
+
 @pytest.mark.parametrize("ready,expected", [(True, 0), (False, 78), (None, 75)])
 def test_entrypoint_requires_current_mail_schema_before_first_claim(monkeypatch, ready, expected):
     from unittest.mock import Mock

@@ -435,30 +435,8 @@ class APIAuditMiddleware(BaseHTTPMiddleware):
         return b"".join(chunks) if size <= _MAX_AUDITED_ERROR_BODY_BYTES else None
 
     def _get_client_ip(self, request: Request) -> Optional[str]:
-        """
-        Extract client IP address from request.
-        
-        Args:
-            request: HTTP request
-            
-        Returns:
-            Client IP address or None
-        """
-        # Check for proxy headers first
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            # Take the first IP if multiple are present
-            return forwarded_for.split(",")[0].strip()
-        
-        real_ip = request.headers.get("x-real-ip")
-        if real_ip:
-            return real_ip
-        
-        # Fall back to direct client
-        if request.client:
-            return request.client.host
-        
-        return None
+        """The address the server resolved. Uvicorn applies `FORWARDED_ALLOW_IPS`; a raw header is the caller's."""
+        return request.client.host if request.client else None
 
     def _is_raw_body_audit_excluded(self, path: str) -> bool:
         """Return True for provider webhook/token paths where raw body is sensitive."""

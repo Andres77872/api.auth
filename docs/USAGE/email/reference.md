@@ -368,10 +368,14 @@ The API stores no raw event, signature, subject or recipient address in the rece
 | `EMAIL_PROVIDER_FAILED` | Known temporary rejection. Retry while the proof, attempt budget and retry window permit it. |
 | `EMAIL_PREPARATION_FAILED` / `EMAIL_PREFLIGHT_FAILED` | Retry authorization before contacting the provider |
 | `EMAIL_SUPPRESSION_UNAVAILABLE` | Postpone delivery pending an explicit suppression decision |
-| `EMAIL_PROVIDER_REJECTED` | `dead` after an explicit permanent rejection |
+| `EMAIL_PROVIDER_REJECTED` | `dead` after an explicit permanent rejection. See the provider's reason below. |
 | `EMAIL_DELIVERY_UNCERTAIN` | `processing` pending reconciliation, excluded from ordinary claims |
 | `EMAIL_RECONCILIATION_EXPIRED` | `dead` after the reconciliation deadline |
 | `EMAIL_NO_LONGER_ELIGIBLE` / `EMAIL_PROOF_CLOSED` | `cancelled` after eligibility or proof loss |
+
+When the provider refuses or fails a send, `email_delivery_attempts.response_metadata` keeps its
+reason under `provider_error`: `http_status`, `error_type` and `error`, the message without
+addresses, links or tokens. The worker logs the first two.
 
 ## Configuration
 
@@ -384,7 +388,7 @@ maintained template.
 | --- | --- | --- |
 | `EMAIL_DELIVERY_ENABLED` | `false` | Master switch. When false, rows stay queued and the worker sends nothing. |
 | `EMAIL_PROVIDER` | `fake` | `resend`, `mailpit` or `fake`. `fake` is ready only in a test runtime. |
-| `EMAIL_FROM_ADDRESS` | — | Sender; required for readiness |
+| `EMAIL_FROM_ADDRESS` | — | Sender: one mailbox, bare or `Name <addr>`. Required; a malformed value makes readiness `not_ready`. Quotes around the whole value are dropped. |
 | `EMAIL_REPLY_TO_ADDRESS` | — | Optional single mailbox, bare or `Name <addr>`. A malformed value makes readiness `not_ready`. |
 | `EMAIL_SENDER_DOMAIN_VERIFIED` | `false` | Must be `true` for `resend` when `APP_ENV` is `prod` or `production` |
 | `EMAIL_ALLOW_REAL_SEND_IN_TESTS` | `false` | Allows `resend` sends in a test runtime (provider smoke tests only) |
@@ -461,11 +465,12 @@ enforced by `POST /auth/login` and answer `429` with `Retry-After`.
 | Status | When |
 | --- | --- |
 | `disabled` | `EMAIL_DELIVERY_ENABLED` is false |
-| `not_ready` | A key listed in `missing[]` is absent or invalid: `EMAIL_FROM_ADDRESS`, a malformed `EMAIL_REPLY_TO_ADDRESS`; for `resend`, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` and (production) `EMAIL_SENDER_DOMAIN_VERIFIED`; for `mailpit`, host and port; `EMAIL_PROVIDER` when it is unknown, or `fake` outside a test runtime |
+| `not_ready` | A key listed in `missing[]` is absent or invalid: a missing or malformed `EMAIL_FROM_ADDRESS`, a malformed `EMAIL_REPLY_TO_ADDRESS`; for `resend`, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` and (production) `EMAIL_SENDER_DOMAIN_VERIFIED`; for `mailpit`, host and port; `EMAIL_PROVIDER` when it is unknown, or `fake` outside a test runtime |
 | `ready` | Everything required is present |
 
 Send-test and the worker require `ready`; with delivery enabled but not ready, the worker refuses
-to start.
+to start. In the Docker image that also stops the API, because the container exits when any of its
+processes does.
 
 ## Redis keys
 

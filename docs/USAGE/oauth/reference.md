@@ -432,9 +432,10 @@ Fixed windows in Redis, shared by every provider.
 | Subject collision | `OAUTH_SUB_COLLISION_RATE_LIMIT`, `OAUTH_SUB_COLLISION_RATE_WINDOW_SECONDS` | `10` per `300` s | Subject fingerprint and client IP (link to a taken identity) |
 | Unlink | `OAUTH_UNLINK_RATE_LIMIT`, `OAUTH_UNLINK_RATE_WINDOW_SECONDS` | `10` per `300` s | User and client IP |
 
-`init` and `providers` have no OAuth bucket. The client IP is the TCP peer unless
-`OAUTH_TRUSTED_PROXY_CIDRS` trusts it; behind a BFF every request shares the BFF's
-address.
+`init` and `providers` have no OAuth bucket. The client IP is the one Uvicorn resolves from
+`FORWARDED_ALLOW_IPS`; a BFF that is not listed there shares its address among all its users.
+With that variable set, leave `OAUTH_TRUSTED_PROXY_CIDRS` empty: it takes the first
+`X-Forwarded-For` entry, which a caller can choose.
 
 ## Redis keys
 

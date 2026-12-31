@@ -137,3 +137,35 @@ def test_resend_send_omits_reply_to_when_unset(monkeypatch):
     provider.send(_send_request())
 
     assert "reply_to" not in send_mock.call_args.kwargs["params"]
+
+
+def test_resend_rejection_keeps_the_provider_reason(monkeypatch, caplog):
+    """The answer Resend gave in production on 2026-12-31 to a quoted sender (AA-28)."""
+    from resend.exceptions import raise_for_code_and_type
+
+    import src.Util.email.resend_provider as resend_provider_module
+    from src.Util.email.provider import EmailProviderError
+
+    _, ResendProvider = _provider_types()
+    provider = ResendProvider(api_key="re_test", webhook_secret="whsec_test")
+    monkeypatch.setattr(
+        resend_provider_module.resend.Emails,
+        "send",
+        lambda **_: raise_for_code_and_type(
+            code=422,
+            error_type="validation_error",
+            message="Invalid `from` field. The email address needs to follow the "
+                    "`email@example.com` or `Name <email@example.com>` format.",
+        ),
+    )
+
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(EmailProviderError) as exc:
+        provider.send(_send_request())
+
+    assert (exc.value.retryable, exc.value.uncertain) == (False, False)
+    assert exc.value.metadata["http_status"] == "422"
+    assert exc.value.metadata["error_type"] == "validation_error"
+    assert exc.value.metadata["error"].startswith("Invalid `from` field.")
+    assert "@example.com" not in str(exc.value.metadata)
+    assert "http_status=422 error_type=validation_error" in caplog.text

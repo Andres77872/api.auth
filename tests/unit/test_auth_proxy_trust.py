@@ -4,6 +4,8 @@ import pytest
 from starlette.requests import Request
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from src.middleware.api_audit import APIAuditMiddleware
+from src.middleware.request_validation import RequestValidationMiddleware
 from src.Util.email.route_support import client_ip
 from src.Util.proxy_config import validate_forwarded_allow_ips
 
@@ -36,6 +38,9 @@ async def test_forwarded_identity_cannot_override_the_server_boundary(peer, trus
     async def app(scope, receive, send):
         request = Request(scope)
         assert client_ip(request) == expected_ip
+        # The audit log and the activity context record the address the limits count.
+        assert APIAuditMiddleware(app)._get_client_ip(request) == expected_ip
+        assert RequestValidationMiddleware(app)._get_client_ip(request) == expected_ip
         assert request.url.scheme == expected_scheme
 
     await ProxyHeadersMiddleware(app, trusted_hosts=validate_forwarded_allow_ips(trust))(scope, None, None)

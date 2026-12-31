@@ -49,6 +49,26 @@ async def test_audit_middleware_logs_protected_get_request(
 
 
 @pytest.mark.asyncio
+async def test_forwarding_headers_do_not_change_the_recorded_address(
+    client, fake_redis, patched_db_connection, patched_db_error_logger,
+    patched_cache_manager, patched_activity_logger, patched_audit_ids,
+):
+    """Any caller can send these headers. Only the server turns a trusted proxy's into the client."""
+    recorded = []
+    with patch("src.middleware.api_audit.APIAuditLogger.log_request",
+               side_effect=lambda **row: recorded.append(row["client_ip"])), \
+         patch("src.middleware.api_audit.APIAuditLogger.log_response"), \
+         patch("src.middleware.request_validation.set_request_context") as context:
+        for headers in ({}, {"X-Forwarded-For": "203.0.113.99", "X-Real-IP": "203.0.113.88"}):
+            await client.get("/users/profile", headers={"User-Agent": "audit-test", **headers})
+
+    peer = recorded[0]
+    assert peer not in {None, "203.0.113.99", "203.0.113.88"}
+    assert recorded == [peer, peer]
+    assert [call.kwargs["ip_address"] for call in context.call_args_list] == [peer, peer]
+
+
+@pytest.mark.asyncio
 async def test_audit_middleware_extracts_user_context(
     client, fake_redis, patched_db_connection, patched_db_error_logger,
     patched_cache_manager, patched_activity_logger, patched_audit_ids,

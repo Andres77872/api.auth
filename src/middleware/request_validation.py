@@ -135,30 +135,5 @@ class RequestValidationMiddleware(BaseHTTPMiddleware):
             clear_request_context()
     
     def _get_client_ip(self, request: Request) -> str:
-        """
-        Extract client IP address from request.
-        
-        Args:
-            request: HTTP request
-            
-        Returns:
-            Client IP address
-        """
-        # Check for X-Forwarded-For header (proxy/load balancer)
-        try:
-            forwarded_for = request.headers.get('x-forwarded-for')
-            if forwarded_for:
-                return forwarded_for.split(',')[0].strip()
-        except Exception:
-            pass
-        
-        # Check for X-Real-IP header
-        real_ip = request.headers.get('x-real-ip')
-        if real_ip:
-            return real_ip
-        
-        # Fall back to direct client
-        if request.client:
-            return request.client.host
-        
-        return 'localhost'
+        """The address the server resolved. Uvicorn applies `FORWARDED_ALLOW_IPS`; a raw header is the caller's."""
+        return request.client.host if request.client else 'localhost'

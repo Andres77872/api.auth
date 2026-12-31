@@ -133,7 +133,7 @@ Every read response carries `generated_at` (UTC, ISO 8601 with `Z`).
 | `response_body` | Redacted JSON error body for `4xx`/`5xx` responses up to 64 KiB; `null` for successes and other bodies |
 | `request_timestamp`, `response_timestamp` | Database time |
 | `duration_ms` | Milliseconds the middleware measured, with a monotonic clock, from just before the request row is written until the response is ready. `null` while the request is in progress, and for a row completed by older code during an upgrade. Older rows hold whole seconds ([troubleshooting](troubleshooting.md#durations-are-multiples-of-1000-ms)) |
-| `client_ip` | First `X-Forwarded-For` entry, then `X-Real-IP`, then the socket address |
+| `client_ip` | The address the server resolves: the socket peer, or the client a proxy listed in `FORWARDED_ALLOW_IPS` reports. Rows written before this rule may hold any `X-Forwarded-For` value the caller sent. |
 | `user_agent`, `referer` | Request headers |
 | `is_success` | `true` for 2xx and 3xx (the OAuth flows answer `303` and `307`); `false` for 4xx and 5xx; `null` while in progress |
 | `error_code`, `error_message` | `error.code` and `error.message` of a JSON error body; for an unhandled exception, the exception class name and message |

@@ -180,5 +180,41 @@ def test_malformed_reply_to_address_reports_not_ready(monkeypatch, value):
 def test_reply_to_address_rejects_header_injection():
     config = _config_module()
 
-    assert config.is_valid_reply_to_address("a@example.com\r\nBcc: attacker@example.com") is False
-    assert config.is_valid_reply_to_address("a@example.com\nX-Injected: 1") is False
+    assert config.is_valid_mailbox("a@example.com\r\nBcc: attacker@example.com") is False
+    assert config.is_valid_mailbox("a@example.com\nX-Injected: 1") is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "sender"),
+    [
+        # The value `docker --env-file` passed in production on 2026-12-31 (AA-28).
+        ('"Auth <no-reply@example.com>"', "Auth <no-reply@example.com>"),
+        ("'Auth <no-reply@example.com>'", "Auth <no-reply@example.com>"),
+        ("no-reply@example.com", "no-reply@example.com"),
+        ('"Doe, John" <john@example.com>', '"Doe, John" <john@example.com>'),
+    ],
+)
+def test_quotes_around_the_whole_sender_are_dropped(monkeypatch, raw, sender):
+    config = _config_module()
+
+    for key, item in _base_env(EMAIL_FROM_ADDRESS=raw).items():
+        monkeypatch.setenv(key, item)
+
+    loaded = config.load_email_config()
+
+    assert loaded.from_address == sender
+    assert config.validate_email_readiness(loaded).ready is True
+
+
+@pytest.mark.parametrize("value", ["Auth", "Auth no-reply@example.com", "Auth <no-reply@example.com", "no-reply@localhost"])
+def test_sender_outside_the_provider_format_reports_not_ready(monkeypatch, value):
+    """Resend accepts `email@example.com` or `Name <email@example.com>` and answers 422 otherwise."""
+    config = _config_module()
+
+    for key, item in _base_env(EMAIL_FROM_ADDRESS=value).items():
+        monkeypatch.setenv(key, item)
+
+    readiness = config.validate_email_readiness(config.load_email_config())
+
+    assert readiness.ready is False
+    assert readiness.missing == ["EMAIL_FROM_ADDRESS"]

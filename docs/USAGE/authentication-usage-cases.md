@@ -239,9 +239,9 @@ checking the password, once a bucket is full:
 
 The identifier is compared trimmed and lower-cased. A blocked attempt returns `429 INT_7005` with a
 `Retry-After` header and `error.details.retry_after_seconds`. Windows are fixed, so a successful
-login does not reset them. The client IP is the first `X-Forwarded-For` entry, then `X-Real-IP`,
-then the socket address; strip or overwrite those headers at your proxy. If Redis is unavailable,
-the check fails closed with `429` and `Retry-After: 1`.
+login does not reset them. The client IP is the address the server resolves: the socket peer, or the
+client a proxy listed in `FORWARDED_ALLOW_IPS` reports. If Redis is unavailable, the check fails
+closed with `429` and `Retry-After: 1`.
 
 ## Register
 

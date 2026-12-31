@@ -90,7 +90,8 @@ class ResendProvider:
         except Exception as exc:
             metadata = self._sanitize_exception_metadata(exc)
             status = str(getattr(exc, "code", ""))
-            logger.error("Resend email send failed")
+            logger.error("Resend email send failed http_status=%s error_type=%s",
+                         metadata.get("http_status"), metadata.get("error_type"))
             raise EmailProviderError(
                 "Resend provider send failed",
                 metadata=metadata,
@@ -128,10 +129,19 @@ class ResendProvider:
         return {"provider": self.provider_name, "status": "ready" if ready else "not_ready"}
 
     def _sanitize_exception_metadata(self, exc: Exception) -> dict[str, Any]:
-        sanitized = sanitize_email_log_value(str(exc))
-        if self.api_key:
-            sanitized = sanitized.replace(self.api_key, "[REDACTED]")
-        return {"provider": self.provider_name, "error": sanitized}
+        def clean(value: Any, length: int) -> str:
+            text = sanitize_email_log_value(str(value or ""))
+            if self.api_key:
+                text = text.replace(self.api_key, "[REDACTED]")
+            return " ".join(text.split())[:length]
+
+        metadata: dict[str, Any] = {"provider": self.provider_name, "error": clean(exc, 300)}
+        # Resend's HTTP status and error name. A failure before its answer has neither.
+        for key, value in (("http_status", getattr(exc, "code", None)),
+                           ("error_type", getattr(exc, "error_type", None))):
+            if value:
+                metadata[key] = clean(value, 64)
+        return metadata
 
 
 def verify_resend_webhook(raw_body: bytes, headers: Mapping[str, str]) -> list[dict[str, Any]]:

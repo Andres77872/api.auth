@@ -120,6 +120,19 @@ def _get(env: Mapping[str, str], key: str, default: str = "") -> str:
     return "" if value is None else str(value).strip()
 
 
+def _get_mailbox(env: Mapping[str, str], key: str) -> str:
+    """Read a mailbox, dropping quotes that enclose the whole value.
+
+    `docker --env-file` keeps them, while `env_loader` and systemd remove them. A quoted
+    display name (`"Doe, John" <a@b.co>`) does not end in a quote and stays as it is.
+    """
+
+    value = _get(env, key)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1].strip()
+    return value
+
+
 def _bool(value: str | bool | None, *, default: bool = False) -> bool:
     if value is None or value == "":
         return default
@@ -168,12 +181,14 @@ def _validate_payload_key(key: str) -> None:
         raise EmailConfigError(f"{EMAIL_PAYLOAD_KEY_ENV} must be a Fernet URL-safe base64 32-byte key") from exc
 
 
-def is_valid_reply_to_address(value: str | None) -> bool:
+def is_valid_mailbox(value: str | None) -> bool:
     """Accept exactly one mailbox, bare (`a@b.co`) or named (`Name <a@b.co>`)."""
 
     text = str(value or "")
     if not text or any(ord(char) < 32 or ord(char) == 127 for char in text):
         return False
+    if "<" in text and not text.endswith(">"):
+        return False  # getaddresses() repairs an unclosed address; providers reject it.
     parsed = [address for _name, address in getaddresses([text]) if address]
     if len(parsed) != 1:
         return False
@@ -232,8 +247,8 @@ def load_email_config(
         delivery_enabled=_bool(_get(values, EMAIL_DELIVERY_ENABLED_ENV), default=False),
         provider=provider,
         real_send_allowed=_bool(_get(values, EMAIL_ALLOW_REAL_SEND_IN_TESTS_ENV), default=False),
-        from_address=_get(values, EMAIL_FROM_ADDRESS_ENV),
-        reply_to_address=_get(values, EMAIL_REPLY_TO_ADDRESS_ENV) or None,
+        from_address=_get_mailbox(values, EMAIL_FROM_ADDRESS_ENV),
+        reply_to_address=_get_mailbox(values, EMAIL_REPLY_TO_ADDRESS_ENV) or None,
         sender_domain_verified=_bool(_get(values, EMAIL_SENDER_DOMAIN_VERIFIED_ENV), default=False),
         resend_api_key=_get(values, RESEND_API_KEY_ENV) or None,
         resend_webhook_secret=_get(values, RESEND_WEBHOOK_SECRET_ENV) or None,
@@ -272,10 +287,11 @@ def validate_email_readiness(config: EmailConfig) -> EmailReadiness:
         return EmailReadiness(ready=False, status="disabled", provider=config.provider)
 
     missing: list[str] = []
-    if not config.from_address:
+    # A provider rejects a malformed sender for good, so every message would die in the queue.
+    if not is_valid_mailbox(config.from_address):
         missing.append(EMAIL_FROM_ADDRESS_ENV)
     # Optional, but a malformed value must not reach a provider as a header.
-    if config.reply_to_address and not is_valid_reply_to_address(config.reply_to_address):
+    if config.reply_to_address and not is_valid_mailbox(config.reply_to_address):
         missing.append(EMAIL_REPLY_TO_ADDRESS_ENV)
 
     if config.provider == "resend":

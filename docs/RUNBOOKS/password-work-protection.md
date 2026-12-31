@@ -29,6 +29,27 @@ The ingress must replace untrusted incoming `X-Forwarded-For`, `X-Real-IP`, and
 `X-Forwarded-Proto` values, supplying the observed client address and external
 scheme. Keep API access behind that ingress. The auth limiter reads only the
 server-normalized client address; request headers cannot independently override it.
+The API audit log and the activity log record that same address.
+
+Uvicorn reads `X-Forwarded-For` from right to left and takes the first address it does
+not trust as the client. List every hop in front of the API:
+
+| Hop | Why |
+| --- | --- |
+| The reverse proxy, as the API sees it (`127.0.0.1` on the same host) | It is the peer of every public request. |
+| Backends that call the API for their users | They relay the user's address in `X-Forwarded-For`. |
+| Cloudflare, when it is in front | The proxy receives `client, Cloudflare node`. Without its networks, the node is taken for the client. |
+
+Cloudflare publishes its networks at `https://www.cloudflare.com/ips-v4`. It uses IPv6
+towards the origin only if the origin has an IPv6 address; without one, leave its IPv6
+networks out. Print the line for a proxy on the same host and a backend at `192.0.2.20`:
+
+```bash
+echo "FORWARDED_ALLOW_IPS=127.0.0.1,192.0.2.20,$(curl -s https://www.cloudflare.com/ips-v4 | paste -sd,)"
+```
+
+To check a deployment, send a request from two networks with a false `X-Forwarded-For`.
+The audit log must show the two real addresses.
 
 The Docker entrypoint validates configuration before launching sibling processes
 and passes explicit proxy flags to Uvicorn. For other launchers, export the value

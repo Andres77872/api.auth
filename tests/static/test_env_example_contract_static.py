@@ -190,6 +190,17 @@ def test_every_active_env_example_value_parses_verbatim():
     assert hazards == []
 
 
+def test_no_active_env_example_value_is_quoted():
+    """`docker --env-file` passes quotes as part of the value; `env_loader` drops them."""
+    quoted = [
+        f"{line_number}: {key}"
+        for line_number, key, raw_value in _active_entries()
+        if raw_value.strip()[:1] in {"'", '"'}
+    ]
+
+    assert quoted == []
+
+
 def test_google_endpoint_overrides_are_never_active_placeholders():
     """Active placeholders override the working built-in defaults and break sign-in."""
     active = {key: raw_value.strip() for _, key, raw_value in _active_entries()}
