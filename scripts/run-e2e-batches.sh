@@ -22,99 +22,24 @@ PYTEST_PLUGIN_ARGS=(
 # allocator arenas or numerical-library thread pools reserving unused memory.
 export MALLOC_ARENA_MAX=2 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
-validate_skip_report() {
-  python - "$1" "$2" <<'PY'
-import os
+validate_report() {
+  python - "$1" <<'PYTHON'
 import sys
 import xml.etree.ElementTree as ET
-from collections import Counter
-from pathlib import Path
 
-
-report_path = Path(sys.argv[1])
-target = sys.argv[2]
-
-
-def env_truthy(name):
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def normalized_reason(value):
-    reason = str(value or "").strip()
-    if reason.startswith("Skipped: "):
-        reason = reason[len("Skipped: "):]
-    return reason
-
-
-optional_specs = {
-    "tests/e2e/test_patreon_link_mailpit.py": (
-        "RUN_PATREON_LOCAL_E2E",
-        "test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session",
-        "optional Patreon local E2E disabled; set RUN_PATREON_LOCAL_E2E=1 to run",
-    ),
-    "tests/e2e/test_patreon_live_opt_in.py": (
-        "RUN_PATREON_E2E",
-        "test_live_patreon_manual_resync_and_s2s_read_are_opt_in_only",
-        "live Patreon smoke disabled; set RUN_PATREON_E2E=1 to run",
-    ),
-    "tests/e2e/test_stripe_live_opt_in.py": (
-        "RUN_STRIPE_E2E",
-        "test_live_stripe_checkout_and_portal_are_explicit_opt_in_only",
-        "live Stripe smoke disabled; set RUN_STRIPE_E2E=true to run",
-    ),
-}
-
-expected = []
-spec = optional_specs.get(target)
-if spec is not None and not env_truthy(spec[0]):
-    expected.append((spec[1], spec[2]))
-
-try:
-    root = ET.parse(report_path).getroot()
-except (OSError, ET.ParseError) as exc:
-    print(f"invalid JUnit report {report_path}: {exc}")
-    raise SystemExit(2)
-
-actual = []
-case_count = 0
-result_errors = []
-for testcase in root.iter("testcase"):
-    case_count += 1
-    if testcase.find("failure") is not None or testcase.find("error") is not None:
-        result_errors.append(str(testcase.get("name") or ""))
-    skipped = testcase.find("skipped")
-    if skipped is None:
-        continue
-    actual.append(
-        (
-            str(testcase.get("name") or ""),
-            normalized_reason(skipped.get("message") or skipped.text),
-        )
-    )
-
-if result_errors:
-    print(f"JUnit report contains failed/error cases despite a successful pytest status: {result_errors}")
-    raise SystemExit(4)
-
-expected_counter = Counter(expected)
-actual_counter = Counter(actual)
-if actual_counter != expected_counter:
-    missing = list((expected_counter - actual_counter).elements())
-    unexpected = list((actual_counter - expected_counter).elements())
-    if missing:
-        print(f"missing expected skips: {missing}")
-    if unexpected:
-        print(f"unexpected skips or reasons: {unexpected}")
-    raise SystemExit(3)
-
-description = "none"
-if actual:
-    description = "; ".join(f"{name}: {reason}" for name, reason in actual)
-print(f"{case_count}|{len(actual)}|{description.replace('|', '/')}")
-PY
+cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+if not cases:
+    sys.exit("empty JUnit report")
+for case in cases:
+    for state in ("skipped", "failure", "error"):
+        if case.find(state) is not None:
+            sys.exit(f"unexpected {state}: {case.get('name')}")
+print(len(cases))
+PYTHON
 }
 
 write_totals() {
+  printf 'application_tests=%s\nreal_db_tests=%s\n' "${application_tests}" "${real_db_tests}"
   printf 'expected_batches=%s\nexpected_completed_batches=%s\nexpected_filtered_batches=%s\ncompleted_batches=%s\nfiltered_batches=%s\nexecuted_tests=%s\nexpected_skip_batches=%s\nexpected_skipped_tests=%s\nfailed_batches=%s\ncoverage_status=%s\ncertification_status=%s\ncoverage_data_sha256=%s\nsource_fingerprint_end=%s\nsource_stable=%s\nruntime_dependency_fingerprint_end=%s\nruntime_stable=%s\npytest_mem_limit_mb=%s\npytest_timeout_seconds=%s\nbatch_timeout_seconds=%s\ncoverage_timeout_seconds=%s\n' \
     "${expected_batches}" "${expected_completed_batches}" "${expected_filtered_batches}" \
     "${completed_batches}" "${filtered_batches}" "${executed_tests}" \
@@ -147,6 +72,8 @@ run_coverage() {
 }
 
 failed_batches=0
+application_tests=0
+real_db_tests=0
 completed_batches=0
 filtered_batches=0
 executed_tests=0
@@ -193,14 +120,18 @@ if [[ "$#" -gt 0 && "${1}" == "--target" ]]; then
   fi
   pytest_args=("$@")
 elif [[ "$#" -eq 0 ]]; then
+  selection_scope="application"
+elif [[ "$#" -eq 1 && "$1" == "--real-db" ]]; then
+  selection_scope="real_db"
+elif [[ "$#" -eq 1 && "$1" == "--all" ]]; then
   selection_scope="full"
-  if [[ -n "${PYTEST_ADDOPTS:-}" ]]; then
-    printf 'run-e2e-batches: PYTEST_ADDOPTS must be empty for a certified full run\n' >&2
-    exit 2
-  fi
-  pytest_args=()
 else
   printf 'run-e2e-batches: full runs accept no pytest arguments; use --target tests/... -- <pytest args>\n' >&2
+  exit 2
+fi
+
+if [[ "${selection_scope}" != "target" && -n "${PYTEST_ADDOPTS:-}" ]]; then
+  printf 'run-e2e-batches: PYTEST_ADDOPTS must be empty for a certified full run\n' >&2
   exit 2
 fi
 
@@ -229,8 +160,9 @@ fi
 
 if [[ "${selection_scope}" == "target" ]]; then
   targets=("${requested_target}")
-else
-  if [[ ! -d tests/e2e || ! -d tests/integration ]]; then
+fi
+if [[ "${selection_scope}" == "application" || "${selection_scope}" == "full" ]]; then
+  if [[ ! -d tests/e2e ]]; then
     printf 'run-e2e-batches: required test directories are missing\n' >&2
     exit 2
   fi
@@ -241,9 +173,13 @@ else
       "${e2e_discovery_status}" >&2
     exit 2
   fi
-  if [[ -n "${e2e_discovery}" ]]; then
-    mapfile -t targets <<< "${e2e_discovery}"
+  if [[ -z "${e2e_discovery}" ]]; then
+    printf 'run-e2e-batches: empty application suite\n' >&2
+    exit 2
   fi
+  mapfile -t targets <<< "${e2e_discovery}"
+fi
+if [[ "${selection_scope}" == "real_db" || "${selection_scope}" == "full" ]]; then
   real_db_discovery="$(
     env -u PYTHONPATH -u PYTEST_PLUGINS \
       PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
@@ -255,10 +191,12 @@ else
       "${discovery_status}" >&2
     exit 2
   fi
-  if [[ -n "${real_db_discovery}" ]]; then
-    mapfile -t real_db_targets <<< "${real_db_discovery}"
-    targets+=("${real_db_targets[@]}")
+  if [[ -z "${real_db_discovery}" ]]; then
+    printf 'run-e2e-batches: empty real_db suite\n' >&2
+    exit 2
   fi
+  mapfile -t real_db_targets <<< "${real_db_discovery}"
+  targets+=("${real_db_targets[@]}")
 fi
 
 if [[ "${#targets[@]}" -eq 0 ]]; then
@@ -330,6 +268,9 @@ if [[ "${coverage_erase_status}" -ne 0 ]]; then
   exit 1
 fi
 
+# The bootstrap script creates one root in this disposable database. Each
+# application file starts a new API process and signs in with the same password.
+root_password="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" || exit 2
 batch_number=0
 
 for target in "${targets[@]}"; do
@@ -341,15 +282,14 @@ for target in "${targets[@]}"; do
   fi
 
   marker_args=()
-  if [[ "${target}" == tests/integration/* ]]; then
+  unset E2E_ROOT_PASSWORD
+  app_env=()
+  if [[ "${target}" == tests/e2e/* ]]; then
+    export E2E_ROOT_PASSWORD="${root_password}"
+    origin=https://127.0.0.1:9443
+    app_env=(PUBLIC_API_BASE_URL="${origin}" ALLOWED_ORIGINS="${origin}" AUTH_EMAIL_PUBLIC_BASE_URL="${origin}")
+  elif [[ "${target}" == tests/integration/* ]]; then
     marker_args=(-m real_db)
-  fi
-  # Keep the host PYTHONPATH unset. Only the SDK round-trip needs the
-  # package mounted read-only by run-e2e.sh.
-  sdk_args=()
-  if [[ "${target}" == tests/integration/test_billing_scope_real_db.py \
-        && -f /opt/test-sdk/magic_auth_client/__init__.py ]]; then
-    sdk_args=(-o pythonpath=/opt/test-sdk)
   fi
   batch_report="$(printf '%s/junit.%04d.xml' "${ARTIFACT_DIR}" "${batch_number}")"
   if ! : > "${batch_report}"; then
@@ -361,10 +301,9 @@ for target in "${targets[@]}"; do
 
   printf '\nBATCH %s\n' "${target}" | tee -a "${RUN_LOG}"
   timeout --signal=TERM --kill-after=15s "${BATCH_TIMEOUT_SECONDS}" \
-    python -m pytest \
+    env "${app_env[@]}" python -m pytest \
       "${target}" \
       "${marker_args[@]}" \
-      "${sdk_args[@]}" \
       -o addopts= \
       "${PYTEST_PLUGIN_ARGS[@]}" \
       --strict-markers \
@@ -381,32 +320,19 @@ for target in "${targets[@]}"; do
   batch_status="${PIPESTATUS[0]}"
 
   if [[ "${batch_status}" -eq 0 ]]; then
-    skip_policy_output="$(validate_skip_report "${batch_report}" "${target}" 2>&1)"
-    skip_policy_status=$?
-    printf 'SKIP_POLICY %s %s\n' "${target}" "${skip_policy_output}" | tee -a "${RUN_LOG}"
-    if [[ "${skip_policy_status}" -ne 0 ]]; then
-      printf 'FAIL(SKIP_POLICY) %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
+    if ! case_count="$(validate_report "${batch_report}" 2>>"${RUN_LOG}")"; then
+      printf 'FAIL(JUNIT_POLICY) %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
       failed_batches=$((failed_batches + 1))
       continue
     fi
-
-    IFS='|' read -r case_count skip_count skip_description <<< "${skip_policy_output}"
-    if [[ ! "${case_count}" =~ ^[0-9]+$ || ! "${skip_count}" =~ ^[0-9]+$ ]]; then
-      printf 'FAIL(SKIP_POLICY_OUTPUT) %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
-      failed_batches=$((failed_batches + 1))
-      continue
-    fi
-
     completed_batches=$((completed_batches + 1))
     executed_tests=$((executed_tests + case_count))
-    if [[ "${skip_count}" -gt 0 ]]; then
-      printf 'EXPECTED_SKIP(%s) %s\n' "${skip_count}" "${target}" | tee -a "${SUMMARY_FILE}"
-      expected_skip_batches=$((expected_skip_batches + 1))
-      expected_skipped_tests=$((expected_skipped_tests + skip_count))
-    else
-      printf 'PASS %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
-    fi
-  elif [[ "${batch_status}" -eq 5 && "${selection_scope}" != "full" && "${#pytest_args[@]}" -gt 0 ]]; then
+    case "${target}" in
+      tests/e2e/*) application_tests=$((application_tests + case_count)) ;;
+      tests/integration/*) real_db_tests=$((real_db_tests + case_count)) ;;
+    esac
+    printf 'PASS %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
+  elif [[ "${batch_status}" -eq 5 && "${selection_scope}" == "target" && "${#pytest_args[@]}" -gt 0 ]]; then
     printf 'FILTERED %s\n' "${target}" | tee -a "${SUMMARY_FILE}"
     filtered_batches=$((filtered_batches + 1))
   else
@@ -436,7 +362,7 @@ else
   coverage_status=1
 fi
 
-if [[ "${selection_scope}" == "full" ]]; then
+if [[ "${selection_scope}" != "target" ]]; then
   if [[ "${completed_batches}" -ne "${expected_batches}" || "${filtered_batches}" -ne 0 || "${executed_tests}" -eq 0 ]]; then
     printf 'FAIL(FULL_CERTIFICATION) expected=%s completed=%s filtered=%s executed_tests=%s\n' \
       "${expected_batches}" "${completed_batches}" "${filtered_batches}" "${executed_tests}" \

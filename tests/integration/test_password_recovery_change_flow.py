@@ -1,10 +1,8 @@
-"""RED high-fidelity chain proof for authenticated password change.
-
-Trace: `.dev/sdd/changes/password-recovery-email-validation/tasks.md` task 1.9.
-"""
+"""Password changes and recovery with isolated credentials and sessions."""
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -12,11 +10,57 @@ import pytest
 
 from src.Util.auth_cleanup import _sweep_user
 from src.Util.auth_lifecycle import session_binding
-from tests.e2e.conftest import create_e2e_session
 
 
 OLD_PASSWORD = "old-e2e-contract-candidate-2026"
 NEW_PASSWORD = "new e2e contract passphrase"
+
+
+def create_e2e_session(fake_redis, token: str, user_type="consumer",
+                       permissions=None, project_hash="prj-e2e-001",
+                       user_id="1", user_hash=None, family_id=None):
+    """Create a session in fakeredis for E2E tests."""
+    user_hash = user_hash or f"usr-e2e-{user_type}"
+    family_id = family_id or f"family-{token}"
+    payload = {
+        "session_id": 99999,
+        "auth_generation": 1,
+        "access_jti": token,
+        "jti": token,
+        "family_id": family_id,
+        "user_hash": user_hash,
+        "user_id": user_id,
+        "user_type": user_type,
+        "scope": "project",
+        "collection": project_hash,
+        "project_hash": project_hash,
+        "project_name": "E2E Test Project",
+        "project_id": "1",
+        "permissions": permissions or [],
+        "groups": [],
+        "access_token": token,
+        "session_length": 259200,
+    }
+    fake_redis.set(f"session:{token}", json.dumps(payload), ex=259200)
+    fake_redis.sadd(f"user_sessions:{user_id}", token)
+    fake_redis.expire(f"user_sessions:{user_id}", 259200)
+    fake_redis.sadd(f"user_refresh_families:{user_id}", family_id)
+    fake_redis.expire(f"user_refresh_families:{user_id}", 259200)
+    fake_redis.set(
+        f"refresh_family:{family_id}",
+        json.dumps({
+            "family_id": family_id,
+            "session_id": 99999,
+            "auth_generation": 1,
+            "user_id": user_id,
+            "user_hash": user_hash,
+            "status": "active",
+            "current_access_jti": token,
+            "refresh_ttl_seconds": 259200,
+        }),
+        ex=259200,
+    )
+    return token
 
 
 def _user(username="e2e-change-user"):

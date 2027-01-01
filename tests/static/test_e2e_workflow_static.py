@@ -50,6 +50,7 @@ def test_compose_is_project_scoped_and_does_not_publish_test_ports():
     assert "container_name:" not in compose
     assert "\n    ports:" not in compose
     assert "mysql-e2e-data:/var/lib/mysql" in compose
+    assert "networks:\n  default:\n    internal: true" in compose
 
 
 def test_e2e_images_are_explicitly_version_pinned():
@@ -77,6 +78,9 @@ def test_container_environment_cannot_silently_skip_required_infrastructure():
     assert 'E2E_USE_COMPOSE_MAILPIT: "true"' in runner
     assert 'RUN_PATREON_E2E: "false"' in runner
     assert 'RUN_STRIPE_E2E: "false"' in runner
+    assert 'GOOGLE_OAUTH_ENABLED: "false"' in runner
+    assert "EMAIL_PROVIDER: mailpit" in runner
+    assert 'EMAIL_ALLOW_REAL_SEND_IN_TESTS: "false"' in runner
 
 
 def test_wrapper_always_tears_down_volumes_and_runs_one_shot_runner():
@@ -166,7 +170,7 @@ def test_e2e_full_certification_cannot_be_filtered_by_args_or_environment():
 
     assert 'elif [[ "$#" -eq 0 ]]; then' in script
     assert 'selection_scope="filtered"' not in script
-    assert '"${selection_scope}" != "full"' in script
+    assert '"${selection_scope}" != "target"' in script
     assert "unset PYTEST_ADDOPTS" in script
     assert "-o addopts=" in script
     assert "FAIL(FULL_CERTIFICATION)" in script
@@ -175,40 +179,31 @@ def test_e2e_full_certification_cannot_be_filtered_by_args_or_environment():
     assert "full runs accept no pytest arguments" in script
 
 
-def test_e2e_batch_runner_enforces_fresh_junit_skip_allowlist():
+def test_e2e_batch_runner_requires_fresh_junit_without_skips():
     script = BATCH_RUNNER_PATH.read_text(encoding="utf-8")
 
-    assert "validate_skip_report" in script
+    assert "validate_report" in script
     assert 'batch_report="$(printf \'%s/junit.%04d.xml\'' in script
     assert 'if ! : > "${batch_report}"' in script
     assert '--junitxml="${batch_report}"' in script
-    assert "actual_counter != expected_counter" in script
-    assert "missing expected skips:" in script
-    assert "unexpected skips or reasons:" in script
-    assert "EXPECTED_SKIP(%s)" in script
+    assert '("skipped", "failure", "error")' in script
+    assert 'empty JUnit report' in script
     assert "expected_skip_batches=%s" in script
     assert "expected_skipped_tests=%s" in script
-
-    for flag, target in (
-        ("RUN_PATREON_LOCAL_E2E", "tests/e2e/test_patreon_link_mailpit.py"),
-        ("RUN_PATREON_E2E", "tests/e2e/test_patreon_live_opt_in.py"),
-        ("RUN_STRIPE_E2E", "tests/e2e/test_stripe_live_opt_in.py"),
-    ):
-        assert flag in script
-        assert target in script
+    assert "tests/providers/" not in script
 
 
 def test_optional_provider_tests_skip_only_when_safely_disabled():
-    patreon_local = (ROOT / "tests/e2e/test_patreon_link_mailpit.py").read_text(encoding="utf-8")
-    patreon_live = (ROOT / "tests/e2e/test_patreon_live_opt_in.py").read_text(encoding="utf-8")
-    stripe_live = (ROOT / "tests/e2e/test_stripe_live_opt_in.py").read_text(encoding="utf-8")
+    patreon_local = (ROOT / "tests/providers/test_patreon_link_mailpit.py").read_text(encoding="utf-8")
+    patreon_live = (ROOT / "tests/providers/test_patreon_live_opt_in.py").read_text(encoding="utf-8")
+    stripe_live = (ROOT / "tests/providers/test_stripe_live_opt_in.py").read_text(encoding="utf-8")
 
     helper = patreon_local[
         patreon_local.index("def _mailpit_server()"):
         patreon_local.index("\n\nclass _FakePatreonAPIHandler")
     ]
     assert "pytest.skip" not in helper
-    assert "optional Patreon local E2E disabled" in patreon_local
+    assert "optional Patreon local integration disabled" in patreon_local
 
     for source, provider in ((patreon_live, "Patreon"), (stripe_live, "Stripe")):
         assert "@pytest.mark.live_provider" in source

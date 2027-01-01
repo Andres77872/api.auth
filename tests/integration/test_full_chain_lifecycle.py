@@ -1,16 +1,4 @@
-"""
-Slice 26 (Strategy Slice 10) — Registration → Login → Access with real MySQL + live Redis
-
-The GOLD STANDARD test. Full HTTP flow: register user (via API) → login (via API) →
-verify accessible_projects contains the expected project. Uses real MySQL + live Redis.
-
-This test patches the DB connection to point to the test MySQL (port 3307) and
-patches the Redis client to point to the test Redis (port 6380) since the
-app's .env points to port 3306/6379.
-
-Proof layer: Layer 5 (full E2E with Docker — MySQL + Redis)
-Trace: explore.md Gap 2, Gap 5, RISK 1 (CRITICAL)
-"""
+"""In-process registration and login with MySQL, Redis and isolated loggers."""
 
 import json
 import secrets

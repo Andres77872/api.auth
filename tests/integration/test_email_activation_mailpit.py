@@ -1,7 +1,4 @@
-"""RED Mailpit proof for the full email activation chain.
-
-Trace: `.dev/sdd/changes/email-activation/tasks.md` task 1.10.
-"""
+"""Email activation with simulated registration and persistence."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Optional local E2E test for Patreon link email-loop delivery.
+"""Optional local integration for Patreon account linking.
 
 Trace: `.dev/sdd/changes/patreon-account-link/tasks.md` task `1.13`.
 
@@ -47,11 +47,6 @@ FORBIDDEN_RESPONSE_FIELDS = {
 }
 
 
-def _require_local_e2e_enabled() -> None:
-    if os.environ.get(LOCAL_E2E_FLAG, "").strip().lower() not in {"1", "true", "yes", "on"}:
-        pytest.skip(f"optional Patreon local E2E disabled; set {LOCAL_E2E_FLAG}=1 to run")
-
-
 def _member_payload() -> dict[str, Any]:
     return json.loads((FIXTURE_ROOT / "members" / "mismatched_email_member.json").read_text(encoding="utf-8"))
 
@@ -59,7 +54,7 @@ def _member_payload() -> dict[str, Any]:
 def _mailpit_server():
     # Once the operator explicitly opts in, harness defects are test failures.
     # Only the disabled flag above is allowed to turn this test into a skip.
-    module = import_module("tests.e2e.test_email_activation_mailpit")
+    module = import_module("tests.integration.test_email_activation_mailpit")
     return module.mailpit_server()
 
 
@@ -162,8 +157,11 @@ def _extract_proof_token(message: dict[str, Any]) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.real_db
+@pytest.mark.skipif(
+    os.environ.get(LOCAL_E2E_FLAG, "").strip().lower() not in {"1", "true", "yes", "on"},
+    reason="optional Patreon local integration disabled; set RUN_PATREON_LOCAL_E2E=1 to run",
+)
 async def test_fake_patreon_api_mailpit_proof_loop_never_issues_local_session(client, real_db_conn, monkeypatch, request):
-    _require_local_e2e_enabled()
 
     from src.Util.auth_lifecycle import issue_project_token_pair
     from src.Util.db_config import CONNECTION_CONFIG, REDIS_CONFIG

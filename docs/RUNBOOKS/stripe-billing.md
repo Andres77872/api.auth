@@ -330,7 +330,7 @@ Required gates:
 Suggested command when approved:
 
 ```bash
-RUN_STRIPE_E2E=true ./.venv/bin/python -m pytest tests/e2e/test_stripe_live_opt_in.py -q
+RUN_STRIPE_E2E=true ./.venv/bin/python -m pytest tests/providers/test_stripe_live_opt_in.py -q
 ```
 
 Keep the default `RUN_STRIPE_E2E=false` outside deliberate smoke windows.

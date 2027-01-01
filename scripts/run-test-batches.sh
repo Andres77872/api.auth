@@ -24,6 +24,12 @@ PYTEST_PLUGIN_ARGS=(
 )
 
 declare -A REAL_DB_ONLY_TARGETS=(
+  ["tests/integration/test_api_key_admin_scope.py"]=1
+  ["tests/integration/test_api_key_lifecycle.py"]=1
+  ["tests/integration/test_full_chain_lifecycle.py"]=1
+  ["tests/integration/test_mcp_access_logger.py"]=1
+  ["tests/integration/test_patreon_operations.py"]=1
+  ["tests/integration/test_patreon_projects.py"]=1
   ["tests/integration/test_admin_group_scope_real_db.py"]=1
   ["tests/integration/test_admin_scope_boundaries_real_db.py"]=1
   ["tests/integration/test_admin_visibility_real_db.py"]=1

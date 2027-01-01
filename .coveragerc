@@ -1,0 +1,22 @@
+[run]
+branch = True
+source =
+    src
+relative_files = True
+
+[report]
+precision = 2
+show_missing = True
+skip_covered = False
+exclude_also =
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:
+
+[html]
+directory = test-results/coverage/html
+
+[xml]
+output = test-results/coverage/coverage.xml
+
+[json]
+output = test-results/coverage/coverage.json

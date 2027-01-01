@@ -346,41 +346,37 @@ non-`real_db` files fail closed. A repository-wide workflow lock prevents
 overlapping host, Docker, or coverage-merge runs from defeating the memory limit
 or replacing one another's artifacts.
 
-For isolated e2e tests with MySQL, Redis, and Mailpit:
+Run [application journeys](docs/311226_pruebas_e2e_api_auth/README.md) with Docker and an explicit `.env.test`.
 
 ```bash
+# Application E2E only
 bash scripts/run-e2e.sh
+
+# One journey on the same disposable stack
+bash scripts/run-e2e.sh --target tests/e2e/test_sessions.py -- -k test_register_login_refresh_logout
+
+# Integration tests marked real_db only
+bash scripts/run-e2e.sh --real-db
+
+# Application E2E and real_db integrations, required for combined coverage
+bash scripts/run-e2e.sh --all
 ```
 
-`scripts/run-e2e.sh` requires `.env.test` and Docker access. The full billing
-round trip also needs the Python client SDK. The runner mounts the package
-read-only from `../magic_auth_client/src` when available. Set
-`E2E_MAGIC_AUTH_CLIENT_SRC` to the directory containing the `magic_auth_client`
-package for a different checkout. This mount only applies to the test runner.
-The script uses
-[docker-compose.test.yml](docker-compose.test.yml), not a production compose
-file. Every invocation:
+The [test stack](docker-compose.test.yml) creates a fresh MySQL volume and runs
+Redis and Mailpit on an internal Docker network. Each application file starts
+Uvicorn with HTTPS on loopback. The first root account uses the installation
+bootstrap. Clients sign in with separate cookie jars or use the SDK installed
+in the image. The email worker sends to Mailpit and the tests consume the
+actual links. Live delivery, third-party sign-in, payments and synchronization
+are outside this suite.
 
-- removes the previous test project and database volume;
-- builds the test image before starting services;
-- starts resource-limited MySQL, Redis, and Mailpit containers;
-- runs each E2E file and each `real_db` integration file serially in one
-  disposable runner container;
-- writes cumulative branch-coverage reports under `test-results/e2e/`; and
-- removes containers, networks, and volumes on both success and failure,
-  propagating a teardown failure even when the tests themselves passed.
-
-For a focused workflow check against the same fresh Docker stack:
-
-```bash
-bash scripts/run-e2e.sh \
-  --target tests/e2e/test_full_chain_lifecycle.py \
-  -- -k test_full_register_login_access_chain_live_redis
-```
-
-The official Docker run disables all live Patreon and Stripe flags. External
-provider smoke tests remain explicit manual opt-ins and are not part of the
-routine E2E gate.
+The integration layer contains SQL checks and isolated scenarios, including
+those with simulated dependencies. Optional provider checks live under
+`tests/providers/` and require explicit opt-in. They are excluded from all
+three Docker selections. The runner processes files serially and rejects
+skips, empty reports and teardown failures. It removes the disposable stack
+even on failure. Each run replaces `test-results/e2e/` reports, including
+`summary.txt`, `pytest.log`, JUnit XML, and branch coverage in JSON, XML and HTML.
 
 A certifiable full host or E2E run accepts no pytest filters from
 `PYTEST_ADDOPTS`; focused E2E filters must use the explicit `--target ... --`
@@ -393,8 +389,8 @@ of the installed exact dependency versions, plus the SHA-256 of its raw coverage
 database. The Docker result also records the resolved image IDs for the runner,
 MySQL, Redis, and Mailpit.
 
-After both complete full runs succeed against the same source state, combine
-their branch data without deleting either input:
+After `bash scripts/run-test-batches.sh` and `bash scripts/run-e2e.sh --all`
+succeed against the same source state, combine their branch coverage with
 
 ```bash
 bash scripts/combine-test-coverage.sh

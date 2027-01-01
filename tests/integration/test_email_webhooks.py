@@ -1,7 +1,4 @@
-"""RED e2e-style webhook contract tests for provider callbacks.
-
-Trace: `.dev/sdd/changes/email-activation/tasks.md` task 1.9.
-"""
+"""Resend callback contracts with simulated signature verification and persistence."""
 
 from __future__ import annotations
 

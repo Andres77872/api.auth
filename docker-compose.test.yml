@@ -13,7 +13,11 @@ services:
     memswap_limit: ${E2E_MYSQL_MEMORY_LIMIT:-1g}
     cpus: ${E2E_MYSQL_CPU_LIMIT:-2.0}
     pids_limit: 256
+    # Release per-connection buffers between batches and bound caches on the
+    # disposable server. Keep performance_schema enabled for real_db tests.
+    command: ["--thread-cache-size=0", "--table-open-cache=512", "--innodb-buffer-pool-size=64M"]
     environment:
+      MALLOC_ARENA_MAX: "2"
       MYSQL_ROOT_PASSWORD: test_root
       MYSQL_DATABASE: magic_auth
       MYSQL_USER: test_user
@@ -115,6 +119,9 @@ services:
     env_file:
       - .env.test
     environment:
+      APP_ENV: test
+      GOOGLE_OAUTH_ENABLED: "false"
+      OAUTH_ENABLED: "false"
       DB_HOST: mysql-test
       DB_PORT: "3306"
       REDIS_HOST: redis-test
@@ -168,3 +175,8 @@ services:
 
 volumes:
   mysql-e2e-data:
+
+# Application tests can reach their services, never public providers or the LAN.
+networks:
+  default:
+    internal: true

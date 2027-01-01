@@ -310,7 +310,7 @@ def integration_env(
 
 @pytest.fixture
 def e2e_env(integration_env):
-    """Compatibility alias for ASGI lifecycle tests mirrored from tests/e2e."""
+    """Compatibility alias for the older ASGI lifecycle integrations."""
     return integration_env
 
 

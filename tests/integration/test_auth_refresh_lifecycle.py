@@ -1,7 +1,4 @@
-"""High-fidelity auth refresh lifecycle contract test.
-
-This is intentionally RED before the true refresh-family implementation exists.
-"""
+"""Token rotation and replay handling with an isolated Redis double."""
 
 import json
 from datetime import datetime, timedelta, timezone

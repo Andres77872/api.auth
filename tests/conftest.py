@@ -373,7 +373,7 @@ def _per_test_timeout():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _cheap_argon2_for_tests():
+def _cheap_argon2_for_tests(request):
     """Run Argon2id at a throwaway cost for the whole session.
 
     Production is tuned to 64 MiB per hash.  The suite hashes and verifies on every
@@ -382,6 +382,10 @@ def _cheap_argon2_for_tests():
     64 MiB spike and ~100 ms of CPU per request.  The code path under test is
     identical; only the work factor changes.
     """
+    if any(item.get_closest_marker("e2e") for item in request.session.items):
+        # The isolated HTTPS application uses its normal password work factor.
+        yield
+        return
     from argon2 import PasswordHasher
 
     import src.Util.db.db_users as db_users

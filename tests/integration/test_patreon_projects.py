@@ -25,7 +25,7 @@ from src.Util.db_config import CONNECTION_CONFIG, REDIS_CONFIG
 from src.Util.patreon import sync
 from src.workers.email_worker import EmailWorker
 from src.workers.patreon_sync_worker import PatreonSyncWorker
-from tests.e2e import test_patreon_link_mailpit as mail
+from tests.providers import test_patreon_link_mailpit as mail
 from tests.integration.conftest import RealDBFactory
 
 pytestmark = [pytest.mark.real_db, pytest.mark.asyncio]

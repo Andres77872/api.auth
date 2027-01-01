@@ -63,7 +63,8 @@ def test_e2e_full_pytest_args_are_rejected_before_artifacts_are_touched(tmp_path
     assert summary.read_text(encoding="utf-8") == "sentinel\n"
 
 
-def test_e2e_full_pytest_addopts_are_rejected_before_artifacts_are_touched(tmp_path):
+@pytest.mark.parametrize("selection", [[], ["--real-db"], ["--all"]])
+def test_e2e_full_pytest_addopts_are_rejected_before_artifacts_are_touched(tmp_path, selection):
     artifact_dir = tmp_path / "e2e"
     artifact_dir.mkdir()
     summary = artifact_dir / "summary.txt"
@@ -72,7 +73,7 @@ def test_e2e_full_pytest_addopts_are_rejected_before_artifacts_are_touched(tmp_p
     env["E2E_ARTIFACT_DIR"] = str(artifact_dir)
     env["PYTEST_ADDOPTS"] = "-k no_such_test"
 
-    completed = _run(["bash", str(E2E_BATCH_RUNNER)], env=env)
+    completed = _run(["bash", str(E2E_BATCH_RUNNER), *selection], env=env)
 
     assert completed.returncode == 2
     assert "PYTEST_ADDOPTS must be empty" in completed.stderr

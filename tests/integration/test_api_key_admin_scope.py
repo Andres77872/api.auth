@@ -1,15 +1,4 @@
-"""
-Slice 26 — Admin Scope Enforcement E2E with real MySQL + live Redis
-
-Tests admin API key management scope boundaries:
-1. Root creates key for any user/project → succeeds
-2. Admin creates key within scope → succeeds
-3. Admin creates key outside scope → 403
-4. Admin cannot create key for user without project access
-
-Proof layer: Layer 3 (E2E — real MySQL stored procedures + real Redis)
-Trace: strategy.md Slice 26, spec.md success criteria items 8-9
-"""
+"""API key administration with SQL fixtures and pre-created sessions."""
 
 import secrets
 import uuid
@@ -310,7 +299,7 @@ def _create_session_in_redis(r, user, project, access_token=None, user_type="con
     return pair.access_token
 
 
-# ─── E2E Tests ──────────────────────────────────────────────────────────────
+# ─── Integration Tests ──────────────────────────────────────────────────────────────
 
 @pytest.mark.real_db
 async def test_root_creates_key_for_any_user_project(

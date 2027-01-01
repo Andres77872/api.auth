@@ -1,15 +1,4 @@
-"""
-Slice 25 — Full API Key Lifecycle E2E with real MySQL + live Redis
-
-Tests the complete API key lifecycle through the real FastAPI app:
-1. Register user → login → create API key → authenticate with key → revoke → verify rejected
-2. Expired key rejection
-3. Key reactivation via expiration update
-4. No secret leak after creation
-
-Proof layer: Layer 3 (E2E — real MySQL stored procedures + real Redis)
-Trace: strategy.md Slice 25, spec.md success criteria items 1-7, 11
-"""
+"""API key integration with MySQL, Redis and pre-created sessions."""
 
 import secrets
 import uuid
@@ -221,7 +210,7 @@ def _create_session_in_redis(r, user, project, access_token=None):
     return pair.access_token
 
 
-# ─── E2E Tests ──────────────────────────────────────────────────────────────
+# ─── Integration Tests ──────────────────────────────────────────────────────────────
 
 @pytest.mark.real_db
 async def test_api_key_full_lifecycle(
